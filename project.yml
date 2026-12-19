@@ -1,0 +1,28 @@
+name: VoxKey
+options:
+  bundleIdPrefix: com.geekmai
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "26.0"
+    PRODUCT_BUNDLE_IDENTIFIER: com.geekmai.VoxKey
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: VoxKey
+    INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.productivity"
+    INFOPLIST_KEY_NSMicrophoneUsageDescription: "VoxKey 在你开始听写时录音，并交给豆包转写。"
+    CODE_SIGN_ENTITLEMENTS: Sources/VoxKey/VoxKey.entitlements
+    ENABLE_APP_SANDBOX: NO
+targets:
+  VoxKey:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/VoxKey
+    settings:
+      base:
+        PRODUCT_NAME: VoxKey
+        SWIFT_EMIT_LOC_STRINGS: YES
+        ENABLE_HARDENED_RUNTIME: YES
