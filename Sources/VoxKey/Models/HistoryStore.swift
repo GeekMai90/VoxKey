@@ -191,6 +191,7 @@ extension HistoryStore {
   enum Retry {
     case speech(SpeechService)
     case text(TextModelService, String, String)
+    case quickAsk(QuickAskService)
   }
 
   func retry(_ entry: HistoryEntry, using choice: Retry) async {
@@ -236,6 +237,21 @@ extension HistoryStore {
           $0.output = result
           $0.textModel = service.model
           $0.skill = skill
+          $0.skipped = false
+          $0.textTime = Date().timeIntervalSince(start)
+          $0.failure = nil
+          $0.insertion = nil
+          $0.insertTime = nil
+          $0.total = nil
+          $0.retryTime = $0.textTime
+        }
+      case .quickAsk(let service):
+        let result = try await service.provider.makeAdapter().ask(
+          service: service, question: entry.original)
+        update(id) {
+          $0.output = result
+          $0.textModel = service.historyModelName
+          $0.skill = VoiceAction.ask.title
           $0.skipped = false
           $0.textTime = Date().timeIntervalSince(start)
           $0.failure = nil

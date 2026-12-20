@@ -77,18 +77,247 @@ struct TextModelService: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+struct ChatGPTAuthSession: Codable, Equatable, Sendable {
+  var accessToken: String
+  var refreshToken: String
+  var expiresAt: Date
+  var accountID: String?
+  var email: String?
+  var planType: String?
+
+  var isValid: Bool {
+    !accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  var needsRefresh: Bool {
+    expiresAt.timeIntervalSinceNow <= 60
+  }
+
+  var accountSummary: String {
+    var parts: [String] = []
+    if let email, !email.isEmpty {
+      parts.append(email)
+    } else if let accountID, !accountID.isEmpty {
+      parts.append(String(accountID.prefix(8)))
+    }
+    if let planType, !planType.isEmpty {
+      parts.append(planType.capitalized)
+    }
+    return parts.isEmpty ? "已登录" : parts.joined(separator: " · ")
+  }
+}
+
+struct ChatGPTModelOption: Codable, Equatable, Identifiable, Sendable {
+  var slug: String
+  var displayName: String
+  var description: String?
+
+  var id: String { slug }
+
+  var pickerTitle: String {
+    if displayName.isEmpty || displayName.caseInsensitiveCompare(slug) == .orderedSame {
+      return slug
+    }
+    return "\(displayName)（\(slug)）"
+  }
+}
+
+enum QuickAskProvider: String, CaseIterable, Codable, Identifiable, Sendable {
+  case chatGPT
+  case deepSeek
+
+  var id: Self { self }
+
+  var title: String {
+    switch self {
+    case .chatGPT: "ChatGPT 订阅"
+    case .deepSeek: "DeepSeek 联网问答"
+    }
+  }
+
+  var defaultModel: String {
+    switch self {
+    case .chatGPT: ""
+    case .deepSeek: "deepseek-v4-pro"
+    }
+  }
+
+  var presetModels: [String] {
+    switch self {
+    case .chatGPT: []
+    case .deepSeek: ["deepseek-v4-pro", "deepseek-flash"]
+    }
+  }
+
+  var iconAssetName: String {
+    switch self {
+    case .chatGPT: "ProviderChatGPT"
+    case .deepSeek: "ProviderDeepSeek"
+    }
+  }
+
+  func makeAdapter() -> any QuickAskProviderAdapter {
+    switch self {
+    case .chatGPT: ChatGPTQuickAskProviderAdapter()
+    case .deepSeek: DeepSeekQuickAskProviderAdapter()
+    }
+  }
+}
+
+struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
+  var id: UUID
+  var name: String
+  var provider: QuickAskProvider
+  var apiKey: String
+  var model: String
+  var enableWebSearch: Bool
+  var chatGPTAuth: ChatGPTAuthSession?
+  var availableModels: [ChatGPTModelOption]
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, provider, apiKey, model, enableWebSearch, chatGPTAuth, availableModels
+  }
+
+  init(
+    id: UUID = UUID(),
+    name: String? = nil,
+    provider: QuickAskProvider = .chatGPT,
+    apiKey: String = "",
+    model: String? = nil,
+    enableWebSearch: Bool = true,
+    chatGPTAuth: ChatGPTAuthSession? = nil,
+    availableModels: [ChatGPTModelOption] = []
+  ) {
+    self.id = id
+    self.name = name ?? provider.title
+    self.provider = provider
+    self.apiKey = apiKey
+    self.model = model ?? provider.defaultModel
+    self.enableWebSearch = enableWebSearch
+    self.chatGPTAuth = chatGPTAuth
+    self.availableModels = availableModels
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    provider = try container.decodeIfPresent(QuickAskProvider.self, forKey: .provider) ?? .chatGPT
+    name = try container.decodeIfPresent(String.self, forKey: .name) ?? provider.title
+    apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+    model = try container.decodeIfPresent(String.self, forKey: .model) ?? provider.defaultModel
+    enableWebSearch = try container.decodeIfPresent(Bool.self, forKey: .enableWebSearch) ?? true
+    chatGPTAuth = try container.decodeIfPresent(ChatGPTAuthSession.self, forKey: .chatGPTAuth)
+    availableModels =
+      try container.decodeIfPresent([ChatGPTModelOption].self, forKey: .availableModels) ?? []
+  }
+
+  var isConfigured: Bool {
+    let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedModel.isEmpty else { return false }
+    switch provider {
+    case .chatGPT:
+      return chatGPTAuth?.isValid == true
+    case .deepSeek:
+      return !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+  }
+
+  var displayTitle: String {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? provider.title : trimmed
+  }
+
+  var displayModelName: String {
+    let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "未选择模型" }
+    if let option = availableModels.first(where: { $0.slug == trimmed }),
+      !option.displayName.isEmpty
+    {
+      return option.displayName
+    }
+    return trimmed
+  }
+
+  var historyModelName: String {
+    let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch provider {
+    case .chatGPT:
+      let base = trimmedModel.isEmpty ? "ChatGPT" : "ChatGPT · \(trimmedModel)"
+      return enableWebSearch ? "\(base)（联网）" : base
+    case .deepSeek:
+      let base = trimmedModel.isEmpty ? provider.defaultModel : trimmedModel
+      return enableWebSearch ? "\(base)（联网）" : base
+    }
+  }
+}
+
 struct AIServiceSettings: Codable, Equatable, Sendable {
   var speechServices: [SpeechService]
   var textServices: [TextModelService]
+  var quickAskServices: [QuickAskService]
   var selectedSpeechServiceID: UUID?
   var selectedTextServiceID: UUID?
+  var selectedQuickAskServiceID: UUID?
+
+  enum CodingKeys: String, CodingKey {
+    case speechServices
+    case textServices
+    case quickAskServices
+    case selectedSpeechServiceID
+    case selectedTextServiceID
+    case selectedQuickAskServiceID
+  }
+
+  init(
+    speechServices: [SpeechService],
+    textServices: [TextModelService],
+    quickAskServices: [QuickAskService] = Self.defaultQuickAskServices,
+    selectedSpeechServiceID: UUID?,
+    selectedTextServiceID: UUID?,
+    selectedQuickAskServiceID: UUID? = nil
+  ) {
+    self.speechServices = speechServices
+    self.textServices = textServices
+    self.quickAskServices = quickAskServices
+    self.selectedSpeechServiceID = selectedSpeechServiceID
+    self.selectedTextServiceID = selectedTextServiceID
+    self.selectedQuickAskServiceID = selectedQuickAskServiceID ?? quickAskServices.first?.id
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    speechServices =
+      try container.decodeIfPresent([SpeechService].self, forKey: .speechServices) ?? []
+    textServices =
+      try container.decodeIfPresent([TextModelService].self, forKey: .textServices) ?? []
+    quickAskServices =
+      try container.decodeIfPresent([QuickAskService].self, forKey: .quickAskServices) ?? []
+    selectedSpeechServiceID = try container.decodeIfPresent(
+      UUID.self, forKey: .selectedSpeechServiceID)
+    selectedTextServiceID = try container.decodeIfPresent(
+      UUID.self, forKey: .selectedTextServiceID)
+    selectedQuickAskServiceID = try container.decodeIfPresent(
+      UUID.self, forKey: .selectedQuickAskServiceID)
+  }
+
+  static var defaultQuickAskServices: [QuickAskService] {
+    [
+      QuickAskService(provider: .chatGPT),
+      QuickAskService(provider: .deepSeek),
+    ]
+  }
 
   static var defaults: Self {
     let speech = SpeechService()
     let text = TextModelService()
+    let quickAsk = defaultQuickAskServices
     return Self(
-      speechServices: [speech], textServices: [text], selectedSpeechServiceID: speech.id,
-      selectedTextServiceID: text.id)
+      speechServices: [speech],
+      textServices: [text],
+      quickAskServices: quickAsk,
+      selectedSpeechServiceID: speech.id,
+      selectedTextServiceID: text.id,
+      selectedQuickAskServiceID: quickAsk.first?.id)
   }
 
   var activeSpeechService: SpeechService? {
@@ -99,14 +328,22 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     textServices.first { $0.id == selectedTextServiceID } ?? textServices.first
   }
 
+  var activeQuickAskService: QuickAskService? {
+    quickAskServices.first { $0.id == selectedQuickAskServiceID } ?? quickAskServices.first
+  }
+
   mutating func normalize() {
     if speechServices.isEmpty { speechServices = Self.defaults.speechServices }
     if textServices.isEmpty { textServices = Self.defaults.textServices }
+    if quickAskServices.isEmpty { quickAskServices = Self.defaultQuickAskServices }
     if !speechServices.contains(where: { $0.id == selectedSpeechServiceID }) {
       selectedSpeechServiceID = speechServices.first?.id
     }
     if !textServices.contains(where: { $0.id == selectedTextServiceID }) {
       selectedTextServiceID = textServices.first?.id
+    }
+    if !quickAskServices.contains(where: { $0.id == selectedQuickAskServiceID }) {
+      selectedQuickAskServiceID = quickAskServices.first?.id
     }
   }
 
@@ -130,6 +367,16 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     return service
   }
 
+  @discardableResult
+  mutating func addQuickAskService(_ provider: QuickAskProvider) -> QuickAskService {
+    let number = quickAskServices.filter { $0.provider == provider }.count + 1
+    let name = number == 1 ? provider.title : "\(provider.title) \(number)"
+    let service = QuickAskService(name: name, provider: provider)
+    quickAskServices.append(service)
+    selectedQuickAskServiceID = service.id
+    return service
+  }
+
   mutating func removeSpeechService(id: UUID) {
     guard speechServices.count > 1 else { return }
     speechServices.removeAll { $0.id == id }
@@ -141,9 +388,16 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     textServices.removeAll { $0.id == id }
     normalize()
   }
+
+  mutating func removeQuickAskService(id: UUID) {
+    guard quickAskServices.count > 1 else { return }
+    quickAskServices.removeAll { $0.id == id }
+    normalize()
+  }
 }
 
 enum AIServiceStore {
+  static let didChangeNotification = Notification.Name("com.geekmai.VoxKey.aiServicesDidChange")
   private static let directoryName = "VoxKey"
   private static let fileName = "ai-services.json"
   private static let migrationKey = "aiServices.keychainMigration.v1"
@@ -232,5 +486,14 @@ enum AIServiceStore {
     let data = try encoder.encode(settings)
     try data.write(to: fileURL, options: .atomic)
     try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    NotificationCenter.default.post(name: didChangeNotification, object: nil)
+  }
+
+  static func updateQuickAskAuth(serviceID: UUID, session: ChatGPTAuthSession) {
+    guard var settings = try? load(),
+      let index = settings.quickAskServices.firstIndex(where: { $0.id == serviceID })
+    else { return }
+    settings.quickAskServices[index].chatGPTAuth = session
+    try? save(settings)
   }
 }

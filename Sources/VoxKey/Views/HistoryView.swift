@@ -196,7 +196,16 @@ private struct HistoryDetail: View {
               ? "直接使用转写原文" : "\(entry.textModel ?? "模型未记录") · \(seconds(entry.textTime))"
           ) {
             if !entry.output.isEmpty {
-              Text(entry.output).font(.body.weight(.medium)).textSelection(.enabled)
+              if entry.action == .ask {
+                MarkdownContentView(
+                  markdown: entry.output,
+                  fontSize: 13.5,
+                  lineSpacing: 4,
+                  isDarkHUD: false
+                )
+              } else {
+                Text(entry.output).font(.body.weight(.medium)).textSelection(.enabled)
+              }
               if entry.original != entry.output {
                 DisclosureGroup("显示更改", isExpanded: $changes) {
                   if changes { DifferenceView(before: entry.original, after: entry.output) }
@@ -204,16 +213,24 @@ private struct HistoryDetail: View {
               }
             }
             Menu("重新" + processTitle, systemImage: "wand.and.stars") {
-              ForEach(services?.textServices ?? []) { service in
-                Section(service.name + " · " + service.model) {
-                  if entry.action == .dictation {
-                    retryButton(service, "标准润色", VoiceAction.standard)
-                    if !skills.prompt.isEmpty { retryButton(service, "全局技能", skills.prompt) }
-                    ForEach(skills.scenes.filter { $0.enabled && !$0.prompt.isEmpty }) { scene in
-                      retryButton(service, scene.name, scene.prompt)
+              if entry.action == .ask {
+                ForEach(services?.quickAskServices ?? []) { service in
+                  Button("\(service.displayTitle) · \(service.model)") {
+                    Task { await store.retry(entry, using: .quickAsk(service)) }
+                  }
+                }
+              } else {
+                ForEach(services?.textServices ?? []) { service in
+                  Section(service.name + " · " + service.model) {
+                    if entry.action == .dictation {
+                      retryButton(service, "标准润色", VoiceAction.standard)
+                      if !skills.prompt.isEmpty { retryButton(service, "全局技能", skills.prompt) }
+                      ForEach(skills.scenes.filter { $0.enabled && !$0.prompt.isEmpty }) { scene in
+                        retryButton(service, scene.name, scene.prompt)
+                      }
+                    } else {
+                      retryButton(service, entry.action.title, "")
                     }
-                  } else {
-                    retryButton(service, entry.action.title, "")
                   }
                 }
               }

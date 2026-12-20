@@ -3,16 +3,27 @@ import SwiftUI
 @main
 struct VoxKeyApp: App {
   @Environment(\.openWindow) var openWindow
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
   let voice = Voice.shared
+
+  private var appearance: AppAppearance {
+    AppAppearance(rawValue: appearanceRaw) ?? .system
+  }
+
   init() {
     _ = HistoryStore.shared
     _ = DictionaryStore.shared
     _ = HotKeys.shared
     Capture.warmUp()
+    AppAppearance.applyStored()
   }
   var body: some Scene {
     Window("VoxKey", id: "main") {
-      MainWindowView().frame(minWidth: 820, minHeight: 560)
+      MainWindowView()
+        .frame(minWidth: 820, minHeight: 560)
+        .preferredColorScheme(appearance.colorScheme)
+        .onAppear { appearance.apply() }
+        .onChange(of: appearanceRaw) { appearance.apply() }
     }.windowToolbarStyle(.unified)
     MenuBarExtra {
       if voice.active != nil {

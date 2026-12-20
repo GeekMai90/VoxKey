@@ -347,6 +347,7 @@ private struct RecordingWaveform {
       return
     }
     recording = false
+    SoundFeedback.shared.playStop()
     phase = .processing
     limit?.cancel()
     processingStarted = Date()
@@ -464,10 +465,10 @@ private struct RecordingWaveform {
             try Task.checkCancellation()
             let captureReady = CACurrentMediaTime()
             recording = true
+            SoundFeedback.shared.playStart()
             phase = .recording
             status = action.title + " · 正在聆听"
-            let showIndicator = prefs.object(forKey: "indicator") as? Bool != false
-            if showIndicator { show() }
+            show()
             let setupMS = Int((captureStart - triggeredAt) * 1000)
             let micMS = Int((captureReady - captureStart) * 1000)
             let totalMS = Int((CACurrentMediaTime() - triggeredAt) * 1000)
@@ -497,7 +498,7 @@ private struct RecordingWaveform {
                 lastChunkAt = ContinuousClock.now
                 audio.append(data)
                 pipe.continuation.yield(data)
-                if showIndicator, recording, let next = waveform.consume(data), next != levels {
+                if recording, let next = waveform.consume(data), next != levels {
                   levels = next
                 }
               }
@@ -580,6 +581,30 @@ private struct RecordingWaveform {
         if skipPolish { performanceLogger.info("Short dictation: skipped polishing") }
         if action == .dictation && skill == nil {
           text = original
+        } else if action == .ask {
+          let services = try AIServiceStore.load()
+          guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
+          else {
+            let hint =
+              services.activeQuickAskService?.provider == .chatGPT
+              ? "请先在模型服务 → 快速问答中登录 ChatGPT 订阅账号"
+              : "请先在模型服务 → 快速问答中配置模型服务"
+            throw VoxError(hint)
+          }
+          phase = .processing
+          status = quickAskService.displayTitle + " · 快速问答…"
+          try Task.checkCancellation()
+          history.update(recordID) { $0.textModel = quickAskService.historyModelName }
+          let textProcessingStarted = Date()
+          textStart = textProcessingStarted
+          text = try await quickAskService.provider.makeAdapter().ask(
+            service: quickAskService, question: original)
+          let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
+          try Task.checkCancellation()
+          history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = text }
+          performanceLogger.info(
+            "Quick ask completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
+          )
         } else {
           let services = try AIServiceStore.load()
           guard let textService = services.activeTextService,
@@ -945,12 +970,21 @@ struct VoiceHUD: View {
           }
 
           ScrollView {
-            Text(voice.result)
-              .font(.system(size: voice.isAskResult ? 13.5 : 13))
-              .foregroundStyle(Color.white.opacity(0.94))
-              .lineSpacing(voice.isAskResult ? 4.5 : 3)
-              .textSelection(.enabled)
-              .frame(maxWidth: .infinity, alignment: .leading)
+            if voice.isAskResult {
+              MarkdownContentView(
+                markdown: voice.result,
+                fontSize: 13.5,
+                lineSpacing: 4.5,
+                isDarkHUD: true
+              )
+            } else {
+              Text(voice.result)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.white.opacity(0.94))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
           }
           .frame(maxHeight: voice.isAskResult ? 280 : 136)
           .fixedSize(

@@ -1,0 +1,522 @@
+import Foundation
+
+protocol QuickAskProviderAdapter: Sendable {
+  func validate(service: QuickAskService) async throws -> String
+  func ask(service: QuickAskService, question: String) async throws -> String
+}
+
+enum QuickAskPrompts {
+  static func localContext(now: Date = Date()) -> String {
+    let timeZone = TimeZone.current
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.timeZone = timeZone
+    formatter.dateFormat = "yyyy年M月d日 EEEE HH:mm"
+    let dateTimeText = formatter.string(from: now)
+
+    let offsetSeconds = timeZone.secondsFromGMT(for: now)
+    let sign = offsetSeconds >= 0 ? "+" : "-"
+    let absOffset = abs(offsetSeconds)
+    let hours = absOffset / 3600
+    let minutes = (absOffset % 3600) / 60
+    let offsetText =
+      minutes == 0
+      ? "UTC\(sign)\(hours)"
+      : String(format: "UTC%@%d:%02d", sign, hours, minutes)
+
+    return "当前用户本地时间：\(dateTimeText)（时区：\(timeZone.identifier)，\(offsetText)）。"
+  }
+
+  static func systemPrompt(webSearchEnabled: Bool, now: Date = Date()) -> String {
+    let context = localContext(now: now)
+    if webSearchEnabled {
+      return
+        "你是简洁准确的快速问答助手，不要添加称呼或问候。\(context)用简体中文简明回答问题；涉及“今天/明天/最近”等相对时间请以当前用户本地时间为准；涉及时效性、实时信息或需要查证的事实时优先联网检索并给出准确结论；无法确定的事实请明确说明。"
+    }
+    return
+      "你是简洁准确的快速问答助手，不要添加称呼或问候。\(context)用简体中文简明回答问题；涉及“今天/明天/最近”等相对时间请以当前用户本地时间为准；无法确定的事实请明确说明。"
+  }
+
+  static func userPrompt(for question: String) -> String {
+    "以下为语音转写内容：\n" + question
+  }
+}
+
+struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
+  private static let endpoint = URL(string: "https://chatgpt.com/backend-api/codex/responses")!
+  private static let modelsEndpoint = URL(
+    string: "https://chatgpt.com/backend-api/codex/models?client_version=1.0.0")!
+  private static let session = URLSession(configuration: .ephemeral)
+
+  static func fetchModels(service: QuickAskService) async throws -> [ChatGPTModelOption] {
+    guard let initialAuth = service.chatGPTAuth, initialAuth.isValid else {
+      throw VoxError("请先登录 ChatGPT 订阅账号")
+    }
+    var auth = try await ChatGPTAuthService.refreshIfNeeded(
+      session: initialAuth, serviceID: service.id)
+    do {
+      return try await executeFetchModels(auth: auth)
+    } catch let error as ChatGPTHTTPUnauthorized {
+      guard !auth.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw VoxError(error.message)
+      }
+      auth = try await ChatGPTAuthService.refresh(session: auth, serviceID: service.id)
+      return try await executeFetchModels(auth: auth)
+    }
+  }
+
+  private static func executeFetchModels(auth: ChatGPTAuthSession) async throws
+    -> [ChatGPTModelOption]
+  {
+    var request = URLRequest(url: modelsEndpoint, timeoutInterval: 30)
+    request.httpMethod = "GET"
+    request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
+    request.setValue(ChatGPTAuthService.originator, forHTTPHeaderField: "originator")
+    if let accountID = auth.accountID, !accountID.isEmpty {
+      request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
+    }
+
+    try Task.checkCancellation()
+    let (data, response) = try await Self.session.data(for: request)
+    try Task.checkCancellation()
+
+    guard let http = response as? HTTPURLResponse else {
+      throw VoxError("ChatGPT 模型列表返回了无效响应")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      let detail = ChatGPTQuickAskProviderAdapter().extractErrorMessage(from: data)
+      if http.statusCode == 401 {
+        throw ChatGPTHTTPUnauthorized(
+          message: "ChatGPT 登录凭证已失效，请重新登录" + (detail.map { "：\($0)" } ?? ""))
+      }
+      throw VoxError("获取 ChatGPT 模型列表失败（\(http.statusCode)）" + (detail.map { "：\($0)" } ?? ""))
+    }
+
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let rawModels = root["models"] as? [[String: Any]]
+    else {
+      throw VoxError("无法解析 ChatGPT 返回的模型列表")
+    }
+
+    struct ParsedModel {
+      let option: ChatGPTModelOption
+      let hidden: Bool
+      let priority: Int
+      let originalIndex: Int
+    }
+
+    var parsed: [ParsedModel] = []
+    var seen = Set<String>()
+    for (index, item) in rawModels.enumerated() {
+      let slug =
+        ((item["slug"] as? String) ?? (item["id"] as? String) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !slug.isEmpty, seen.insert(slug).inserted else { continue }
+      let displayName =
+        ((item["display_name"] as? String) ?? (item["name"] as? String) ?? slug)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let description = (item["description"] as? String)?.trimmingCharacters(
+        in: .whitespacesAndNewlines)
+      let visibility = (item["visibility"] as? String)?.lowercased()
+      let hidden = visibility == "hide"
+      let priority = item["priority"] as? Int ?? Int.max
+      parsed.append(
+        ParsedModel(
+          option: ChatGPTModelOption(
+            slug: slug,
+            displayName: displayName.isEmpty ? slug : displayName,
+            description: description?.isEmpty == true ? nil : description),
+          hidden: hidden,
+          priority: priority,
+          originalIndex: index))
+    }
+
+    let visible = parsed.filter { !$0.hidden }
+    let candidates = visible.isEmpty ? parsed : visible
+    let sorted = candidates.sorted { lhs, rhs in
+      if lhs.priority != rhs.priority { return lhs.priority < rhs.priority }
+      return lhs.originalIndex < rhs.originalIndex
+    }
+    let result = sorted.map(\.option)
+    guard !result.isEmpty else {
+      throw VoxError("ChatGPT 订阅账号未返回可用模型")
+    }
+    return result
+  }
+
+  private struct RequestBody: Encodable {
+    struct InputMessage: Encodable {
+      struct ContentPart: Encodable {
+        let type = "input_text"
+        let text: String
+      }
+      let type = "message"
+      let role = "user"
+      let content: [ContentPart]
+    }
+
+    struct WebSearchTool: Encodable {
+      let type = "web_search"
+      let externalWebAccess = true
+
+      enum CodingKeys: String, CodingKey {
+        case type
+        case externalWebAccess = "external_web_access"
+      }
+    }
+
+    let model: String
+    let instructions: String
+    let input: [InputMessage]
+    let tools: [WebSearchTool]?
+    let store = false
+    let stream = true
+  }
+
+  func validate(service: QuickAskService) async throws -> String {
+    let result = try await send(
+      service: service,
+      instructions: "你是连接测试助手。",
+      userText: "只回复 OK。",
+      useWebSearch: false)
+    guard !result.isEmpty else { throw VoxError("ChatGPT 没有返回测试结果") }
+    let suffix = service.enableWebSearch ? "（已开启联网搜索）" : ""
+    return "连接成功 · \(service.model)\(suffix)"
+  }
+
+  func ask(service: QuickAskService, question: String) async throws -> String {
+    try await send(
+      service: service,
+      instructions: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
+      userText: QuickAskPrompts.userPrompt(for: question),
+      useWebSearch: service.enableWebSearch)
+  }
+
+  private func send(
+    service: QuickAskService,
+    instructions: String,
+    userText: String,
+    useWebSearch: Bool
+  ) async throws -> String {
+    let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !model.isEmpty else { throw VoxError("请填写 ChatGPT 模型名称") }
+    guard let initialAuth = service.chatGPTAuth, initialAuth.isValid else {
+      throw VoxError("请先在模型服务中登录 ChatGPT 订阅账号")
+    }
+
+    var auth = try await ChatGPTAuthService.refreshIfNeeded(
+      session: initialAuth, serviceID: service.id)
+
+    do {
+      return try await executeRequest(
+        auth: auth, model: model, instructions: instructions, userText: userText,
+        useWebSearch: useWebSearch)
+    } catch let error as ChatGPTHTTPUnauthorized {
+      guard !auth.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw VoxError(error.message)
+      }
+      auth = try await ChatGPTAuthService.refresh(session: auth, serviceID: service.id)
+      return try await executeRequest(
+        auth: auth, model: model, instructions: instructions, userText: userText,
+        useWebSearch: useWebSearch)
+    }
+  }
+
+  private struct ChatGPTHTTPUnauthorized: Error {
+    let message: String
+  }
+
+  private func executeRequest(
+    auth: ChatGPTAuthSession,
+    model: String,
+    instructions: String,
+    userText: String,
+    useWebSearch: Bool
+  ) async throws -> String {
+    var request = URLRequest(url: Self.endpoint, timeoutInterval: 120)
+    request.httpMethod = "POST"
+    request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
+    request.setValue(ChatGPTAuthService.originator, forHTTPHeaderField: "originator")
+    if let accountID = auth.accountID, !accountID.isEmpty {
+      request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
+    }
+
+    let body = RequestBody(
+      model: model,
+      instructions: instructions,
+      input: [
+        .init(content: [.init(text: userText)])
+      ],
+      tools: useWebSearch ? [RequestBody.WebSearchTool()] : nil
+    )
+    request.httpBody = try JSONEncoder().encode(body)
+
+    try Task.checkCancellation()
+    let (data, response) = try await Self.session.data(for: request)
+    try Task.checkCancellation()
+
+    guard let http = response as? HTTPURLResponse else {
+      throw VoxError("ChatGPT 返回了无效响应")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      let detail = extractErrorMessage(from: data)
+      if http.statusCode == 401 {
+        throw ChatGPTHTTPUnauthorized(
+          message: "ChatGPT 登录凭证已失效，请重新登录" + (detail.map { "：\($0)" } ?? ""))
+      }
+      switch http.statusCode {
+      case 403:
+        throw VoxError(
+          "ChatGPT 订阅账号无权访问该模型或接口（403）" + (detail.map { "：\($0)" } ?? ""))
+      case 429:
+        throw VoxError("ChatGPT 请求过于频繁或额度已达上限，请稍后重试（429）")
+      default:
+        throw VoxError("ChatGPT 请求失败（\(http.statusCode)）" + (detail.map { "：\($0)" } ?? ""))
+      }
+    }
+
+    let text = try parseSSEResponse(data)
+    guard !text.isEmpty else {
+      throw VoxError("ChatGPT 没有返回回答内容")
+    }
+    return text
+  }
+
+  private func parseSSEResponse(_ data: Data) throws -> String {
+    guard let raw = String(data: data, encoding: .utf8) else {
+      throw VoxError("无法解析 ChatGPT 响应内容")
+    }
+
+    var deltaText = ""
+    var fallbackText = ""
+
+    for line in raw.split(whereSeparator: \.isNewline) {
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      guard trimmed.hasPrefix("data:") else { continue }
+      let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+      if payload.isEmpty || payload == "[DONE]" { continue }
+
+      guard let jsonData = payload.data(using: .utf8),
+        let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+      else { continue }
+
+      let eventType = obj["type"] as? String ?? ""
+      switch eventType {
+      case "response.output_text.delta":
+        if let delta = obj["delta"] as? String {
+          deltaText += delta
+        }
+      case "response.output_text.done":
+        if let text = obj["text"] as? String, !text.isEmpty {
+          fallbackText = text
+        }
+      case "response.completed":
+        if let responseObj = obj["response"] as? [String: Any],
+          let extracted = extractText(fromCompletedResponse: responseObj), !extracted.isEmpty
+        {
+          fallbackText = extracted
+        }
+      case "response.failed":
+        if let responseObj = obj["response"] as? [String: Any],
+          let errObj = responseObj["error"] as? [String: Any],
+          let msg = errObj["message"] as? String
+        {
+          throw VoxError("ChatGPT 生成失败：\(msg)")
+        }
+        throw VoxError("ChatGPT 生成失败")
+      case "error":
+        if let msg = obj["message"] as? String {
+          throw VoxError("ChatGPT 返回错误：\(msg)")
+        }
+        if let errObj = obj["error"] as? [String: Any],
+          let msg = errObj["message"] as? String
+        {
+          throw VoxError("ChatGPT 返回错误：\(msg)")
+        }
+      default:
+        break
+      }
+    }
+
+    let final = (deltaText.isEmpty ? fallbackText : deltaText).trimmingCharacters(
+      in: .whitespacesAndNewlines)
+    if !final.isEmpty { return final }
+
+    // 兜底：若返回的是非流式 JSON 对象
+    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let extracted = extractText(fromCompletedResponse: obj), !extracted.isEmpty
+    {
+      return extracted.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return ""
+  }
+
+  private func extractText(fromCompletedResponse response: [String: Any]) -> String? {
+    if let outputText = response["output_text"] as? String, !outputText.isEmpty {
+      return outputText
+    }
+    guard let outputs = response["output"] as? [[String: Any]] else { return nil }
+    var chunks: [String] = []
+    for item in outputs {
+      guard let contents = item["content"] as? [[String: Any]] else { continue }
+      for content in contents {
+        if let text = content["text"] as? String, !text.isEmpty {
+          chunks.append(text)
+        }
+      }
+    }
+    return chunks.isEmpty ? nil : chunks.joined(separator: "\n")
+  }
+
+  private func extractErrorMessage(from data: Data) -> String? {
+    guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      return nil
+    }
+    if let detail = obj["detail"] as? String, !detail.isEmpty {
+      return detail
+    }
+    if let error = obj["error"] as? [String: Any],
+      let message = error["message"] as? String, !message.isEmpty
+    {
+      return message
+    }
+    if let message = obj["message"] as? String, !message.isEmpty {
+      return message
+    }
+    return nil
+  }
+}
+
+struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
+  private static let baseURL = URL(string: "https://api.deepseek.com/")!
+  private static let session = URLSession(configuration: .ephemeral)
+
+  private struct Message: Encodable {
+    let role: String
+    let content: String
+  }
+
+  private struct Thinking: Encodable {
+    let type = "disabled"
+  }
+
+  private struct BuiltinTool: Encodable {
+    let type: String
+    let name: String
+  }
+
+  private struct Request: Encodable {
+    let model: String
+    let messages: [Message]
+    let stream = false
+    let thinking = Thinking()
+    let temperature: Double
+    let maxTokens: Int
+    let tools: [BuiltinTool]?
+
+    enum CodingKeys: String, CodingKey {
+      case model, messages, stream, thinking, temperature, tools
+      case maxTokens = "max_tokens"
+    }
+  }
+
+  private struct Response: Decodable {
+    struct Choice: Decodable {
+      struct Output: Decodable {
+        let content: String?
+      }
+      let message: Output
+    }
+    let choices: [Choice]
+  }
+
+  private struct ErrorResponse: Decodable {
+    struct Detail: Decodable { let message: String? }
+    let error: Detail?
+  }
+
+  func validate(service: QuickAskService) async throws -> String {
+    let result = try await complete(
+      service: service,
+      systemPrompt: "你是连接测试助手。",
+      userText: "只回复 OK。",
+      useWebSearch: false)
+    guard !result.isEmpty else { throw VoxError("DeepSeek 没有返回测试结果") }
+    let suffix = service.enableWebSearch ? "（已开启联网搜索）" : ""
+    return "连接成功 · \(service.model)\(suffix)"
+  }
+
+  func ask(service: QuickAskService, question: String) async throws -> String {
+    try await complete(
+      service: service,
+      systemPrompt: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
+      userText: QuickAskPrompts.userPrompt(for: question),
+      useWebSearch: service.enableWebSearch)
+  }
+
+  private func complete(
+    service: QuickAskService,
+    systemPrompt: String,
+    userText: String,
+    useWebSearch: Bool
+  ) async throws -> String {
+    let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { throw VoxError("请先在模型服务中保存 DeepSeek 联网问答 API Key") }
+    let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !model.isEmpty else { throw VoxError("请填写 DeepSeek 模型名称") }
+
+    let tools: [BuiltinTool]? =
+      useWebSearch
+      ? [
+        BuiltinTool(type: "deepseek_web_search", name: "deepseek_web_search"),
+        BuiltinTool(type: "deepseek_read_url", name: "deepseek_read_url"),
+      ]
+      : nil
+
+    var request = URLRequest(
+      url: Self.baseURL.appending(path: "chat/completions"), timeoutInterval: 120)
+    request.httpMethod = "POST"
+    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.httpBody = try JSONEncoder().encode(
+      Request(
+        model: model,
+        messages: [
+          Message(role: "system", content: systemPrompt),
+          Message(role: "user", content: userText),
+        ],
+        temperature: 0.3,
+        maxTokens: 4096,
+        tools: tools))
+
+    try Task.checkCancellation()
+    let (data, response) = try await Self.session.data(for: request)
+    try Task.checkCancellation()
+
+    guard let http = response as? HTTPURLResponse else {
+      throw VoxError("DeepSeek 返回了无效响应")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      let detail = (try? JSONDecoder().decode(ErrorResponse.self, from: data).error?.message)
+      switch http.statusCode {
+      case 401, 403: throw VoxError("DeepSeek API Key 无效或没有调用权限（\(http.statusCode)）")
+      case 402: throw VoxError("DeepSeek 账户额度不足（402）")
+      case 429: throw VoxError("DeepSeek 请求过多，请稍后重试（429）")
+      default:
+        throw VoxError("DeepSeek 请求失败（\(http.statusCode)）" + (detail.map { "：\($0)" } ?? ""))
+      }
+    }
+
+    let decoded = try JSONDecoder().decode(Response.self, from: data)
+    guard
+      let result = decoded.choices.first?.message.content?.trimmingCharacters(
+        in: .whitespacesAndNewlines), !result.isEmpty
+    else { throw VoxError("DeepSeek 没有返回回答内容") }
+    return result
+  }
+}

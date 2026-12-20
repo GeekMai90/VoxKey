@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import ServiceManagement
 import SwiftUI
 
 struct InfoPopoverButton: View {
@@ -118,8 +119,119 @@ struct SettingsView: View {
   @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
   @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false
   @AppStorage("mic") private var selectedMicrophone = ""
-  @AppStorage("indicator") private var showRecordingIndicator = true
+  @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
+    SoundFeedback.defaultStartSound.rawValue
+  @AppStorage(SoundFeedback.stopSoundKey) private var stopSoundRaw =
+    SoundFeedback.defaultStopSound.rawValue
+  @AppStorage(SoundFeedback.startVolumeKey) private var startSoundVolume =
+    SoundFeedback.defaultVolume
+  @AppStorage(SoundFeedback.stopVolumeKey) private var stopSoundVolume =
+    SoundFeedback.defaultVolume
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+  @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+  @State private var launchAtLoginError: String?
+  @State private var showingStartVolume = false
+  @State private var showingStopVolume = false
   @State private var showingFailureLog = false
+  private let updater = AppUpdater.shared
+
+  private func speakerSymbol(for volume: Double) -> String {
+    if volume <= 0.01 { return "speaker.slash.fill" }
+    if volume < 0.34 { return "speaker.wave.1.fill" }
+    if volume < 0.67 { return "speaker.wave.2.fill" }
+    return "speaker.wave.3.fill"
+  }
+
+  @ViewBuilder
+  private func soundControlRow(
+    title: String,
+    soundRaw: Binding<String>,
+    volume: Binding<Double>,
+    showingVolume: Binding<Bool>
+  ) -> some View {
+    let isEnabled = soundRaw.wrappedValue != RecordingSound.none.rawValue
+    HStack(spacing: 8) {
+      Picker("", selection: soundRaw) {
+        ForEach(RecordingSound.allCases) { sound in
+          Text(sound.title).tag(sound.rawValue)
+        }
+      }
+      .labelsHidden()
+      .pickerStyle(.menu)
+      .fixedSize()
+      .onChange(of: soundRaw.wrappedValue) { _, newValue in
+        if let sound = RecordingSound(rawValue: newValue) {
+          SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+        }
+      }
+
+      Button {
+        if let sound = RecordingSound(rawValue: soundRaw.wrappedValue) {
+          SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+        }
+      } label: {
+        Image(systemName: "play.fill")
+          .font(.system(size: 11, weight: .semibold))
+          .frame(width: 20, height: 20)
+      }
+      .buttonStyle(.borderless)
+      .disabled(!isEnabled)
+      .help("试听")
+
+      Button {
+        showingVolume.wrappedValue.toggle()
+      } label: {
+        Image(systemName: speakerSymbol(for: volume.wrappedValue))
+          .font(.system(size: 12, weight: .semibold))
+          .frame(width: 20, height: 20)
+      }
+      .buttonStyle(.borderless)
+      .disabled(!isEnabled)
+      .help("调节音量")
+      .popover(isPresented: showingVolume, arrowEdge: .bottom) {
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Text(title)
+              .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 12)
+            Text("\(Int(round(volume.wrappedValue * 100)))%")
+              .font(.subheadline)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+          }
+          Slider(value: volume, in: 0...1) { editing in
+            if !editing, let sound = RecordingSound(rawValue: soundRaw.wrappedValue) {
+              SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+            }
+          }
+        }
+        .padding(14)
+        .frame(width: 220)
+      }
+    }
+  }
+
+  private func refreshLaunchAtLogin() {
+    launchAtLogin = SMAppService.mainApp.status == .enabled
+  }
+
+  private func setLaunchAtLogin(_ enabled: Bool) {
+    launchAtLoginError = nil
+    do {
+      if enabled {
+        try SMAppService.mainApp.register()
+      } else {
+        try SMAppService.mainApp.unregister()
+      }
+      launchAtLogin = SMAppService.mainApp.status == .enabled
+      if enabled && SMAppService.mainApp.status == .requiresApproval {
+        launchAtLoginError = "请在“系统设置 → 通用 → 登录项”中允许 VoxKey 开机启动。"
+      }
+    } catch {
+      launchAtLogin = SMAppService.mainApp.status == .enabled
+      launchAtLoginError = "设置开机启动失败：\(error.localizedDescription)"
+    }
+  }
 
   private var polishThresholdOptions: [Int] {
     let presets = [0, 5, 10, 15, 20, 30]
@@ -130,6 +242,40 @@ struct SettingsView: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
+        SettingsCard("通用") {
+          SettingsRow("主题") {
+            Picker("", selection: $appearanceRaw) {
+              ForEach(AppAppearance.allCases) { mode in
+                Text(mode.title).tag(mode.rawValue)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow("开机自动启动") {
+            Toggle(
+              "",
+              isOn: Binding(
+                get: { launchAtLogin },
+                set: { setLaunchAtLogin($0) }
+              )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+          }
+          if let launchAtLoginError {
+            Divider().padding(.leading, 16)
+            Text(launchAtLoginError)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 16)
+              .padding(.vertical, 10)
+          }
+        }
+
         ShortcutsSettingsSections()
 
         SettingsCard {
@@ -161,10 +307,22 @@ struct SettingsView: View {
             .fixedSize()
           }
           Divider().padding(.leading, 16)
-          SettingsRow("显示录音状态提示") {
-            Toggle("", isOn: $showRecordingIndicator)
-              .labelsHidden()
-              .toggleStyle(.switch)
+          SettingsRow("开始提示音") {
+            soundControlRow(
+              title: "开始提示音音量",
+              soundRaw: $startSoundRaw,
+              volume: $startSoundVolume,
+              showingVolume: $showingStartVolume
+            )
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow("结束提示音") {
+            soundControlRow(
+              title: "结束提示音音量",
+              soundRaw: $stopSoundRaw,
+              volume: $stopSoundVolume,
+              showingVolume: $showingStopVolume
+            )
           }
         }
 
@@ -191,6 +349,112 @@ struct SettingsView: View {
 
         RecordingSettings()
 
+        SettingsCard("软件更新") {
+          SettingsRow {
+            VStack(alignment: .leading, spacing: 2) {
+              Text("当前版本")
+              Text(updater.displayVersion)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            }
+          } control: {
+            switch updater.state {
+            case .idle, .upToDate, .failed:
+              Button("检查更新") {
+                updater.checkForUpdates()
+              }
+            case .checking:
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在检查…")
+                  .font(.callout)
+                  .foregroundStyle(.secondary)
+              }
+            case .available(let release):
+              Button("下载更新（v\(release.version)）") {
+                updater.downloadUpdate(release)
+              }
+              .buttonStyle(.borderedProminent)
+            case .downloading(_, let progress):
+              HStack(spacing: 8) {
+                ProgressView(value: progress)
+                  .frame(width: 110)
+                Text("\(Int(round(progress * 100)))%")
+                  .font(.caption)
+                  .monospacedDigit()
+                  .foregroundStyle(.secondary)
+              }
+            case .readyToInstall(_, let stagedAppURL):
+              Button("重启并安装") {
+                updater.installAndRelaunch(stagedAppURL: stagedAppURL)
+              }
+              .buttonStyle(.borderedProminent)
+            case .installing:
+              HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("正在安装…")
+                  .font(.callout)
+                  .foregroundStyle(.secondary)
+              }
+            }
+          }
+
+          switch updater.state {
+          case .upToDate:
+            Divider().padding(.leading, 16)
+            HStack(spacing: 6) {
+              Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+              Text("当前已是最新版本")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+              Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+          case .available(let release), .downloading(let release, _),
+            .readyToInstall(let release, _):
+            Divider().padding(.leading, 16)
+            VStack(alignment: .leading, spacing: 6) {
+              HStack {
+                Text("发现新版本 v\(release.version)")
+                  .font(.footnote.weight(.semibold))
+                  .foregroundStyle(Color.accentColor)
+                Spacer(minLength: 8)
+                Link("查看更新说明", destination: release.htmlURL)
+                  .font(.footnote)
+              }
+              if !release.notes.isEmpty {
+                Text(release.notes)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                  .lineLimit(4)
+              }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+          case .failed(let message):
+            Divider().padding(.leading, 16)
+            HStack(spacing: 6) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+              Text(message)
+                .font(.footnote)
+                .foregroundStyle(.orange)
+              Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+          case .idle, .checking, .installing:
+            EmptyView()
+          }
+        }
+
         SettingsCard {
           HStack(spacing: 5) {
             Text("故障日志")
@@ -212,6 +476,13 @@ struct SettingsView: View {
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(.background)
     .largeToolbarTitle("设置")
+    .onAppear {
+      refreshLaunchAtLogin()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
+    { _ in
+      refreshLaunchAtLogin()
+    }
     .sheet(isPresented: $showingFailureLog) { FailureLogView() }
   }
 }
@@ -220,10 +491,11 @@ struct AISettingsView: View {
   private enum EditingTarget: Identifiable {
     case speech(UUID)
     case text(UUID)
+    case quickAsk(UUID)
 
     var id: UUID {
       switch self {
-      case .speech(let id), .text(let id): id
+      case .speech(let id), .text(let id), .quickAsk(let id): id
       }
     }
   }
@@ -415,7 +687,87 @@ struct AISettingsView: View {
             }
           }
 
-          Text("听写技能、快速问答和翻译使用当前启用的文本润色服务。双击列表项可修改 API Key 与模型名称。")
+          Text("听写技能和翻译使用当前启用的文本润色服务。双击列表项可修改 API Key 与模型名称。")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 4)
+        }
+
+        // 第三块：快速问答
+        VStack(alignment: .leading, spacing: 10) {
+          sectionHeader(title: "快速问答", count: settings.quickAskServices.count) {
+            Menu {
+              ForEach(QuickAskProvider.allCases) { provider in
+                Button {
+                  let added = settings.addQuickAskService(provider)
+                  editingTarget = .quickAsk(added.id)
+                } label: {
+                  Text(provider.title)
+                }
+              }
+            } label: {
+              Label("添加", systemImage: "plus")
+                .font(.subheadline.weight(.medium))
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+          }
+
+          serviceListCard {
+            ForEach(Array(settings.quickAskServices.enumerated()), id: \.element.id) {
+              index, service in
+              let isSelected = settings.selectedQuickAskServiceID == service.id
+              let isConfigured = service.isConfigured
+
+              ServiceListRow(
+                iconAssetName: service.provider.iconAssetName,
+                title: service.displayTitle,
+                subtitle: quickAskSubtitle(for: service),
+                statusBadge: isConfigured
+                  ? nil
+                  : (service.provider == .chatGPT
+                    ? (service.chatGPTAuth?.isValid == true ? "未选模型" : "未登录")
+                    : "未配置"),
+                isSelected: isSelected,
+                isConfigured: isConfigured,
+                isHovered: hoveredID == service.id,
+                onSelect: {
+                  settings.selectedQuickAskServiceID = service.id
+                },
+                onConfigure: {
+                  editingTarget = .quickAsk(service.id)
+                }
+              )
+              .onHover { hovering in
+                if hovering {
+                  hoveredID = service.id
+                } else if hoveredID == service.id {
+                  hoveredID = nil
+                }
+              }
+              .contextMenu {
+                Button("设为当前服务") {
+                  settings.selectedQuickAskServiceID = service.id
+                }
+                Button("配置服务…") {
+                  editingTarget = .quickAsk(service.id)
+                }
+                if settings.quickAskServices.count > 1 {
+                  Divider()
+                  Button("移除服务", role: .destructive) {
+                    settings.removeQuickAskService(id: service.id)
+                  }
+                }
+              }
+
+              if index + 1 < settings.quickAskServices.count {
+                Divider()
+                  .padding(.leading, 64)
+              }
+            }
+          }
+
+          Text("快速问答功能使用此处选定的模型，支持 ChatGPT 订阅登录与 DeepSeek 联网问答。")
             .font(.caption)
             .foregroundStyle(.tertiary)
             .padding(.horizontal, 4)
@@ -429,6 +781,12 @@ struct AISettingsView: View {
     .background(.background)
     .largeToolbarTitle("模型服务")
     .onChange(of: settings) { saveSettings() }
+    .onReceive(NotificationCenter.default.publisher(for: AIServiceStore.didChangeNotification)) {
+      _ in
+      if let loaded = try? AIServiceStore.load(), loaded != settings {
+        settings = loaded
+      }
+    }
     .sheet(item: $editingTarget) { target in
       switch target {
       case .speech(let id):
@@ -450,6 +808,17 @@ struct AISettingsView: View {
             onRemove: {
               editingTarget = nil
               settings.removeTextService(id: id)
+            }
+          )
+        }
+      case .quickAsk(let id):
+        if let binding = quickAskServiceBinding(for: id) {
+          QuickAskServiceConfigSheet(
+            service: binding,
+            canRemove: settings.quickAskServices.count > 1,
+            onRemove: {
+              editingTarget = nil
+              settings.removeQuickAskService(id: id)
             }
           )
         }
@@ -509,6 +878,21 @@ struct AISettingsView: View {
     return "\(service.provider.title) · \(model)"
   }
 
+  private func quickAskSubtitle(for service: QuickAskService) -> String {
+    let modelText = service.displayModelName
+    switch service.provider {
+    case .chatGPT:
+      if let auth = service.chatGPTAuth, auth.isValid {
+        let searchText = service.enableWebSearch ? "联网搜索已开启" : "联网搜索已关闭"
+        return "\(modelText) · \(auth.accountSummary) · \(searchText)"
+      }
+      return "需登录 ChatGPT 订阅账号"
+    case .deepSeek:
+      let searchText = service.enableWebSearch ? "联网搜索已开启" : "联网搜索已关闭"
+      return "\(service.provider.title) · \(modelText) · \(searchText)"
+    }
+  }
+
   private func speechServiceBinding(for id: UUID) -> Binding<SpeechService>? {
     guard settings.speechServices.contains(where: { $0.id == id }) else { return nil }
     return Binding(
@@ -532,6 +916,20 @@ struct AISettingsView: View {
       set: { updated in
         if let index = settings.textServices.firstIndex(where: { $0.id == id }) {
           settings.textServices[index] = updated
+        }
+      }
+    )
+  }
+
+  private func quickAskServiceBinding(for id: UUID) -> Binding<QuickAskService>? {
+    guard settings.quickAskServices.contains(where: { $0.id == id }) else { return nil }
+    return Binding(
+      get: {
+        settings.quickAskServices.first { $0.id == id } ?? QuickAskService(id: id)
+      },
+      set: { updated in
+        if let index = settings.quickAskServices.firstIndex(where: { $0.id == id }) {
+          settings.quickAskServices[index] = updated
         }
       }
     )
@@ -818,7 +1216,7 @@ private struct TextServiceConfigSheet: View {
           TextField("模型名称", text: $service.model)
             .autocorrectionDisabled()
         } footer: {
-          Text("听写技能、快速问答和翻译使用这里选定的服务。模型默认为 deepseek-flash，可按服务商提供的模型名称修改。连接验证会发送一条简短请求并消耗少量额度。")
+          Text("听写技能和翻译使用这里选定的服务。模型默认为 deepseek-flash，可按服务商提供的模型名称修改。连接验证会发送一条简短请求并消耗少量额度。")
         }
 
         if let validationMessage {
@@ -869,6 +1267,328 @@ private struct TextServiceConfigSheet: View {
       .padding(.vertical, 14)
     }
     .frame(width: 480, height: 380)
+  }
+
+  @MainActor
+  private func validate() async {
+    isValidating = true
+    validationMessage = nil
+    defer { isValidating = false }
+    do {
+      validationMessage = try await service.provider.makeAdapter().validate(service: service)
+    } catch {
+      validationMessage = error.localizedDescription
+    }
+  }
+}
+
+private struct QuickAskServiceConfigSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @Binding var service: QuickAskService
+  let canRemove: Bool
+  let onRemove: () -> Void
+
+  @State private var isValidating = false
+  @State private var validationMessage: String?
+  @State private var isSigningIn = false
+  @State private var authError: String?
+  @State private var signInTask: Task<Void, Never>?
+  @State private var isLoadingModels = false
+  @State private var modelsError: String?
+
+  private var canValidate: Bool {
+    !isValidating && !isSigningIn && !isLoadingModels && service.isConfigured
+  }
+
+  private var selectedModelDescription: String? {
+    service.availableModels.first(where: { $0.slug == service.model })?.description
+  }
+
+  var body: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 12) {
+        ProviderIconBadge(assetName: service.provider.iconAssetName, size: 40)
+        VStack(alignment: .leading, spacing: 2) {
+          Text(service.displayTitle)
+            .font(.headline)
+          Text("快速问答 · \(service.provider.title)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        Spacer(minLength: 0)
+      }
+      .padding(.horizontal, 20)
+      .padding(.top, 18)
+      .padding(.bottom, 12)
+
+      Divider()
+
+      Form {
+        if service.provider == .chatGPT {
+          Section("ChatGPT 订阅账号") {
+            if let auth = service.chatGPTAuth, auth.isValid {
+              HStack(spacing: 10) {
+                Label(auth.accountSummary, systemImage: "checkmark.circle.fill")
+                  .foregroundStyle(.green)
+                  .font(.callout)
+                Spacer(minLength: 8)
+                Button("重新登录") {
+                  startSignIn()
+                }
+                .disabled(isSigningIn)
+                Button("退出登录", role: .destructive) {
+                  service.chatGPTAuth = nil
+                  service.availableModels = []
+                  service.model = ""
+                  validationMessage = nil
+                  authError = nil
+                  modelsError = nil
+                }
+                .disabled(isSigningIn)
+              }
+            } else {
+              HStack(spacing: 10) {
+                if isSigningIn {
+                  ProgressView().controlSize(.small)
+                  Text("正在浏览器中等待授权…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                  Spacer(minLength: 8)
+                  Button("取消") {
+                    signInTask?.cancel()
+                    signInTask = nil
+                    isSigningIn = false
+                  }
+                } else {
+                  Text("尚未登录 ChatGPT 订阅账号")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                  Spacer(minLength: 8)
+                  Button("登录 ChatGPT 订阅") {
+                    startSignIn()
+                  }
+                  .buttonStyle(.borderedProminent)
+                }
+              }
+            }
+
+            if let authError {
+              Label(authError, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.callout)
+            }
+          }
+        }
+
+        Section {
+          TextField("服务名称", text: $service.name)
+          LabeledContent("服务商", value: service.provider.title)
+
+          if service.provider == .chatGPT {
+            chatGPTModelRow
+            Toggle("启用联网搜索", isOn: $service.enableWebSearch)
+            if let description = selectedModelDescription, !description.isEmpty {
+              Text(description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            if let modelsError {
+              Label(modelsError, systemImage: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+                .font(.caption)
+            }
+          } else {
+            SecureField("API Key", text: $service.apiKey)
+              .textContentType(.password)
+
+            HStack(spacing: 8) {
+              TextField("模型名称", text: $service.model)
+                .autocorrectionDisabled()
+              Menu {
+                ForEach(service.provider.presetModels, id: \.self) { preset in
+                  Button(preset) {
+                    service.model = preset
+                  }
+                }
+              } label: {
+                Image(systemName: "chevron.up.chevron.down")
+                  .font(.caption)
+              }
+              .menuStyle(.borderlessButton)
+              .fixedSize()
+              .help("选择常用模型")
+            }
+
+            Toggle("启用联网搜索", isOn: $service.enableWebSearch)
+          }
+        } footer: {
+          if service.provider == .chatGPT {
+            Text("模型列表直接从当前登录的 ChatGPT 订阅服务端动态获取，点击右侧刷新按钮可随时拉取最新可用模型。")
+          } else {
+            Text("DeepSeek 联网问答默认使用 deepseek-v4-pro 并开启服务端联网搜索（deepseek_web_search），与文本润色所用的 deepseek-flash 相互独立。")
+          }
+        }
+
+        if let validationMessage {
+          Section {
+            Label(
+              validationMessage,
+              systemImage: validationMessage.hasPrefix("连接成功")
+                ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+            )
+            .foregroundStyle(validationMessage.hasPrefix("连接成功") ? .green : .orange)
+            .font(.callout)
+          }
+        }
+      }
+      .formStyle(.grouped)
+
+      Divider()
+
+      HStack(spacing: 10) {
+        Button {
+          Task { await validate() }
+        } label: {
+          if isValidating {
+            HStack(spacing: 6) {
+              ProgressView().controlSize(.small)
+              Text("验证中…")
+            }
+          } else {
+            Text("验证连接")
+          }
+        }
+        .disabled(!canValidate)
+
+        if canRemove {
+          Button("移除服务", role: .destructive) {
+            signInTask?.cancel()
+            onRemove()
+          }
+        }
+
+        Spacer(minLength: 0)
+
+        Button("完成") {
+          signInTask?.cancel()
+          dismiss()
+        }
+        .keyboardShortcut(.defaultAction)
+      }
+      .padding(.horizontal, 20)
+      .padding(.vertical, 14)
+    }
+    .frame(width: 520, height: service.provider == .chatGPT ? 490 : 410)
+    .task {
+      if service.provider == .chatGPT, service.chatGPTAuth?.isValid == true {
+        await refreshChatGPTModels()
+      }
+    }
+    .onDisappear {
+      signInTask?.cancel()
+    }
+  }
+
+  @ViewBuilder
+  private var chatGPTModelRow: some View {
+    if service.chatGPTAuth?.isValid != true {
+      LabeledContent("模型") {
+        Text("登录后自动获取")
+          .foregroundStyle(.secondary)
+      }
+    } else if isLoadingModels && service.availableModels.isEmpty {
+      LabeledContent("模型") {
+        HStack(spacing: 6) {
+          ProgressView().controlSize(.small)
+          Text("正在获取可用模型…")
+            .foregroundStyle(.secondary)
+        }
+      }
+    } else if !service.availableModels.isEmpty {
+      HStack(spacing: 8) {
+        Picker("模型", selection: $service.model) {
+          if !service.model.isEmpty
+            && !service.availableModels.contains(where: { $0.slug == service.model })
+          {
+            Text(service.model).tag(service.model)
+          }
+          ForEach(service.availableModels) { option in
+            Text(option.pickerTitle).tag(option.slug)
+          }
+        }
+        .pickerStyle(.menu)
+
+        Button {
+          Task { await refreshChatGPTModels() }
+        } label: {
+          if isLoadingModels {
+            ProgressView().controlSize(.small)
+          } else {
+            Image(systemName: "arrow.clockwise")
+          }
+        }
+        .buttonStyle(.borderless)
+        .disabled(isLoadingModels)
+        .help("从 ChatGPT 服务端刷新模型列表")
+      }
+    } else {
+      HStack(spacing: 8) {
+        LabeledContent("模型") {
+          Text("未能获取模型列表")
+            .foregroundStyle(.secondary)
+        }
+        Button("重新获取") {
+          Task { await refreshChatGPTModels() }
+        }
+        .controlSize(.small)
+        .disabled(isLoadingModels)
+      }
+    }
+  }
+
+  @MainActor
+  private func startSignIn() {
+    signInTask?.cancel()
+    authError = nil
+    validationMessage = nil
+    modelsError = nil
+    isSigningIn = true
+    signInTask = Task {
+      defer {
+        isSigningIn = false
+        signInTask = nil
+      }
+      do {
+        let session = try await ChatGPTAuthService.signIn()
+        service.chatGPTAuth = session
+        await refreshChatGPTModels()
+      } catch is CancellationError {
+        // 用户主动取消登录，无需提示错误
+      } catch {
+        authError = error.localizedDescription
+      }
+    }
+  }
+
+  @MainActor
+  private func refreshChatGPTModels() async {
+    guard service.provider == .chatGPT, service.chatGPTAuth?.isValid == true else { return }
+    isLoadingModels = true
+    modelsError = nil
+    defer { isLoadingModels = false }
+    do {
+      let models = try await ChatGPTQuickAskProviderAdapter.fetchModels(service: service)
+      service.availableModels = models
+      if service.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        || !models.contains(where: { $0.slug == service.model })
+      {
+        service.model = models.first?.slug ?? ""
+      }
+    } catch is CancellationError {
+      // ignore
+    } catch {
+      modelsError = error.localizedDescription
+    }
   }
 
   @MainActor

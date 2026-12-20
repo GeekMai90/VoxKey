@@ -1,4 +1,50 @@
+import AppKit
 import SwiftUI
+
+enum AppAppearance: String, CaseIterable, Identifiable, Sendable {
+  static let storageKey = "app.appearance"
+
+  case system
+  case light
+  case dark
+
+  var id: Self { self }
+
+  var title: String {
+    switch self {
+    case .system: "跟随系统"
+    case .light: "亮色"
+    case .dark: "暗色"
+    }
+  }
+
+  var colorScheme: ColorScheme? {
+    switch self {
+    case .system: nil
+    case .light: .light
+    case .dark: .dark
+    }
+  }
+
+  var nsAppearance: NSAppearance? {
+    switch self {
+    case .system: nil
+    case .light: NSAppearance(named: .aqua)
+    case .dark: NSAppearance(named: .darkAqua)
+    }
+  }
+
+  @MainActor
+  func apply() {
+    NSApp?.appearance = nsAppearance
+  }
+
+  @MainActor
+  static func applyStored(store: UserDefaults = .standard) {
+    let raw = store.string(forKey: storageKey) ?? AppAppearance.system.rawValue
+    (AppAppearance(rawValue: raw) ?? .system).apply()
+  }
+}
 
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"

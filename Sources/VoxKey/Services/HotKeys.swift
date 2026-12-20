@@ -75,6 +75,7 @@ enum ShortcutSlot: Hashable, Sendable {
   private var fnRunLoopSource: CFRunLoopSource?
   private var isFnPhysicallyDown = false
   private var fnRecordPendingSolo = false
+  private var fnRecordPendingMods: CGEventFlags = []
   private var pendingSoloFnSlot: ShortcutSlot?
   private var pendingSoloFnTask: Task<Void, Never>?
   private var localFlagsMonitor: Any?
@@ -390,6 +391,9 @@ enum ShortcutSlot: Hashable, Sendable {
       if nsFlag == .command { cgMods.insert(.maskCommand) }
       suffix.removeFirst()
     }
+    if hasFn && suffix.isEmpty {
+      return (true, mask, cgMods, nil, "")
+    }
     guard let code = names.first(where: { $0.value == suffix })?.key else { return nil }
     return (hasFn, mask, cgMods, code, suffix)
   }
@@ -561,6 +565,24 @@ enum ShortcutSlot: Hashable, Sendable {
     pendingSoloFnSlot = nil
   }
 
+  private func cgModifierPrefix(_ flags: CGEventFlags) -> String {
+    var result = ""
+    if flags.contains(.maskControl) { result += "⌃" }
+    if flags.contains(.maskAlternate) { result += "⌥" }
+    if flags.contains(.maskShift) { result += "⇧" }
+    if flags.contains(.maskCommand) { result += "⌘" }
+    return result
+  }
+
+  private func nsModifierFlagsToCG(_ flags: NSEvent.ModifierFlags) -> CGEventFlags {
+    var result: CGEventFlags = []
+    if flags.contains(.control) { result.insert(.maskControl) }
+    if flags.contains(.option) { result.insert(.maskAlternate) }
+    if flags.contains(.shift) { result.insert(.maskShift) }
+    if flags.contains(.command) { result.insert(.maskCommand) }
+    return result
+  }
+
   private func handleFnEvent(type: CGEventType, event: CGEvent) -> Bool {
     let relevantMods: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
     let flags = event.flags
@@ -575,21 +597,36 @@ enum ShortcutSlot: Hashable, Sendable {
       }
     }
 
-    // 录制模式：直接从最底层 CGEvent 捕获单独 Fn 或 Fn + 任意键
+    // 录制模式：直接从最底层 CGEvent 捕获单独 Fn、Fn + 修饰键（如 Fn⇧）或 Fn + 任意键
     if let editingSlot = editing {
       if type == .flagsChanged {
-        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-        if keyCode == 63 || keyCode == 179 {
-          let extra = flags.intersection(relevantMods)
-          if isFnPhysicallyDown && extra.isEmpty {
-            fnRecordPendingSolo = true
-          } else if !isFnPhysicallyDown && fnRecordPendingSolo {
+        let extra = flags.intersection(relevantMods)
+        if isFnPhysicallyDown {
+          if extra.isEmpty {
+            if !fnRecordPendingMods.isEmpty {
+              // 按住 Fn 期间按过修饰键后松开了修饰键，提交 Fn + 修饰键组合
+              let committed = fnRecordPendingMods
+              fnRecordPendingMods = []
+              fnRecordPendingSolo = false
+              set(editingSlot, "Fn" + cgModifierPrefix(committed))
+            } else {
+              fnRecordPendingSolo = true
+            }
+          } else {
+            fnRecordPendingSolo = false
+            fnRecordPendingMods.formUnion(extra)
+          }
+        } else {
+          if !fnRecordPendingMods.isEmpty {
+            // 先松开了 Fn，提交 Fn + 修饰键组合
+            let committed = fnRecordPendingMods
+            fnRecordPendingMods = []
+            fnRecordPendingSolo = false
+            set(editingSlot, "Fn" + cgModifierPrefix(committed))
+          } else if fnRecordPendingSolo {
             fnRecordPendingSolo = false
             set(editingSlot, "Fn")
           }
-        } else {
-          // 期间按下了其他修饰键，取消单按 Fn 候选
-          fnRecordPendingSolo = false
         }
         return false
       }
@@ -602,6 +639,7 @@ enum ShortcutSlot: Hashable, Sendable {
         return true
       }
       fnRecordPendingSolo = false
+      fnRecordPendingMods = []
       if code == 53 {
         cancel()
         return true
@@ -669,14 +707,18 @@ enum ShortcutSlot: Hashable, Sendable {
 
       // 1. 单独 Fn 按下
       if (keyCode == 63 || keyCode == 179), !wasFnDown, isFnPhysicallyDown, extra.isEmpty,
-        let soloSlot = fnBindings.first(where: { $0.value.keyCode == nil })?.key
+        let soloSlot = fnBindings.first(where: {
+          $0.value.keyCode == nil && $0.value.extraModifiers.isEmpty
+        })?.key
       {
-        let hasComboFn = fnBindings.values.contains { $0.keyCode != nil }
+        let hasComboFn = fnBindings.values.contains {
+          $0.keyCode != nil || !$0.extraModifiers.isEmpty
+        }
         if !hasComboFn {
           activeFnSlots.insert(soloSlot)
           handle(soloSlot, true)
         } else {
-          // 同时绑定了单键 Fn 与 Fn+组合键时，等待 160ms 消歧，避免按 Fn+空格 误触单键 Fn
+          // 同时绑定了单键 Fn 与 Fn+组合键时，等待 160ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
           cancelPendingSoloFn()
           pendingSoloFnSlot = soloSlot
           pendingSoloFnTask = Task { @MainActor [weak self] in
@@ -691,12 +733,21 @@ enum ShortcutSlot: Hashable, Sendable {
         return false
       }
 
-      // 2. 按住 Fn 期间又按下了其他修饰键，取消单键 Fn 候选
+      // 2. 按住 Fn 期间又按下了其他修饰键：取消单键 Fn 候选，并匹配 Fn + 纯修饰键组合（如 Fn⇧）
       if !extra.isEmpty {
         cancelPendingSoloFn()
+        if isFnPhysicallyDown,
+          let modSlot = fnBindings.first(where: {
+            $0.value.keyCode == nil && $0.value.extraModifiers == extra
+          })?.key,
+          !activeFnSlots.contains(modSlot)
+        {
+          activeFnSlots.insert(modSlot)
+          handle(modSlot, true)
+        }
       }
 
-      // 3. Fn 松开
+      // 3. 松开 Fn 或松开 Fn+修饰键中的任意修饰键
       if !flags.contains(.maskSecondaryFn) {
         if let pending = pendingSoloFnSlot {
           // 在 160ms 消歧窗口内快速点按并松开了单键 Fn，补发一次完整短按
@@ -710,6 +761,17 @@ enum ShortcutSlot: Hashable, Sendable {
           for slot in released {
             handle(slot, false)
           }
+        }
+      } else {
+        let releasedModSlots = activeFnSlots.filter { slot in
+          guard let binding = fnBindings[slot],
+            binding.keyCode == nil, !binding.extraModifiers.isEmpty
+          else { return false }
+          return !flags.contains(binding.extraModifiers)
+        }
+        for slot in releasedModSlots {
+          activeFnSlots.remove(slot)
+          handle(slot, false)
         }
       }
       return false
@@ -742,24 +804,43 @@ enum ShortcutSlot: Hashable, Sendable {
     editing = slot
     isFnPhysicallyDown = NSEvent.modifierFlags.contains(.function)
     fnRecordPendingSolo = false
+    fnRecordPendingMods = []
     ensureFnEventTapIfNeeded()
 
     localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
       [weak self] event in
       guard let self, let editingSlot = self.editing else { return event }
-      let extra = event.modifierFlags.intersection([.control, .option, .shift, .command])
+      // 当底层 CGEventTap 已启用时，flagsChanged 已由 handleFnEvent 处理，避免重复触发
+      if self.fnEventTap != nil { return event }
+      let extra = self.nsModifierFlagsToCG(event.modifierFlags)
       if event.keyCode == 63 || event.keyCode == 179 {
         self.isFnPhysicallyDown = event.modifierFlags.contains(.function)
-        if self.isFnPhysicallyDown && extra.isEmpty {
-          self.fnRecordPendingSolo = true
-        } else if !self.isFnPhysicallyDown && self.fnRecordPendingSolo {
+      } else if !event.modifierFlags.contains(.function) {
+        self.isFnPhysicallyDown = false
+      }
+      if self.isFnPhysicallyDown {
+        if extra.isEmpty {
+          if !self.fnRecordPendingMods.isEmpty {
+            let committed = self.fnRecordPendingMods
+            self.fnRecordPendingMods = []
+            self.fnRecordPendingSolo = false
+            self.set(editingSlot, "Fn" + self.cgModifierPrefix(committed))
+          } else {
+            self.fnRecordPendingSolo = true
+          }
+        } else {
           self.fnRecordPendingSolo = false
-          self.set(editingSlot, "Fn")
+          self.fnRecordPendingMods.formUnion(extra)
         }
       } else {
-        self.fnRecordPendingSolo = false
-        if !event.modifierFlags.contains(.function) {
-          self.isFnPhysicallyDown = false
+        if !self.fnRecordPendingMods.isEmpty {
+          let committed = self.fnRecordPendingMods
+          self.fnRecordPendingMods = []
+          self.fnRecordPendingSolo = false
+          self.set(editingSlot, "Fn" + self.cgModifierPrefix(committed))
+        } else if self.fnRecordPendingSolo {
+          self.fnRecordPendingSolo = false
+          self.set(editingSlot, "Fn")
         }
       }
       return event
@@ -770,6 +851,7 @@ enum ShortcutSlot: Hashable, Sendable {
       let code = Int(event.keyCode)
       if code == 63 || code == 179 { return nil }
       self.fnRecordPendingSolo = false
+      self.fnRecordPendingMods = []
       if code == 53 {
         cancel()
         return nil
@@ -806,6 +888,7 @@ enum ShortcutSlot: Hashable, Sendable {
     localFlagsMonitor = nil
     editing = nil
     fnRecordPendingSolo = false
+    fnRecordPendingMods = []
     if fnBindings.isEmpty {
       stopFnEventTap()
     }
