@@ -58,8 +58,200 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
 
   }
 
+  private static let bytesPerSecond = 32_000
+  private static let maxBatchSegmentBytes = 48 * bytesPerSecond
+  /// 实时流式滚动切段：超过 35 秒且检测到 0.5 秒自然换气静音即静默切段，最迟 52 秒硬切，避免触碰单会话时长上限。
+  private static let softRollBytes = 35 * bytesPerSecond
+  private static let hardRollBytes = 52 * bytesPerSecond
+  private static let rollSilenceBytes = bytesPerSecond / 2
+
   private static func recognize(
     _ key: String, _ resource: String, _ words: [String], _ audio: AsyncStream<Data>
+  ) async throws -> String {
+    var iterator = audio.makeAsyncIterator()
+    guard let firstChunk = await iterator.next() else {
+      throw VoxError("未检测到语音", retryable: false)
+    }
+
+    // 1. 批量模式（重试 / 历史重新转写）：首包即超过 1 秒音频
+    if firstChunk.count > bytesPerSecond {
+      var fullAudio = firstChunk
+      while let more = await iterator.next() {
+        fullAudio.append(more)
+      }
+      if fullAudio.count <= maxBatchSegmentBytes {
+        var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
+        return try await recognizeSingleSession(
+          key, resource, words, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true)
+      }
+      let segments = splitAtSilence(fullAudio, maxSegmentBytes: maxBatchSegmentBytes)
+      logger.info("Batch ASR splitting \(fullAudio.count) bytes into \(segments.count) concurrent segments")
+      let orderedParts: [(Int, String)] = try await withThrowingTaskGroup(
+        of: (Int, String).self
+      ) { group in
+        for (index, segment) in segments.enumerated() {
+          group.addTask {
+            do {
+              var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
+              let text = try await recognizeSingleSession(
+                key, resource, words, firstChunk: segment, iterator: &emptyIt, pacedBatch: true)
+              return (index, text.trimmingCharacters(in: .whitespacesAndNewlines))
+            } catch let error as VoxError where !error.retryable {
+              return (index, "")
+            }
+          }
+        }
+        var results: [(Int, String)] = []
+        for try await item in group {
+          results.append(item)
+        }
+        return results
+      }
+      let merged = orderedParts.sorted { $0.0 < $1.0 }.map(\.1).filter { !$0.isEmpty }.joined()
+      guard !merged.isEmpty else {
+        throw VoxError("未检测到语音，请重试", retryable: false)
+      }
+      return merged
+    }
+
+    // 2. 实时云端流式模式：VAD 换气自动滚动分段识别
+    func launchSegmentStream() -> (
+      continuation: AsyncStream<Data>.Continuation, task: Task<String, Error>
+    ) {
+      let pipe = AsyncStream<Data>.makeStream()
+      let task = Task<String, Error> {
+        var segIt = pipe.stream.makeAsyncIterator()
+        guard let first = await segIt.next() else {
+          throw VoxError("未检测到语音", retryable: false)
+        }
+        return try await recognizeSingleSession(
+          key, resource, words, firstChunk: first, iterator: &segIt, pacedBatch: false)
+      }
+      return (pipe.continuation, task)
+    }
+
+    var segmentTasks: [Task<String, Error>] = []
+    var current = launchSegmentStream()
+    segmentTasks.append(current.task)
+    defer {
+      current.continuation.finish()
+      for task in segmentTasks { task.cancel() }
+    }
+
+    var sessionHasSpeech = false
+    var sessionBytes = 0
+    var trailingSilenceBytes = 0
+
+    var nextChunk: Data? = firstChunk
+    while let chunk = nextChunk {
+      try Task.checkCancellation()
+      current.continuation.yield(chunk)
+
+      let audible = hasAudibleAudio(chunk)
+      if audible {
+        sessionHasSpeech = true
+        trailingSilenceBytes = 0
+      } else if sessionHasSpeech {
+        trailingSilenceBytes += chunk.count
+      }
+      if sessionHasSpeech {
+        sessionBytes += chunk.count
+      }
+
+      let shouldRoll =
+        (sessionBytes >= softRollBytes && trailingSilenceBytes >= rollSilenceBytes)
+        || sessionBytes >= hardRollBytes
+      if shouldRoll {
+        logger.info(
+          "Rolling cloud ASR segment at \(sessionBytes / bytesPerSecond)s (silence \(trailingSilenceBytes)B)"
+        )
+        current.continuation.finish()
+        current = launchSegmentStream()
+        segmentTasks.append(current.task)
+        sessionHasSpeech = false
+        sessionBytes = 0
+        trailingSilenceBytes = 0
+      }
+
+      nextChunk = await iterator.next()
+    }
+    current.continuation.finish()
+
+    var transcripts: [String] = []
+    for (index, task) in segmentTasks.enumerated() {
+      try Task.checkCancellation()
+      do {
+        let part = try await task.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !part.isEmpty { transcripts.append(part) }
+      } catch let error as VoxError where !error.retryable {
+        // 切段后末尾若没有继续说话，纯静音尾段直接忽略
+        if segmentTasks.count > 1 && index > 0 { continue }
+        throw error
+      }
+    }
+
+    let merged = transcripts.joined()
+    guard !merged.isEmpty else {
+      throw VoxError("未检测到语音，请重试", retryable: false)
+    }
+    return merged
+  }
+
+  /// 按最大字节数切分 16kHz 16-bit PCM 音频，优先在每段末尾 6 秒窗口内寻找最安静的 200ms 停顿点切分。
+  private static func splitAtSilence(_ pcm: Data, maxSegmentBytes: Int) -> [Data] {
+    let alignedTotal = pcm.count - (pcm.count % 2)
+    guard alignedTotal > maxSegmentBytes else {
+      return [Data(pcm.prefix(alignedTotal))]
+    }
+    let windowBytes = 6 * bytesPerSecond
+    let stepBytes = 6_400 // 200ms
+    var segments: [Data] = []
+    var start = 0
+    while start < alignedTotal {
+      let remaining = alignedTotal - start
+      if remaining <= maxSegmentBytes {
+        segments.append(Data(pcm[start..<alignedTotal]))
+        break
+      }
+      let idealEnd = start + maxSegmentBytes
+      let searchStart = max(start + bytesPerSecond * 10, idealEnd - windowBytes)
+      var bestSplit = idealEnd
+      var lowestEnergy = Double.greatestFiniteMagnitude
+      var pos = searchStart
+      while pos + stepBytes <= idealEnd {
+        let energy = rmsEnergy(pcm, range: pos..<(pos + stepBytes))
+        if energy < lowestEnergy {
+          lowestEnergy = energy
+          bestSplit = pos + stepBytes / 2
+        }
+        pos += stepBytes
+      }
+      bestSplit -= bestSplit % 2
+      segments.append(Data(pcm[start..<bestSplit]))
+      start = bestSplit
+    }
+    return segments
+  }
+
+  private static func rmsEnergy(_ pcm: Data, range: Range<Int>) -> Double {
+    pcm.withUnsafeBytes { bytes in
+      let sampleStart = range.lowerBound / 2
+      let sampleEnd = range.upperBound / 2
+      guard sampleEnd > sampleStart else { return 0 }
+      let samples = bytes.bindMemory(to: Int16.self)
+      var sum = 0.0
+      for i in sampleStart..<sampleEnd {
+        let v = Double(samples[i]) / 32_768
+        sum += v * v
+      }
+      return sqrt(sum / Double(sampleEnd - sampleStart))
+    }
+  }
+
+  private static func recognizeSingleSession(
+    _ key: String, _ resource: String, _ words: [String],
+    firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator,
+    pacedBatch: Bool
   ) async throws -> String {
     let accuracyFirst = UserDefaults.standard.bool(forKey: accuracyKey)
     let endpoint = accuracyFirst ? "bigmodel_nostream" : "bigmodel_async"
@@ -91,7 +283,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       session.invalidateAndCancel()
     }
     do {
-      for await chunk in audio {
+      var currentChunk: Data? = firstChunk
+      while let chunk = currentChunk {
         try Task.checkCancellation()
         byteCount += chunk.count
         uploadBuffer.append(chunk)
@@ -102,6 +295,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
             if uploadBuffer.count > preRollBytes {
               uploadBuffer = Data(uploadBuffer.suffix(preRollBytes))
             }
+            currentChunk = await iterator.next()
             continue
           }
           var request = URLRequest(
@@ -122,13 +316,19 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
 
         // 保留最多 200 ms 作为结束包，双向流式模式在录音时同步识别其余音频。
         if let socket {
+          let needsPacing = pacedBatch || uploadBuffer.count > packetBytes * 4
           while uploadBuffer.count > packetBytes {
             try Task.checkCancellation()
             let packet = Data(uploadBuffer.prefix(packetBytes))
             uploadBuffer.removeFirst(packetBytes)
             try await socket.send(.data(frame(0x20, packet)))
+            if needsPacing {
+              // 批量重传时以约 16x 实时速度温和节流，避免瞬间突发几百帧触发网关断连（Socket is not connected）。
+              try await Task.sleep(for: .milliseconds(12))
+            }
           }
         }
+        currentChunk = await iterator.next()
       }
 
       if !byteCount.isMultiple(of: 2) {
@@ -136,10 +336,10 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         if !uploadBuffer.isEmpty { uploadBuffer.removeLast() }
       }
       guard byteCount >= 3_200 else {
-        throw VoxError("录音时间太短，没有录到可识别的语音", retryable: false)
+        throw VoxError("录音时间太短，未检测到语音", retryable: false)
       }
       guard let socket, let receiver else {
-        throw VoxError("没有录到声音，请说话后再结束", retryable: false)
+        throw VoxError("未检测到语音", retryable: false)
       }
 
       try Task.checkCancellation()
@@ -161,7 +361,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     } catch let error as VoxError {
       if let logID = (socket?.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Tt-Logid")
       {
-        throw VoxError("\(error.message)（火山引擎日志 ID：\(logID)）", retryable: error.retryable)
+        logger.error(
+          "ASR error: \(error.message, privacy: .public) (logID: \(logID, privacy: .public))")
       }
       throw error
     } catch {
@@ -208,7 +409,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       if !text.isEmpty { transcript = text }
       if last {
         guard !transcript.isEmpty else {
-          throw VoxError("没有识别到语音，请重试", retryable: false)
+          throw VoxError("未检测到语音，请重试", retryable: false)
         }
         return transcript
       }

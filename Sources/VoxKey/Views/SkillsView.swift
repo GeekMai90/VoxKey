@@ -20,16 +20,41 @@ struct SkillsView: View {
   ]
 
   var body: some View {
-    Form {
-      Section {
-        Toggle("全局技能", isOn: $model.enabled).font(.headline)
-        editor($model.prompt, label: "全局提示词", height: 92)
-      } footer: {
-        Text("未命中场景时使用全局技能。关闭全局技能后，未匹配的听写直接输出识别原文。")
-      }
+    ScrollView {
+      VStack(alignment: .leading, spacing: 24) {
+        SettingsCard {
+          HStack(spacing: 5) {
+            Text("全局技能")
+            InfoPopoverButton(
+              "未命中场景时使用全局技能。关闭全局技能后，未匹配的听写直接输出识别原文。",
+              title: "全局技能"
+            )
+          }
+        } content: {
+          VStack(alignment: .leading, spacing: 12) {
+            HStack {
+              Text("启用全局技能")
+                .font(.system(size: 13, weight: .medium))
+              Spacer()
+              Toggle("全局技能", isOn: $model.enabled)
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+            editor($model.prompt, label: "全局提示词", height: 92)
+          }
+          .padding(16)
+        }
 
-      Section {
-        HStack(alignment: .top, spacing: 18) {
+        SettingsCard {
+          HStack(spacing: 5) {
+            Text("场景技能")
+            InfoPopoverButton(
+              "按开始听写时的前台应用匹配。每个应用只绑定一个场景，问答和翻译不受技能影响。",
+              title: "场景技能"
+            )
+          }
+        } content: {
+          HStack(alignment: .top, spacing: 18) {
           VStack(spacing: 10) {
             HStack {
               Text("场景技能").font(.headline)
@@ -128,14 +153,17 @@ struct SkillsView: View {
               .frame(maxWidth: .infinity, minHeight: 340)
           }
         }
-        .padding(.vertical, 4)
-      } footer: {
-        Text("按开始听写时的前台应用匹配。每个应用只绑定一个场景，问答和翻译不受技能影响。")
+          .padding(16)
+        }
       }
+      .padding(.horizontal, PageLayout.horizontalPadding)
+      .padding(.top, 20)
+      .padding(.bottom, 36)
     }
-    .formStyle(.grouped)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(.background)
     .toggleStyle(.switch)
-    .navigationTitle("技能")
+    .largeToolbarTitle("技能")
     .onAppear { selected = model.scenes.first?.id }
     .onChange(of: model) { model.save() }
     .alert("更改应用绑定？", isPresented: $moving) {

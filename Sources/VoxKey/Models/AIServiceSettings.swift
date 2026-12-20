@@ -6,6 +6,11 @@ enum SpeechServiceProvider: String, CaseIterable, Codable, Identifiable, Sendabl
   var id: Self { self }
   var title: String { "豆包 · 火山引擎" }
   var defaultResourceID: String { "volc.seedasr.sauc.duration" }
+  var iconAssetName: String {
+    switch self {
+    case .doubao: "ProviderDoubao"
+    }
+  }
 
   func makeAdapter() -> any SpeechRecognitionProviderAdapter {
     switch self {
@@ -39,6 +44,11 @@ enum TextModelProvider: String, CaseIterable, Codable, Identifiable, Sendable {
 
   var id: Self { self }
   var title: String { "DeepSeek" }
+  var iconAssetName: String {
+    switch self {
+    case .deepSeek: "ProviderDeepSeek"
+    }
+  }
 
   func makeAdapter() -> any TextProcessingProviderAdapter {
     switch self {
@@ -100,20 +110,24 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     }
   }
 
-  mutating func addSpeechService(_ provider: SpeechServiceProvider) {
+  @discardableResult
+  mutating func addSpeechService(_ provider: SpeechServiceProvider) -> SpeechService {
     let number = speechServices.filter { $0.provider == provider }.count + 1
     let name = number == 1 ? provider.title : "\(provider.title) \(number)"
     let service = SpeechService(name: name, provider: provider)
     speechServices.append(service)
     selectedSpeechServiceID = service.id
+    return service
   }
 
-  mutating func addTextService(_ provider: TextModelProvider) {
+  @discardableResult
+  mutating func addTextService(_ provider: TextModelProvider) -> TextModelService {
     let number = textServices.filter { $0.provider == provider }.count + 1
     let name = number == 1 ? provider.title : "\(provider.title) \(number)"
     let service = TextModelService(name: name, provider: provider)
     textServices.append(service)
     selectedTextServiceID = service.id
+    return service
   }
 
   mutating func removeSpeechService(id: UUID) {

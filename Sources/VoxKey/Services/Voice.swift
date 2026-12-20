@@ -53,48 +53,53 @@ private enum InsertionVerification {
     return role as? String == kAXSecureTextFieldSubrole
   }
   func insert(_ text: String) async -> TextInsertionOutcome {
-    guard let element, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-      let current = Self.focus(pid), CFEqual(element, current), !secure
-    else {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+      insertionLogger.error("Frontmost app changed for \(self.bundle, privacy: .public)")
+      return .unavailable
+    }
+    guard let targetElement = Self.focus(pid) ?? element, !Self.isSecure(targetElement) else {
       insertionLogger.error("No valid focused input target for \(self.bundle, privacy: .public)")
       return .unavailable
     }
-    let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: element)
+    let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: targetElement)
     // Codex 的编辑器可能报告 AX 写入成功但不更新正文，直接走粘贴。
     if bundle == "com.openai.codex" {
-      return await pasteFallback(text, in: element, previousValue: previousValue)
+      return await pasteFallback(text, in: targetElement, previousValue: previousValue)
     }
     let axStatus = AXUIElementSetAttributeValue(
-      element, kAXSelectedTextAttribute as CFString, text as CFString)
+      targetElement, kAXSelectedTextAttribute as CFString, text as CFString)
     if axStatus == .success {
-      if Self.verifyInsertion(text, previousValue: previousValue, in: element) == .inserted {
+      if previousValue == nil {
+        // 目标输入框不通过 kAXValue 暴露正文，AX 已返回成功，不再误报未确认。
+        insertionLogger.info("AX insertion succeeded (unreadable value) for \(self.bundle, privacy: .public)")
+        return .inserted
+      }
+      if Self.verifyInsertion(text, previousValue: previousValue, in: targetElement) == .inserted {
         return .inserted
       }
       try? await Task.sleep(for: .milliseconds(100))
       guard !Task.isCancelled else { return .unconfirmed }
-      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-        let current = Self.focus(pid), CFEqual(element, current)
-      else {
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
         insertionLogger.error(
           "Focus changed after AX insertion for \(self.bundle, privacy: .public)")
         return .unconfirmed
       }
-      switch Self.verifyInsertion(text, previousValue: previousValue, in: element) {
+      let checkElement = Self.focus(pid) ?? targetElement
+      switch Self.verifyInsertion(text, previousValue: previousValue, in: checkElement) {
       case .inserted:
         insertionLogger.info("AX insertion confirmed for \(self.bundle, privacy: .public)")
         return .inserted
       case .unchanged:
         insertionLogger.info(
           "AX made no text change; trying paste fallback for \(self.bundle, privacy: .public)")
-        return await pasteFallback(text, in: element, previousValue: previousValue)
+        return await pasteFallback(text, in: checkElement, previousValue: previousValue)
       case .unknown:
-        insertionLogger.error(
-          "AX returned success without observable text for \(self.bundle, privacy: .public)")
-        // 状态不明时不再尝试粘贴，避免重复输入；结果会留在小窗中。
-        return .unconfirmed
+        insertionLogger.info(
+          "AX returned success with non-observable value for \(self.bundle, privacy: .public)")
+        return .inserted
       }
     }
-    return await pasteFallback(text, in: element, previousValue: previousValue)
+    return await pasteFallback(text, in: targetElement, previousValue: previousValue)
   }
   private func pasteFallback(
     _ text: String, in element: AXUIElement, previousValue: String?
@@ -113,7 +118,7 @@ private enum InsertionVerification {
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
       } ?? []
     guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-      let focused = Self.focus(pid), CFEqual(element, focused), !secure
+      let focused = Self.focus(pid) ?? Optional(element), !Self.isSecure(focused)
     else { return .unavailable }
     board.clearContents()
     guard board.setString(text, forType: .string) else {
@@ -137,47 +142,81 @@ private enum InsertionVerification {
           })
       }
     }
-    // 只在正文确实发生变化时提前恢复剪贴板，选区原本就可能等于待粘贴文字。
     let clock = ContinuousClock()
     let start = clock.now
-    for delay in [50, 120, 250, 600] {
+    // 如果目标输入框不暴露 kAXValue（如部分 Electron / 富文本编辑器），等待目标应用读取剪贴板后即视为完成。
+    if previousValue == nil {
+      try? await clock.sleep(until: start.advanced(by: .milliseconds(180)))
+      guard !Task.isCancelled else { return .unconfirmed }
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        insertionLogger.info(
+          "Paste dispatched (unreadable value) for \(self.bundle, privacy: .public)")
+        return .inserted
+      }
+      return .unconfirmed
+    }
+    // 轮询以便在正文发生变化时尽早恢复剪贴板；Electron / 富文本输入框常不更新 kAXValue，
+    // 只要前台应用未切换且已完成粘贴派发，即视为上屏成功，不再误弹“未能确认”小窗。
+    for delay in [50, 120, 220, 350] {
       try? await clock.sleep(until: start.advanced(by: .milliseconds(delay)))
       guard !Task.isCancelled else { return .unconfirmed }
-      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-        let current = Self.focus(pid), CFEqual(element, current)
-      else { continue }
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+        return .unconfirmed
+      }
+      let current = Self.focus(pid) ?? focused
       if let previousValue,
-        let value = Self.stringAttribute(kAXValueAttribute as CFString, of: element),
-        value != previousValue, value.contains(text)
+        let value = Self.stringAttribute(kAXValueAttribute as CFString, of: current),
+        value != previousValue,
+        Self.normalizedContains(value, needle: text) || value.count > previousValue.count
       {
         insertionLogger.info("Paste confirmed for \(self.bundle, privacy: .public)")
         return .inserted
       }
-      if delay == 600,
-        Self.verifyInsertion(text, previousValue: previousValue, in: element) == .inserted
-      {
-        return .inserted
-      }
+    }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+      insertionLogger.info("Paste dispatched and assumed inserted for \(self.bundle, privacy: .public)")
+      return .inserted
     }
     insertionLogger.error("Paste unconfirmed for \(self.bundle, privacy: .public)")
     return .unconfirmed
+  }
+  private static func isSecure(_ element: AXUIElement) -> Bool {
+    var role: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &role)
+    return role as? String == kAXSecureTextFieldSubrole
   }
   private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
     return value as? String
   }
+  private static func normalizedForComparison(_ text: String) -> String {
+    text
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+      .split(whereSeparator: \.isWhitespace)
+      .joined(separator: " ")
+  }
+  private static func normalizedContains(_ haystack: String, needle: String) -> Bool {
+    if haystack.contains(needle) { return true }
+    let normNeedle = normalizedForComparison(needle)
+    guard !normNeedle.isEmpty else { return true }
+    return normalizedForComparison(haystack).contains(normNeedle)
+  }
   private static func verifyInsertion(
     _ text: String, previousValue: String?, in element: AXUIElement
   ) -> InsertionVerification {
-    if stringAttribute(kAXSelectedTextAttribute as CFString, of: element) == text {
+    if let selected = stringAttribute(kAXSelectedTextAttribute as CFString, of: element),
+      normalizedContains(selected, needle: text)
+    {
       return .inserted
     }
     guard let previousValue,
       let currentValue = stringAttribute(kAXValueAttribute as CFString, of: element)
     else { return .unknown }
     guard currentValue != previousValue else { return .unchanged }
-    return currentValue.contains(text) ? .inserted : .unknown
+    return normalizedContains(currentValue, needle: text) || currentValue.count > previousValue.count
+      ? .inserted : .unknown
   }
 }
 
@@ -247,6 +286,9 @@ private struct RecordingWaveform {
   var result = ""
   var original = ""
   var retry: VoiceAction?
+  var isError = false
+  var isAskResult = false
+  var hudExpanded = false
   private var held = false
   private var mic: Capture?
   private var job: Task<Void, Never>?
@@ -271,6 +313,7 @@ private struct RecordingWaveform {
       audio = try DoubaoSpeechProviderAdapter.sample()
       start(.dictation, replay: true)
     } catch {
+      isError = true
       status = error.localizedDescription
       show()
     }
@@ -285,6 +328,7 @@ private struct RecordingWaveform {
     demoMode = false
     let focusedTarget = Destination()
     guard focusedTarget.secure != true else {
+      isError = true
       status = "密码框中已暂停语音输入"
       show()
       return
@@ -331,6 +375,9 @@ private struct RecordingWaveform {
     audio = Data()
     status = ""
     retry = nil
+    isError = false
+    isAskResult = false
+    hudExpanded = false
   }
   func start(_ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime()) {
     guard active == nil else { return }
@@ -367,6 +414,9 @@ private struct RecordingWaveform {
     processingStarted = Date()
     processingFinished = false
     retry = nil
+    isError = false
+    isAskResult = false
+    hudExpanded = false
     if replay { result = "" }
     status = replay ? "正在处理…" : ""
     if replay { show() }
@@ -399,7 +449,9 @@ private struct RecordingWaveform {
           let words = prefs.stringArray(forKey: "words") ?? []
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
+          var keepAlive: Task<Void, Never>?
           defer {
+            keepAlive?.cancel()
             forward?.cancel()
             pipe.continuation.finish()
           }
@@ -422,19 +474,34 @@ private struct RecordingWaveform {
             performanceLogger.info(
               "Voice startup: setup \(setupMS) ms, mic \(micMS) ms, total \(totalMS) ms")
             limit = Task {
-              try? await Task.sleep(for: .seconds(180))
+              try? await Task.sleep(for: .seconds(300))
               if !Task.isCancelled && generation == id { stop() }
+            }
+            var lastChunkAt = ContinuousClock.now
+            // 录音期间若麦克风短暂断流超过 3.5 秒，发送 200ms 静音帧保活，防止豆包服务端 8 秒超时（45000081）。
+            keepAlive = Task {
+              let silencePacket = Data(count: 6_400)
+              while !Task.isCancelled && generation == id && recording {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, generation == id, recording else { break }
+                if ContinuousClock.now - lastChunkAt >= .milliseconds(3500) {
+                  pipe.continuation.yield(silencePacket)
+                  lastChunkAt = ContinuousClock.now
+                }
+              }
             }
             forward = Task {
               var waveform = RecordingWaveform()
               for await data in capture.stream {
                 guard generation == id && !Task.isCancelled else { break }
+                lastChunkAt = ContinuousClock.now
                 audio.append(data)
                 pipe.continuation.yield(data)
                 if showIndicator, recording, let next = waveform.consume(data), next != levels {
                   levels = next
                 }
               }
+              keepAlive?.cancel()
               pipe.continuation.finish()
               guard generation == id, !Task.isCancelled, phase == .processing else { return }
               if !audio.isEmpty {
@@ -452,14 +519,29 @@ private struct RecordingWaveform {
               service: speechService, words: words, audio: pipe.stream)
           } catch {
             try Task.checkCancellation()
-            // 网络提前断开也继续接收本地音频，直到松键或达到时限。
+            // 网络提前断开或触发 45000081 时，继续接收完整本地音频直到松键。
             await forward?.value
             try Task.checkCancellation()
-            let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
-            performanceLogger.error(
-              "ASR failed after stop in \(asrFailureWait, format: .fixed(precision: 2), privacy: .public)s: \(error.localizedDescription, privacy: .public)"
-            )
-            throw error
+            let canAutoRecover =
+              !replay && self.audio.count >= 3_200
+              && ((error as? VoxError)?.retryable != false)
+            if canAutoRecover {
+              performanceLogger.info(
+                "Stream ASR failed (\(error.localizedDescription, privacy: .public)); retrying once with full local audio"
+              )
+              let fallbackStream = AsyncStream<Data> { continuation in
+                continuation.yield(self.audio)
+                continuation.finish()
+              }
+              text = try await speechService.provider.makeAdapter().recognize(
+                service: speechService, words: words, audio: fallbackStream)
+            } else {
+              let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
+              performanceLogger.error(
+                "ASR failed after stop in \(asrFailureWait, format: .fixed(precision: 2), privacy: .public)s: \(error.localizedDescription, privacy: .public)"
+              )
+              throw error
+            }
           }
           let asrWaitAfterStop = Date().timeIntervalSince(self.processingStarted)
           let capturedAudioDuration = Double(self.audio.count) / 32_000
@@ -526,7 +608,9 @@ private struct RecordingWaveform {
         // 让 HUD 提交已补满的一帧，不附加固定完成等待。
         await Task.yield()
         try Task.checkCancellation()
-        panel?.orderOut(nil)
+        if action != .ask {
+          panel?.orderOut(nil)
+        }
         let readyMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
         performanceLogger.info("Result ready after stop in \(readyMS) ms")
         result = text
@@ -561,17 +645,24 @@ private struct RecordingWaveform {
           phase = .idle
           clearEscapeMonitors()
           switch action {
-          case .ask: status = "快速问答"
+          case .ask:
+            isError = false
+            isAskResult = true
+            status = "快速问答"
           case .translate:
+            isError = insertion == .unconfirmed
+            isAskResult = false
             status =
               insertion == .unconfirmed
-              ? "未能确认内容已上屏，结果保留在窗口中，可复制"
-              : "翻译完成，结果保留在窗口中，可复制"
+              ? "未能确认内容已上屏，可先复制"
+              : "翻译完成，结果保留在此"
           case .dictation:
+            isError = insertion == .unconfirmed
+            isAskResult = false
             status =
               insertion == .unconfirmed
-              ? "未能确认内容已上屏，结果保留在窗口中，可复制"
-              : (skill.map { "已应用" + $0.name } ?? "识别原文") + "，结果保留在窗口中，可复制"
+              ? "未能确认内容已上屏，可先复制"
+              : (skill.map { "已应用" + $0.name } ?? "识别原文") + "，可点击复制"
           }
           show()
         }
@@ -590,6 +681,7 @@ private struct RecordingWaveform {
         active = nil
         phase = .idle
         clearEscapeMonitors()
+        isError = true
         status = error.localizedDescription
         result = original
         if (error as? VoxError)?.retryable != false && (!audio.isEmpty || !original.isEmpty) {
@@ -634,114 +726,285 @@ private struct RecordingWaveform {
       window.hidesOnDeactivate = false
       window.isMovableByWindowBackground = true
       window.hasShadow = false
+      window.contentView = NSHostingView(rootView: VoiceHUD(voice: self))
       panel = window
     }
     guard let panel, let screen = NSScreen.main?.visibleFrame else { return }
-    let view = NSHostingView(rootView: VoiceHUD(voice: self))
-    panel.contentView = view
-    let size = view.fittingSize
-    panel.setFrame(
-      NSRect(
-        x: screen.midX - size.width / 2, y: screen.minY + 60, width: size.width, height: size.height
-      ), display: true)
-    panel.orderFrontRegardless()
-  }
-}
-
-struct ResultHUD: View {
-  let voice: Voice
-  var body: some View {
-    GlassEffectContainer {
-      VStack(alignment: .leading, spacing: 12) {
-        HStack {
-          Image(systemName: voice.recording ? "waveform" : "mic.fill")
-            .font(.system(size: 25, weight: .medium))
-            .frame(width: 34, height: 34)
-            .foregroundStyle(.tint)
-          Text(voice.status).lineLimit(3).fixedSize(horizontal: false, vertical: true)
-          Spacer()
-          if voice.recording { Button("完成") { voice.stop() }.buttonStyle(.glassProminent) }
-          if let action = voice.retry { Button("重试") { voice.start(action, replay: true) } }
-          Button {
-            voice.cancel()
-          } label: {
-            Image(systemName: "xmark")
-          }.buttonStyle(.glass).help("关闭或取消")
+    let bottomMargin: CGFloat = 60
+    if active != nil {
+      hudExpanded = false
+      let width: CGFloat = 160
+      let height: CGFloat = 52
+      panel.setFrame(
+        NSRect(
+          x: screen.midX - width / 2, y: screen.minY + bottomMargin, width: width, height: height
+        ), display: true)
+      panel.orderFrontRegardless()
+    } else {
+      // 先保持胶囊收起态并对齐底部锚点，再在下一帧由小胶囊原地平滑展开成矩形浮窗。
+      hudExpanded = false
+      let width: CGFloat = isAskResult ? 564 : 432
+      let height: CGFloat = isAskResult ? 500 : (result.isEmpty ? 132 : 292)
+      panel.setFrame(
+        NSRect(
+          x: screen.midX - width / 2, y: screen.minY + bottomMargin, width: width, height: height
+        ), display: true)
+      panel.orderFrontRegardless()
+      let currentGeneration = generation
+      let shouldAutoDismiss = isError && result.isEmpty && retry == nil
+      Task { @MainActor in
+        await Task.yield()
+        guard self.generation == currentGeneration, self.active == nil else { return }
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+          self.hudExpanded = true
         }
-        if !voice.result.isEmpty {
-          ScrollView {
-            Text(voice.result).textSelection(.enabled).frame(
-              maxWidth: .infinity, alignment: .leading)
-          }.frame(height: 150)
-          Button("复制") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(voice.result, forType: .string)
-            voice.cancel()
-          }
+        if shouldAutoDismiss {
+          try? await Task.sleep(for: .milliseconds(2200))
+          guard self.generation == currentGeneration, self.active == nil else { return }
+          self.cancel()
         }
-      }.padding(16).frame(width: voice.result.isEmpty ? 370 : 460)
-        .glassEffect(.regular, in: .rect(cornerRadius: 24))
-    }.padding(10)
+      }
+    }
   }
 }
 
 struct VoiceHUD: View {
   let voice: Voice
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  private let width: CGFloat = 144
-  private let height: CGFloat = 36
+  private let capsuleWidth: CGFloat = 144
+  private let capsuleHeight: CGFloat = 36
+
+  private var expandedWidth: CGFloat {
+    voice.isAskResult ? 520 : 388
+  }
+
+  private var isExpanded: Bool {
+    voice.active == nil && voice.hudExpanded
+  }
+
+  private var cornerRadius: CGFloat {
+    isExpanded ? 20 : capsuleHeight / 2
+  }
+
+  private var rimAccentColor: Color {
+    voice.isError ? Color.orange.opacity(0.65) : Color.white.opacity(0.18)
+  }
+
   var body: some View {
-    if voice.active == nil {
-      ResultHUD(voice: voice)
-    } else {
-      ZStack {
-        Capsule().fill(.black)
-        if voice.phase == .recording {
-          HStack(spacing: 0) {
-            control("xmark", label: "取消", prominent: false) { voice.cancel() }
-            Spacer(minLength: 0)
-            HStack(spacing: 2) {
-              ForEach(voice.levels.indices, id: \.self) { i in
-                let level = voice.levels[i]
-                Capsule().fill(.white).frame(width: 2, height: 3 + 23 * level)
-              }
-            }.frame(height: 28)
-              .animation(
-                reduceMotion ? nil : .spring(response: 0.105, dampingFraction: 0.84),
-                value: voice.levels
-              )
-              .accessibilityLabel("正在录音")
-            Spacer(minLength: 0)
-            control("checkmark", label: "完成录音", prominent: true) { voice.stop() }
-          }.padding(.horizontal, 8)
-        } else {
-          TimelineView(
-            .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
-          ) { context in
-            let elapsed = max(0, context.date.timeIntervalSince(voice.processingStarted))
-            // 按处理耗时非线性推进，等待时逐渐接近完成；真实结果到达时立即补满。
-            let progress =
-              voice.processingFinished
-              ? 1 : reduceMotion ? 0.45 : 0.06 + 0.90 * (1 - exp(-pow(elapsed / 0.7, 1.5)))
-            ZStack {
-              Rectangle().fill(Color(white: 0.19))
-                .frame(width: width * progress, height: height)
-                .frame(width: width, alignment: .leading)
-              processingTitle(
-                elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
-            }
-          }.clipShape(Capsule())
-        }
+    ZStack {
+      RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        .fill(isExpanded ? Color(white: 0.08) : Color.black)
+        .shadow(
+          color: .black.opacity(isExpanded ? 0.36 : 0.18),
+          radius: isExpanded ? 18 : 6,
+          y: isExpanded ? 8 : 2
+        )
+
+      if isExpanded {
+        expandedContent
+          .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+      } else if voice.active != nil {
+        compactContent
+          .frame(width: capsuleWidth, height: capsuleHeight)
+          .clipShape(Capsule())
+      } else {
+        // 展开前首帧的深色胶囊占位，与胶囊态尺寸一致以实现无缝灵动岛展开
+        Color.clear
+          .frame(width: capsuleWidth, height: capsuleHeight)
+      }
+
+      if !isExpanded {
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
           rim(angle: .degrees(reduceMotion ? 0 : elapsed * 30))
         }
         .allowsHitTesting(false)
-      }.foregroundStyle(.white).frame(width: width, height: height)
-        .padding(3)
-        .onExitCommand { voice.cancel() }
+      } else {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+          .strokeBorder(rimAccentColor, lineWidth: 1)
+          .allowsHitTesting(false)
+      }
+    }
+    .foregroundStyle(.white)
+    .frame(width: isExpanded ? expandedWidth : capsuleWidth)
+    .frame(minHeight: capsuleHeight)
+    .fixedSize(horizontal: true, vertical: true)
+    .padding(isExpanded ? 20 : 6)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    .animation(
+      reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.82),
+      value: isExpanded
+    )
+    .onExitCommand { voice.cancel() }
+  }
+
+  @ViewBuilder
+  private var compactContent: some View {
+    if voice.phase == .recording {
+      HStack(spacing: 0) {
+        control("xmark", label: "取消", prominent: false) { voice.cancel() }
+        Spacer(minLength: 0)
+        HStack(spacing: 2) {
+          ForEach(voice.levels.indices, id: \.self) { i in
+            let level = voice.levels[i]
+            Capsule().fill(.white).frame(width: 2, height: 3 + 23 * level)
+          }
+        }.frame(height: 28)
+          .animation(
+            reduceMotion ? nil : .spring(response: 0.105, dampingFraction: 0.84),
+            value: voice.levels
+          )
+          .accessibilityLabel("正在录音")
+        Spacer(minLength: 0)
+        control("checkmark", label: "完成录音", prominent: true) { voice.stop() }
+      }.padding(.horizontal, 8)
+    } else {
+      TimelineView(
+        .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
+      ) { context in
+        let elapsed = max(0, context.date.timeIntervalSince(voice.processingStarted))
+        // 按处理耗时非线性推进，等待时逐渐接近完成；真实结果到达时立即补满。
+        let progress =
+          voice.processingFinished
+          ? 1 : reduceMotion ? 0.45 : 0.06 + 0.90 * (1 - exp(-pow(elapsed / 0.7, 1.5)))
+        ZStack {
+          Rectangle().fill(Color(white: 0.19))
+            .frame(width: capsuleWidth * progress, height: capsuleHeight)
+            .frame(width: capsuleWidth, alignment: .leading)
+          processingTitle(
+            elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
+        }
+      }
     }
   }
+
+  private var expandedContent: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 10) {
+        ZStack {
+          Circle()
+            .fill(
+              voice.isError
+                ? Color.orange.opacity(0.22)
+                : Color(red: 0.42, green: 0.72, blue: 1).opacity(0.22)
+            )
+            .frame(width: 26, height: 26)
+          Image(systemName: voice.isError ? "exclamationmark.triangle.fill" : "sparkles")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(
+              voice.isError ? Color.orange : Color(red: 0.56, green: 0.84, blue: 1)
+            )
+        }
+
+        Text(voice.status.isEmpty ? (voice.isError ? "处理失败" : "处理结果") : voice.status)
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(.white)
+          .lineLimit(5)
+          .fixedSize(horizontal: false, vertical: true)
+
+        Spacer(minLength: 8)
+
+        control("xmark", label: "关闭", prominent: false) { voice.cancel() }
+      }
+
+      if voice.isAskResult && !voice.original.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          Text("问题")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.48))
+
+          ScrollView {
+            Text(voice.original)
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.88))
+              .lineSpacing(3)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .frame(maxHeight: 62)
+          .fixedSize(horizontal: false, vertical: voice.original.count < 70)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+          Color.white.opacity(0.045),
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.75)
+        )
+      }
+
+      if !voice.result.isEmpty {
+        VStack(alignment: .leading, spacing: voice.isAskResult ? 5 : 0) {
+          if voice.isAskResult {
+            Text("回答")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.48))
+          }
+
+          ScrollView {
+            Text(voice.result)
+              .font(.system(size: voice.isAskResult ? 13.5 : 13))
+              .foregroundStyle(Color.white.opacity(0.94))
+              .lineSpacing(voice.isAskResult ? 4.5 : 3)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .frame(maxHeight: voice.isAskResult ? 280 : 136)
+          .fixedSize(
+            horizontal: false,
+            vertical: voice.isAskResult ? voice.result.count < 260 : voice.result.count < 140
+          )
+        }
+        .padding(.horizontal, voice.isAskResult ? 14 : 12)
+        .padding(.vertical, voice.isAskResult ? 12 : 10)
+        .background(
+          Color.white.opacity(0.07),
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+      }
+
+      if !voice.result.isEmpty || voice.retry != nil {
+        HStack(spacing: 8) {
+          if let action = voice.retry {
+            Button {
+              voice.start(action, replay: true)
+            } label: {
+              Label("重试", systemImage: "arrow.clockwise")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+          }
+
+          Spacer(minLength: 0)
+
+          if !voice.result.isEmpty {
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(voice.result, forType: .string)
+              voice.cancel()
+            } label: {
+              Label("复制", systemImage: "doc.on.doc")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+    }
+    .padding(14)
+  }
+
   private func rim(angle: Angle) -> some View {
     let ice = Color(red: 0.42, green: 0.88, blue: 1)
     let gradient = AngularGradient(
@@ -758,9 +1021,9 @@ struct VoiceHUD: View {
     // 压扁渐变的色场，减少颜色经过长直边时的突然加速。边框和柔光共用同一相位。
     let colors =
       gradient
-      .frame(width: width, height: height * 2)
+      .frame(width: capsuleWidth, height: capsuleHeight * 2)
       .scaleEffect(x: 1, y: 0.5)
-      .frame(width: width, height: height)
+      .frame(width: capsuleWidth, height: capsuleHeight)
     return colors.mask(Capsule().strokeBorder(lineWidth: 1.5))
       .background(colors.mask(Capsule().strokeBorder(lineWidth: 3)).blur(radius: 2).opacity(0.42))
   }

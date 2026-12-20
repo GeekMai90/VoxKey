@@ -96,7 +96,7 @@ struct OverviewView: View {
           RecentTranscriptionsCard(entries: recentEntries)
         }
       }
-      .padding(.horizontal, 44)
+      .padding(.horizontal, PageLayout.horizontalPadding)
       .padding(.top, 28)
       .padding(.bottom, 36)
     }

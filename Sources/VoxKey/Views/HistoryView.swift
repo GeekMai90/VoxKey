@@ -19,7 +19,7 @@ struct HistoryView: View {
       if let warning = store.warning {
         Text(warning)
           .foregroundStyle(.red)
-          .padding(.horizontal, 44)
+          .padding(.horizontal, PageLayout.horizontalPadding)
           .padding(.top, 12)
       }
       if filtered.isEmpty {
@@ -54,7 +54,7 @@ struct HistoryView: View {
               Divider().padding(.leading, 52)
             }
           }
-          .padding(.horizontal, 44)
+          .padding(.horizontal, PageLayout.horizontalPadding)
           .padding(.top, 12)
           .padding(.bottom, 24)
         }
@@ -62,7 +62,7 @@ struct HistoryView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .background(.background)
-    .navigationTitle("历史记录")
+    .largeToolbarTitle("历史记录")
     .searchable(text: $searchText, placement: .toolbar, prompt: "搜索历史记录")
     .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
       if let selected, let entry = store.entry(selected) {
@@ -456,14 +456,37 @@ struct RecordingSettings: View {
   @State private var size: Int64 = 0
   private let store = HistoryStore.shared
   var body: some View {
-    Section {
-      Toggle("保存原始录音", isOn: $save)
-      Picker("录音保留时间", selection: $days) {
-        ForEach([1, 7, 30, 0], id: \.self) { n in Text(n == 0 ? "永久" : "\(n) 天").tag(n) }
-      }.onChange(of: days) { store.expire() }
-      LabeledContent(
-        "录音占用", value: size == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
-      )
+    SettingsCard {
+      HStack(spacing: 5) {
+        Text("历史记录与存储")
+        InfoPopoverButton(
+          "本地录音用于回放和重新转写。失败和未完成的录音不会自动清理。关闭保存后，新录音将无法从历史重新转写。",
+          title: "历史记录与存储"
+        )
+      }
+    } content: {
+      SettingsRow("保存原始录音") {
+        Toggle("", isOn: $save)
+          .labelsHidden()
+          .toggleStyle(.switch)
+      }
+      Divider().padding(.leading, 16)
+      SettingsRow("录音保留时间") {
+        Picker("", selection: $days) {
+          ForEach([1, 7, 30, 0], id: \.self) { n in Text(n == 0 ? "永久" : "\(n) 天").tag(n) }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
+        .onChange(of: days) { store.expire() }
+      }
+      Divider().padding(.leading, 16)
+      SettingsRow("录音占用") {
+        Text(size == 0 ? "0 KB" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+          .monospacedDigit()
+      }
       .task(id: store.entries.filter { $0.audioSaved == true }.map(\.id)) {
         let entries = store.entries
         size = await Task.detached {
@@ -474,26 +497,26 @@ struct RecordingSettings: View {
           }
         }.value
       }
-      HStack {
-        Button("仅清理录音") {
-          clearAll = false
-          confirm = true
+      Divider().padding(.leading, 16)
+      SettingsRow("存储管理") {
+        HStack(spacing: 8) {
+          Button("仅清理录音") {
+            clearAll = false
+            confirm = true
+          }
+          Button("清空全部历史", role: .destructive) {
+            clearAll = true
+            confirm = true
+          }
         }
-        Button("清空全部历史", role: .destructive) {
-          clearAll = true
-          confirm = true
-        }
-      }.disabled(!store.busy.isEmpty)
+        .disabled(!store.busy.isEmpty)
         .alert(clearAll ? "清空全部历史？" : "清理全部录音？", isPresented: $confirm) {
           Button("删除", role: .destructive) { store.removeAudio(store.entries, clear: clearAll) }
           Button("取消", role: .cancel) {}
         } message: {
           Text(clearAll ? "将永久删除所有文字和录音，包括失败记录。" : "将永久删除包括失败记录在内的录音，保留文字。")
         }
-    } header: {
-      Text("历史记录与存储")
-    } footer: {
-      Text("本地录音用于回放和重新转写。失败和未完成的录音不会自动清理。关闭保存后，新录音将无法从历史重新转写。")
+      }
     }
   }
 }

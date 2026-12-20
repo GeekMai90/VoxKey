@@ -81,7 +81,6 @@ struct MainWindowView: View {
         switch selection ?? .overview {
         case .overview: OverviewView(onOpenHistory: { selection = .history })
         case .history: HistoryView()
-        case .speech: SpeechSettingsView()
         case .ai: AISettingsView()
         case .skills: SkillsView()
         case .dictionary: DictionaryView()
@@ -101,5 +100,26 @@ struct MainWindowView: View {
         .sharedBackgroundVisibility(.hidden)
       }
     }
+  }
+}
+
+enum PageLayout {
+  static let horizontalPadding: CGFloat = 36
+}
+
+extension View {
+  func largeToolbarTitle(_ title: String) -> some View {
+    self
+      .navigationTitle("")
+      .toolbar {
+        ToolbarItem(placement: .navigation) {
+          Text(title)
+            .font(.system(size: 22, weight: .bold))
+            .foregroundStyle(.primary)
+            .fixedSize()
+            .padding(.leading, 20)
+        }
+        .sharedBackgroundVisibility(.hidden)
+      }
   }
 }

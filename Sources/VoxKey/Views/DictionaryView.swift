@@ -52,18 +52,18 @@ struct DictionaryView: View {
           }
         }
       }
-      .padding(.horizontal, 44)
+      .padding(.horizontal, PageLayout.horizontalPadding)
       .padding(.top, 16)
       .padding(.bottom, 36)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .safeAreaInset(edge: .top, alignment: .leading, spacing: 0) {
       filterBar
-        .padding(.leading, 44)
+        .padding(.leading, PageLayout.horizontalPadding)
         .padding(.top, 16)
     }
     .background(.background)
-    .navigationTitle("词典")
+    .largeToolbarTitle("词典")
     .searchable(text: $searchText, placement: .toolbar, prompt: "搜索词典")
     .toolbar {
       ToolbarItemGroup(placement: .primaryAction) {
