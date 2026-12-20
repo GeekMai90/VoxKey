@@ -921,16 +921,26 @@ struct VoiceHUD: View {
         VStack(spacing: 0) {
           if isLivePreviewExpanded {
             VStack(alignment: .leading, spacing: 0) {
-              ZStack(alignment: .bottomLeading) {
-                Text(voice.liveTranscript)
-                  .font(.system(size: 14, weight: .regular))
-                  .foregroundStyle(.white.opacity(0.95))
-                  .lineSpacing(4)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .frame(maxWidth: .infinity, minHeight: 68, alignment: .topLeading)
+              ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                  Text(voice.liveTranscript)
+                    .font(.system(size: 14, weight: .regular))
+                    .foregroundStyle(.white.opacity(0.95))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
+                    .id("live-transcript-bottom")
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollDisabled(true)
+                .frame(height: 66)
+                .onChange(of: voice.liveTranscript) {
+                  proxy.scrollTo("live-transcript-bottom", anchor: .bottom)
+                }
+                .onAppear {
+                  proxy.scrollTo("live-transcript-bottom", anchor: .bottom)
+                }
               }
-              .frame(maxWidth: .infinity, maxHeight: 68, alignment: .bottomLeading)
-              .clipped()
               .padding(.horizontal, 16)
               .padding(.top, 14)
               .padding(.bottom, 10)
