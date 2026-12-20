@@ -53,6 +53,7 @@ struct MainWindowView: View {
       Group {
         switch selection ?? .overview {
         case .overview: OverviewView()
+        case .history: HistoryView()
         case .speech: SpeechSettingsView()
         case .ai: AISettingsView()
         case .skills: SkillsView()

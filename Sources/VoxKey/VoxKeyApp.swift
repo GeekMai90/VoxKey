@@ -6,6 +6,7 @@ struct VoxKeyApp: App {
   let voice = Voice.shared
   init() {
     UserDefaults.standard.register(defaults: ["hold": true])
+    _ = HistoryStore.shared
     _ = HotKeys.shared
     Capture.warmUp()
   }

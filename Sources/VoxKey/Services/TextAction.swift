@@ -17,7 +17,7 @@ enum ShortDictation {
   }
 }
 
-enum VoiceAction: String, CaseIterable, Identifiable, Sendable {
+enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
   case dictation, ask, translate
   var id: String { rawValue }
   var title: String {
@@ -57,7 +57,6 @@ enum VoiceAction: String, CaseIterable, Identifiable, Sendable {
 }
 
 protocol TextProcessingProviderAdapter: Sendable {
-  @MainActor func prepareConnection()
   func validate(service: TextModelService) async throws -> String
   func complete(service: TextModelService, systemPrompt: String, userText: String) async throws
     -> String
@@ -66,16 +65,6 @@ protocol TextProcessingProviderAdapter: Sendable {
 struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
   private static let baseURL = URL(string: "https://api.deepseek.com/")!
   private static let session = URLSession(configuration: .ephemeral)
-  @MainActor private static var lastActivity = Date.distantPast
-
-  @MainActor func prepareConnection() {
-    // 在等转写尾包时建立连接。仅冷连接发无鉴权 HEAD，正式请求不等预热完成。
-    guard Date().timeIntervalSince(Self.lastActivity) > 45 else { return }
-    Self.lastActivity = Date()
-    var request = URLRequest(url: Self.baseURL, timeoutInterval: 3)
-    request.httpMethod = "HEAD"
-    Self.session.dataTask(with: request) { _, _, _ in }.resume()
-  }
 
   private struct Message: Encodable {
     let role: String
@@ -145,7 +134,6 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
 
     try Task.checkCancellation()
     let (data, response) = try await Self.session.data(for: request)
-    await MainActor.run { Self.lastActivity = Date() }
     try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse else {
       throw VoxError("DeepSeek 返回了无效响应")

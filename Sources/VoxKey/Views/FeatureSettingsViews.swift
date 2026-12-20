@@ -37,6 +37,7 @@ struct SpeechSettingsView: View {
       } footer: {
         Text("字数不含标点和空格。短句直接输入转写原文，设为 0 可关闭。翻译和快速问答不受影响。")
       }
+      RecordingSettings()
     }
     .formStyle(.grouped)
     .padding(.horizontal, 24)

@@ -2,6 +2,7 @@ import SwiftUI
 
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"
+  case history = "历史记录"
   case speech = "语音输入"
   case ai = "模型服务"
   case skills = "技能"
@@ -13,6 +14,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
   var symbol: String {
     switch self {
     case .overview: "waveform"
+    case .history: "clock"
     case .speech: "mic"
     case .ai: "sparkles"
     case .skills: "square.grid.2x2"
@@ -24,6 +26,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
   var tint: Color {
     switch self {
     case .overview: .blue
+    case .history: .teal
     case .speech: .orange
     case .ai: .purple
     case .skills: .indigo
