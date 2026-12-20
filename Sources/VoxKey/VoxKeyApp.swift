@@ -18,6 +18,7 @@ struct VoxKeyApp: App {
     _ = DictionaryStore.shared
     _ = HotKeys.shared
     Capture.warmUp()
+    ContextCapture.startPreparingElectronApps()
     AppAppearance.applyStored()
     DispatchQueue.main.async {
       UpdateSwapper.writeLaunchConfirmationIfRequested()

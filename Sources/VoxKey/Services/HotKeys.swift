@@ -73,6 +73,7 @@ enum ShortcutSlot: Hashable, Sendable {
   private var activeFnSlots: Set<ShortcutSlot> = []
   private var fnEventTap: CFMachPort?
   private var fnRunLoopSource: CFRunLoopSource?
+  private var fnTapWatchdog: Timer?
   private var isFnPhysicallyDown = false
   private var fnRecordPendingSolo = false
   private var fnRecordPendingMods: CGEventFlags = []
@@ -541,11 +542,33 @@ enum ShortcutSlot: Hashable, Sendable {
     CGEvent.tapEnable(tap: tap, enable: true)
     fnEventTap = tap
     fnRunLoopSource = source
+    startFnTapWatchdog()
+  }
+
+  private func startFnTapWatchdog() {
+    fnTapWatchdog?.invalidate()
+    fnTapWatchdog = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, let tap = self.fnEventTap else { return }
+        // macOS 在安全输入（密码框 / 终端安全键盘输入）期间会静默禁用键盘 Tap，离开后不会主动通知恢复。
+        guard !IsSecureEventInputEnabled() else { return }
+        if !CGEvent.tapIsEnabled(tap: tap) {
+          CGEvent.tapEnable(tap: tap, enable: true)
+          if !CGEvent.tapIsEnabled(tap: tap) {
+            self.stopFnEventTap()
+            self.ensureFnEventTapIfNeeded()
+          }
+        }
+      }
+    }
   }
 
   private func stopFnEventTap() {
+    fnTapWatchdog?.invalidate()
+    fnTapWatchdog = nil
     if let tap = fnEventTap {
       CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
     }
     if let source = fnRunLoopSource {
       CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)

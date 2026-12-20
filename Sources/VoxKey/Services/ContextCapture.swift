@@ -1,0 +1,338 @@
+import AppKit
+import ApplicationServices
+import Foundation
+import OSLog
+
+private let contextLogger = Logger(subsystem: "com.geekmai.VoxKey", category: "context-capture")
+
+struct SpeechContext: Sendable, Equatable {
+  var hotwords: [String] = []
+  var texts: [String] = []
+
+  var isEmpty: Bool {
+    hotwords.isEmpty && texts.isEmpty
+  }
+}
+
+/// 在按下听写快捷键时并行采集当前焦点窗口的文本上下文（光标前后内容、选中文本、窗口标题），
+/// 用于注入豆包 ASR `dialog_ctx`，显著提升人名、项目名与专业术语识别准确率。
+enum ContextCapture {
+  static let enabledKey = "dictation.windowContext"
+
+  static var isEnabled: Bool {
+    if UserDefaults.standard.object(forKey: enabledKey) == nil {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: enabledKey)
+  }
+
+  private static let maxTokenBudget = 800
+  private static let maxBeforeChars = 300
+  private static let maxAfterChars = 100
+  private static let maxWindowNodes = 120
+  private static let maxWindowDepth = 6
+  private static let textTimeout: TimeInterval = 0.15
+  private static let axMessagingTimeout: Float = 0.08
+
+  private static let electronLock = NSLock()
+  private nonisolated(unsafe) static var electronCache: [String: Bool] = [:]
+  private nonisolated(unsafe) static var activationObserver: NSObjectProtocol?
+
+  private static let configureAXTimeout: Void = {
+    AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axMessagingTimeout)
+  }()
+
+  static func isElectron(bundleURL: URL?) -> Bool {
+    guard let url = bundleURL else { return false }
+    electronLock.lock()
+    if let cached = electronCache[url.path] {
+      electronLock.unlock()
+      return cached
+    }
+    electronLock.unlock()
+
+    let framework = url.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
+    let result = FileManager.default.fileExists(atPath: framework.path)
+
+    electronLock.lock()
+    electronCache[url.path] = result
+    electronLock.unlock()
+    return result
+  }
+
+  private static func enableManualAccessibility(pid: pid_t) {
+    AXUIElementSetAttributeValue(
+      AXUIElementCreateApplication(pid),
+      "AXManualAccessibility" as CFString,
+      kCFBooleanTrue
+    )
+  }
+
+  /// 应用启动时调用一次：切到 Electron 应用时提前开启 `AXManualAccessibility`，
+  /// 避免开始听写瞬间首次读取辅助功能树返回空。
+  @MainActor
+  static func startPreparingElectronApps() {
+    guard activationObserver == nil else { return }
+    activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { note in
+      guard isEnabled, AXIsProcessTrusted(),
+        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      else { return }
+      let pid = app.processIdentifier
+      let bundleURL = app.bundleURL
+      DispatchQueue.global(qos: .utility).async {
+        guard isElectron(bundleURL: bundleURL) else { return }
+        _ = configureAXTimeout
+        enableManualAccessibility(pid: pid)
+      }
+    }
+  }
+
+  @MainActor
+  static func capture(
+    frontmostApp: NSRunningApplication?,
+    hotwords: [String],
+    includeWindowContext: Bool = isEnabled
+  ) async -> SpeechContext {
+    let fitted = TokenEstimate.fitHotwords(hotwords)
+    if fitted.dropped > 0 {
+      contextLogger.info(
+        "Hotwords exceeded \(TokenEstimate.hotwordBudget)-token budget; kept \(fitted.kept.count), dropped \(fitted.dropped)"
+      )
+    }
+    var result = SpeechContext(hotwords: fitted.kept)
+    guard includeWindowContext, AXIsProcessTrusted(), let app = frontmostApp,
+      app.processIdentifier != getpid()
+    else {
+      return result
+    }
+
+    let pid = app.processIdentifier
+    let appName = app.localizedName ?? ""
+    let bundleURL = app.bundleURL
+
+    let texts = await firstResult(within: textTimeout) {
+      let deadline = Date().addingTimeInterval(textTimeout)
+      let electron = isElectron(bundleURL: bundleURL)
+      return captureAccessibilityText(
+        pid: pid, appName: appName, isElectron: electron, deadline: deadline)
+    }
+    result.texts = texts ?? []
+    return result
+  }
+
+  /// 独立计时兜底：AX IPC 不响应 Swift Task 取消，超时后直接返回 nil，绝不拖慢录音与建连。
+  private static func firstResult<T: Sendable>(
+    within seconds: TimeInterval,
+    _ operation: @escaping @Sendable () -> T
+  ) async -> T? {
+    await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+      let gate = ResumeOnce(continuation)
+      DispatchQueue.global(qos: .userInitiated).async {
+        gate.resume(operation())
+      }
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) {
+        gate.resume(nil)
+      }
+    }
+  }
+
+  private static func captureAccessibilityText(
+    pid: pid_t,
+    appName: String,
+    isElectron: Bool,
+    deadline: Date
+  ) -> [String] {
+    _ = configureAXTimeout
+
+    let appElement = AXUIElementCreateApplication(pid)
+    if isElectron {
+      enableManualAccessibility(pid: pid)
+    }
+
+    var items: [String] = []
+    var windowTitle = ""
+
+    if let win = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString) {
+      windowTitle = copyString(win, attribute: kAXTitleAttribute as CFString) ?? ""
+    }
+
+    var gotFocusedText = false
+    if let focused = copyElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString) {
+      if isSecureField(focused) {
+        return []
+      }
+      if let value = copyString(focused, attribute: kAXValueAttribute as CFString), !value.isEmpty {
+        let ns = value as NSString
+        if let range = copySelectedRange(focused),
+          range.location >= 0,
+          range.location <= ns.length
+        {
+          let beforeStart = max(0, range.location - maxBeforeChars)
+          let before = ns.substring(
+            with: NSRange(location: beforeStart, length: range.location - beforeStart)
+          ).trimmingCharacters(in: .whitespacesAndNewlines)
+
+          let selLen = min(range.length, ns.length - range.location)
+          let selected =
+            selLen > 0
+            ? ns.substring(with: NSRange(location: range.location, length: selLen))
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+
+          let afterStart = min(ns.length, range.location + selLen)
+          let afterLen = min(maxAfterChars, ns.length - afterStart)
+          let after =
+            afterLen > 0
+            ? ns.substring(with: NSRange(location: afterStart, length: afterLen))
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+
+          if !before.isEmpty { items.append(before) }
+          if !selected.isEmpty { items.append(selected) }
+          if !after.isEmpty { items.append(after) }
+          gotFocusedText = !items.isEmpty
+        } else {
+          let tail = String(value.suffix(maxBeforeChars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+          if !tail.isEmpty {
+            items.append(tail)
+            gotFocusedText = true
+          }
+        }
+      }
+    }
+
+    if !gotFocusedText,
+      let win = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
+    {
+      let visible = collectVisibleText(root: win, deadline: deadline)
+      if !visible.isEmpty {
+        items.append(visible)
+      }
+    }
+
+    if !appName.isEmpty || !windowTitle.isEmpty {
+      let header = [appName, windowTitle].filter { !$0.isEmpty }.joined(separator: " — ")
+      items.append(header)
+    }
+
+    return trimToTokenBudget(items, budget: maxTokenBudget)
+  }
+
+  private static func isSecureField(_ element: AXUIElement) -> Bool {
+    let secure = kAXSecureTextFieldSubrole as String
+    return copyString(element, attribute: kAXSubroleAttribute as CFString) == secure
+      || copyString(element, attribute: kAXRoleAttribute as CFString) == secure
+  }
+
+  private static func collectVisibleText(root: AXUIElement, deadline: Date) -> String {
+    var chunks: [String] = []
+    var visited = 0
+
+    func walk(_ el: AXUIElement, depth: Int) {
+      guard depth <= maxWindowDepth, visited < maxWindowNodes, Date() < deadline else { return }
+      visited += 1
+
+      if isSecureField(el) { return }
+      let role = copyString(el, attribute: kAXRoleAttribute as CFString) ?? ""
+      if role == "AXStaticText" || role == "AXTextField" || role == "AXTextArea" {
+        if let val = copyString(el, attribute: kAXValueAttribute as CFString) {
+          let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+          if !trimmed.isEmpty && trimmed.count <= 200 {
+            chunks.append(trimmed)
+          }
+        }
+      }
+
+      if let children = copyChildren(el) {
+        for child in children {
+          if visited >= maxWindowNodes { break }
+          walk(child, depth: depth + 1)
+        }
+      }
+    }
+
+    walk(root, depth: 0)
+    return chunks.joined(separator: "\n")
+  }
+
+  private static func trimToTokenBudget(_ items: [String], budget: Int) -> [String] {
+    var result: [String] = []
+    var used = 0
+    for item in items {
+      let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let cost = TokenEstimate.count(trimmed)
+      if used + cost <= budget {
+        result.append(trimmed)
+        used += cost
+      } else {
+        let remaining = budget - used
+        if remaining > 16 {
+          result.append(String(trimmed.prefix(remaining)))
+        }
+        break
+      }
+    }
+    return result
+  }
+
+  private static func copyElement(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+      let ref = value,
+      CFGetTypeID(ref) == AXUIElementGetTypeID()
+    else { return nil }
+    return (ref as! AXUIElement)
+  }
+
+  private static func copyString(_ element: AXUIElement, attribute: CFString) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success,
+      let str = value as? String
+    else { return nil }
+    return str
+  }
+
+  private static func copySelectedRange(_ element: AXUIElement) -> CFRange? {
+    var value: CFTypeRef?
+    guard
+      AXUIElementCopyAttributeValue(
+        element, kAXSelectedTextRangeAttribute as CFString, &value) == .success,
+      let ref = value,
+      CFGetTypeID(ref) == AXValueGetTypeID()
+    else { return nil }
+    var range = CFRange()
+    guard AXValueGetValue(ref as! AXValue, .cfRange, &range) else { return nil }
+    return range
+  }
+
+  private static func copyChildren(_ element: AXUIElement) -> [AXUIElement]? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) == .success,
+      let arr = value as? [AXUIElement]
+    else { return nil }
+    return arr
+  }
+}
+
+private final class ResumeOnce<T: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var continuation: CheckedContinuation<T?, Never>?
+
+  init(_ continuation: CheckedContinuation<T?, Never>) {
+    self.continuation = continuation
+  }
+
+  func resume(_ value: T?) {
+    lock.lock()
+    let c = continuation
+    continuation = nil
+    lock.unlock()
+    c?.resume(returning: value)
+  }
+}

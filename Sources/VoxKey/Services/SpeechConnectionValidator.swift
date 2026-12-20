@@ -15,8 +15,27 @@ struct VoxError: LocalizedError {
 
 protocol SpeechRecognitionProviderAdapter: Sendable {
   func validate(service: SpeechService) async throws -> String
+  func recognize(
+    service: SpeechService,
+    words: [String],
+    context: SpeechContext,
+    audio: AsyncStream<Data>,
+    onPartialText: (@Sendable (String) -> Void)?
+  ) async throws -> String
+}
+
+extension SpeechRecognitionProviderAdapter {
   func recognize(service: SpeechService, words: [String], audio: AsyncStream<Data>) async throws
     -> String
+  {
+    try await recognize(
+      service: service,
+      words: words,
+      context: SpeechContext(hotwords: words),
+      audio: audio,
+      onPartialText: nil
+    )
+  }
 }
 
 struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
@@ -38,10 +57,25 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       })
   }
 
+  private static let sharedSession: URLSession = {
+    let config = URLSessionConfiguration.default
+    config.waitsForConnectivity = false
+    return URLSession(configuration: config)
+  }()
+
   func recognize(
-    service: SpeechService, words: [String], audio: AsyncStream<Data>
+    service: SpeechService,
+    words: [String],
+    context: SpeechContext,
+    audio: AsyncStream<Data>,
+    onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
-    try await Self.recognize(service.apiKey, service.resourceID, words, audio)
+    let effectiveContext =
+      context.hotwords.isEmpty && !words.isEmpty
+      ? SpeechContext(hotwords: words, texts: context.texts)
+      : context
+    return try await Self.recognize(
+      service.apiKey, service.resourceID, effectiveContext, audio, onPartialText: onPartialText)
   }
 
   static func sample() throws -> Data {
@@ -66,7 +100,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   private static let rollSilenceBytes = bytesPerSecond / 2
 
   private static func recognize(
-    _ key: String, _ resource: String, _ words: [String], _ audio: AsyncStream<Data>
+    _ key: String, _ resource: String, _ context: SpeechContext, _ audio: AsyncStream<Data>,
+    onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
     var iterator = audio.makeAsyncIterator()
     guard let firstChunk = await iterator.next() else {
@@ -82,7 +117,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       if fullAudio.count <= maxBatchSegmentBytes {
         var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
         return try await recognizeSingleSession(
-          key, resource, words, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true)
+          key, resource, context, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true,
+          onPartialText: onPartialText)
       }
       let segments = splitAtSilence(fullAudio, maxSegmentBytes: maxBatchSegmentBytes)
       logger.info("Batch ASR splitting \(fullAudio.count) bytes into \(segments.count) concurrent segments")
@@ -94,7 +130,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
             do {
               var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
               let text = try await recognizeSingleSession(
-                key, resource, words, firstChunk: segment, iterator: &emptyIt, pacedBatch: true)
+                key, resource, context, firstChunk: segment, iterator: &emptyIt, pacedBatch: true,
+                onPartialText: nil)
               return (index, text.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch let error as VoxError where !error.retryable {
               return (index, "")
@@ -115,23 +152,50 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     }
 
     // 2. 实时云端流式模式：VAD 换气自动滚动分段识别
-    func launchSegmentStream() -> (
+    final class SegmentPrefixBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var segments: [Int: String] = [:]
+
+      func update(index: Int, text: String) -> String {
+        lock.lock()
+        segments[index] = text
+        let combined = segments.keys.sorted().compactMap { segments[$0] }.filter { !$0.isEmpty }
+          .joined()
+        lock.unlock()
+        return combined
+      }
+    }
+
+    let prefixBox = SegmentPrefixBox()
+
+    func launchSegmentStream(index: Int) -> (
       continuation: AsyncStream<Data>.Continuation, task: Task<String, Error>
     ) {
       let pipe = AsyncStream<Data>.makeStream()
+      let segmentCallback: (@Sendable (String) -> Void)? =
+        if let callback = onPartialText {
+          { partial in
+            let combined = prefixBox.update(index: index, text: partial)
+            if !combined.isEmpty { callback(combined) }
+          }
+        } else {
+          nil
+        }
       let task = Task<String, Error> {
         var segIt = pipe.stream.makeAsyncIterator()
         guard let first = await segIt.next() else {
           throw VoxError("未检测到语音", retryable: false)
         }
         return try await recognizeSingleSession(
-          key, resource, words, firstChunk: first, iterator: &segIt, pacedBatch: false)
+          key, resource, context, firstChunk: first, iterator: &segIt, pacedBatch: false,
+          onPartialText: segmentCallback)
       }
       return (pipe.continuation, task)
     }
 
+    var segmentIndex = 0
     var segmentTasks: [Task<String, Error>] = []
-    var current = launchSegmentStream()
+    var current = launchSegmentStream(index: segmentIndex)
     segmentTasks.append(current.task)
     defer {
       current.continuation.finish()
@@ -166,7 +230,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
           "Rolling cloud ASR segment at \(sessionBytes / bytesPerSecond)s (silence \(trailingSilenceBytes)B)"
         )
         current.continuation.finish()
-        current = launchSegmentStream()
+        segmentIndex += 1
+        current = launchSegmentStream(index: segmentIndex)
         segmentTasks.append(current.task)
         sessionHasSpeech = false
         sessionBytes = 0
@@ -249,83 +314,99 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   }
 
   private static func recognizeSingleSession(
-    _ key: String, _ resource: String, _ words: [String],
+    _ key: String, _ resource: String, _ context: SpeechContext,
     firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator,
-    pacedBatch: Bool
+    pacedBatch: Bool,
+    onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
+    let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isAgentPlan = trimmedKey.lowercased().hasPrefix("ark-")
     let accuracyFirst = UserDefaults.standard.bool(forKey: accuracyKey)
     let endpoint = accuracyFirst ? "bigmodel_nostream" : "bigmodel_async"
+    let pathPrefix = isAgentPlan ? "plan/sauc" : "sauc"
+
     var byteCount = 0
     var settings: [String: Any] = [
-      "model_name": "bigmodel", "enable_itn": true, "enable_punc": true, "result_type": "full",
+      "model_name": "bigmodel",
+      "enable_itn": true,
+      "enable_punc": true,
+      "enable_ddc": true,
+      "show_utterances": true,
+      "result_type": "full",
     ]
-    if !words.isEmpty {
-      let context = try JSONSerialization.data(withJSONObject: [
-        "hotwords": words.map { ["word": $0] }
-      ])
-      settings["corpus"] = ["context": String(decoding: context, as: UTF8.self)]
+    if !accuracyFirst {
+      settings["enable_nonstream"] = true
     }
+
+    let fittedHotwords = TokenEstimate.fitHotwords(context.hotwords)
+    var corpusContext: [String: Any] = [:]
+    if !fittedHotwords.kept.isEmpty {
+      corpusContext["hotwords"] = fittedHotwords.kept.map { ["word": $0] }
+    }
+    if !context.texts.isEmpty {
+      corpusContext["context_type"] = "dialog_ctx"
+      corpusContext["context_data"] = context.texts.map { ["text": $0] }
+    }
+    if !corpusContext.isEmpty {
+      let corpusData = try JSONSerialization.data(withJSONObject: corpusContext)
+      settings["corpus"] = ["context": String(decoding: corpusData, as: UTF8.self)]
+    }
+
     let config = try JSONSerialization.data(withJSONObject: [
       "user": ["uid": "VoxKey"],
       "audio": ["format": "pcm", "codec": "raw", "rate": 16000, "bits": 16, "channel": 1]
         as [String: Any],
       "request": settings,
     ])
-    let session = URLSession(configuration: .ephemeral)
     var socket: URLSessionWebSocketTask?
     var receiver: Task<String, Error>?
     var uploadBuffer = Data()
     let packetBytes = 6_400
-    let preRollBytes = 32_000
     defer {
       receiver?.cancel()
       socket?.cancel(with: .normalClosure, reason: nil)
-      session.invalidateAndCancel()
     }
+
+    func ensureConnected() async throws -> URLSessionWebSocketTask {
+      if let socket { return socket }
+      var request = URLRequest(
+        url: URL(string: "wss://openspeech.bytedance.com/api/v3/\(pathPrefix)/\(endpoint)")!,
+        timeoutInterval: 15)
+      request.setValue(trimmedKey, forHTTPHeaderField: "X-Api-Key")
+      request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
+      for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
+        request.setValue(UUID().uuidString, forHTTPHeaderField: name)
+      }
+      request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
+      let connection = sharedSession.webSocketTask(with: request)
+      socket = connection
+      connection.resume()
+      try await connection.send(.data(try frame(0x10, config)))
+      receiver = Task { try await receiveTranscript(from: connection, onPartialText: onPartialText) }
+      return connection
+    }
+
     do {
+      // 收到首包即立刻发起 WebSocket 握手与首帧发送，不再等到开口检测到人声才建连，
+      // 让 DNS/TLS/WS 握手与用户开口并行完成。
+      let connection = try await ensureConnected()
+
       var currentChunk: Data? = firstChunk
       while let chunk = currentChunk {
         try Task.checkCancellation()
         byteCount += chunk.count
         uploadBuffer.append(chunk)
 
-        if socket == nil {
-          // 只裁剪开头的静音。重试时整段录音可能在同一个 chunk 中。
-          guard hasAudibleAudio(chunk) else {
-            if uploadBuffer.count > preRollBytes {
-              uploadBuffer = Data(uploadBuffer.suffix(preRollBytes))
-            }
-            currentChunk = await iterator.next()
-            continue
-          }
-          var request = URLRequest(
-            url: URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/\(endpoint)")!,
-            timeoutInterval: 15)
-          request.setValue(key, forHTTPHeaderField: "X-Api-Key")
-          request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
-          for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
-            request.setValue(UUID().uuidString, forHTTPHeaderField: name)
-          }
-          request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
-          let connection = session.webSocketTask(with: request)
-          socket = connection
-          connection.resume()
-          try await connection.send(.data(frame(0x10, config)))
-          receiver = Task { try await receiveTranscript(from: connection) }
-        }
-
         // 保留最多 200 ms 作为结束包，双向流式模式在录音时同步识别其余音频。
-        if let socket {
-          let needsPacing = pacedBatch || uploadBuffer.count > packetBytes * 4
-          while uploadBuffer.count > packetBytes {
-            try Task.checkCancellation()
-            let packet = Data(uploadBuffer.prefix(packetBytes))
-            uploadBuffer.removeFirst(packetBytes)
-            try await socket.send(.data(frame(0x20, packet)))
-            if needsPacing {
-              // 批量重传时以约 16x 实时速度温和节流，避免瞬间突发几百帧触发网关断连（Socket is not connected）。
-              try await Task.sleep(for: .milliseconds(12))
-            }
+        let needsPacing = pacedBatch || uploadBuffer.count > packetBytes * 4
+        while uploadBuffer.count > packetBytes {
+          try Task.checkCancellation()
+          let packet = Data(uploadBuffer.prefix(packetBytes))
+          uploadBuffer.removeFirst(packetBytes)
+          try await connection.send(.data(try frame(0x20, packet)))
+          if needsPacing {
+            // 批量重传时以约 16x 实时速度温和节流，避免瞬间突发几百帧触发网关断连（Socket is not connected）。
+            try await Task.sleep(for: .milliseconds(12))
           }
         }
         currentChunk = await iterator.next()
@@ -338,22 +419,22 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       guard byteCount >= 3_200 else {
         throw VoxError("录音时间太短，未检测到语音", retryable: false)
       }
-      guard let socket, let receiver else {
+      guard let receiver else {
         throw VoxError("未检测到语音", retryable: false)
       }
 
       try Task.checkCancellation()
       let tailStart = Date()
-      try await socket.send(.data(frame(0x22, uploadBuffer)))
+      try await connection.send(.data(try frame(0x22, uploadBuffer)))
       let deadline = Task {
         try await Task.sleep(for: .seconds(15))
-        socket.cancel(with: .goingAway, reason: nil)
+        connection.cancel(with: .goingAway, reason: nil)
       }
       defer { deadline.cancel() }
       let result = try await withTaskCancellationHandler {
         try await receiver.value
       } onCancel: {
-        socket.cancel(with: .goingAway, reason: nil)
+        connection.cancel(with: .goingAway, reason: nil)
       }
       let tailMS = Int(Date().timeIntervalSince(tailStart) * 1000)
       logger.info("ASR \(endpoint, privacy: .public) last packet to final: \(tailMS) ms")
@@ -398,15 +479,22 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     }
   }
 
-  private static func receiveTranscript(from socket: URLSessionWebSocketTask) async throws -> String
-  {
+  private static func receiveTranscript(
+    from socket: URLSessionWebSocketTask,
+    onPartialText: (@Sendable (String) -> Void)?
+  ) async throws -> String {
     var transcript = ""
     while true {
       guard case .data(let data) = try await socket.receive() else {
         throw VoxError("识别响应格式异常")
       }
       let (last, text) = try parse(data)
-      if !text.isEmpty { transcript = text }
+      if !text.isEmpty {
+        transcript = text
+        if !last {
+          onPartialText?(text)
+        }
+      }
       if last {
         guard !transcript.isEmpty else {
           throw VoxError("未检测到语音，请重试", retryable: false)
@@ -416,11 +504,98 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     }
   }
 
-  private static func frame(_ type: UInt8, _ payload: Data) -> Data {
-    var result = Data([0x11, type, type == 0x10 ? 0x10 : 0, 0])
-    withUnsafeBytes(of: UInt32(payload.count).bigEndian) { result.append(contentsOf: $0) }
-    result.append(payload)
+  private static func frame(_ type: UInt8, _ payload: Data) throws -> Data {
+    let compressed = try gzipCompress(payload)
+    let serialAndCompress: UInt8 = type == 0x10 ? 0x11 : 0x01
+    var result = Data(capacity: 8 + compressed.count)
+    result.append(contentsOf: [0x11, type, serialAndCompress, 0x00])
+    withUnsafeBytes(of: UInt32(compressed.count).bigEndian) { result.append(contentsOf: $0) }
+    result.append(compressed)
     return result
+  }
+
+  static func gzipCompress(_ data: Data) throws -> Data {
+    var stream = z_stream()
+    guard
+      deflateInit2_(
+        &stream,
+        Z_DEFAULT_COMPRESSION,
+        Z_DEFLATED,
+        MAX_WBITS + 16,
+        8,
+        Z_DEFAULT_STRATEGY,
+        ZLIB_VERSION,
+        Int32(MemoryLayout<z_stream>.size)
+      ) == Z_OK
+    else {
+      throw VoxError("音频压缩初始化失败")
+    }
+    defer { deflateEnd(&stream) }
+
+    if data.isEmpty {
+      var output = Data(count: 64)
+      let status: Int32 = output.withUnsafeMutableBytes { outPtr in
+        stream.next_in = nil
+        stream.avail_in = 0
+        stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
+        stream.avail_out = uInt(outPtr.count)
+        return deflate(&stream, Z_FINISH)
+      }
+      guard status == Z_STREAM_END else { throw VoxError("音频压缩失败") }
+      output.count = Int(stream.total_out)
+      return output
+    }
+
+    let bound = deflateBound(&stream, uLong(data.count))
+    var output = Data(count: Int(bound))
+    let status: Int32 = data.withUnsafeBytes { inPtr in
+      output.withUnsafeMutableBytes { outPtr in
+        stream.next_in = UnsafeMutablePointer(mutating: inPtr.bindMemory(to: Bytef.self).baseAddress)
+        stream.avail_in = uInt(inPtr.count)
+        stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
+        stream.avail_out = uInt(outPtr.count)
+        return deflate(&stream, Z_FINISH)
+      }
+    }
+    guard status == Z_STREAM_END else { throw VoxError("音频压缩失败") }
+    output.count = Int(stream.total_out)
+    return output
+  }
+
+  static func gzipDecompress(_ data: Data) throws -> Data {
+    guard !data.isEmpty else { return Data() }
+    var stream = z_stream()
+    guard
+      inflateInit2_(&stream, MAX_WBITS + 16, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size))
+        == Z_OK
+    else {
+      throw VoxError("无法读取豆包识别响应")
+    }
+    defer { inflateEnd(&stream) }
+
+    var output = Data()
+    let chunkSize = 16_384
+    var chunk = [UInt8](repeating: 0, count: chunkSize)
+
+    try data.withUnsafeBytes { inPtr in
+      stream.next_in = UnsafeMutablePointer(mutating: inPtr.bindMemory(to: Bytef.self).baseAddress)
+      stream.avail_in = uInt(inPtr.count)
+      while true {
+        let status: Int32 = chunk.withUnsafeMutableBytes { outPtr in
+          stream.next_out = outPtr.bindMemory(to: Bytef.self).baseAddress
+          stream.avail_out = uInt(chunkSize)
+          return inflate(&stream, Z_NO_FLUSH)
+        }
+        let produced = chunkSize - Int(stream.avail_out)
+        if produced > 0 {
+          output.append(contentsOf: chunk[0..<produced])
+        }
+        if status == Z_STREAM_END { return }
+        if status != Z_OK { throw VoxError("无法读取豆包识别响应") }
+        if produced == 0 && stream.avail_in == 0 { return }
+      }
+    }
+    return output
   }
 
   static func parse(_ data: Data) throws -> (Bool, String) {
@@ -465,22 +640,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     guard offset + count == data.count else { throw invalid }
     var body = Data(data.dropFirst(offset))
     if data[2] & 15 == 1 {
-      var stream = z_stream()
-      guard inflateInit2_(&stream, 31, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK
-      else { throw invalid }
-      defer { inflateEnd(&stream) }
-      var output = Data(count: 2 * 1024 * 1024)
-      let code = body.withUnsafeMutableBytes { source in
-        output.withUnsafeMutableBytes { target in
-          stream.next_in = source.bindMemory(to: UInt8.self).baseAddress
-          stream.avail_in = UInt32(source.count)
-          stream.next_out = target.bindMemory(to: UInt8.self).baseAddress
-          stream.avail_out = UInt32(target.count)
-          return inflate(&stream, Z_FINISH)
-        }
-      }
-      guard code == Z_STREAM_END else { throw invalid }
-      body = output.prefix(Int(stream.total_out))
+      body = try gzipDecompress(body)
     }
     let json = try JSONSerialization.jsonObject(with: body) as? [String: Any]
     let result = json?["result"] as? [String: Any]

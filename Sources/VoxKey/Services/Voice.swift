@@ -1,4 +1,5 @@
 import AVFoundation
+import Carbon
 import OSLog
 import SwiftUI
 
@@ -26,6 +27,8 @@ private enum InsertionVerification {
 }
 
 @MainActor final class Destination {
+  private static let transientPasteboardType = NSPasteboard.PasteboardType(
+    "org.nspasteboard.TransientType")
   private(set) var insertionMethod = "辅助功能"
   let pid: pid_t
   let bundle: String
@@ -104,7 +107,13 @@ private enum InsertionVerification {
   private func pasteFallback(
     _ text: String, in element: AXUIElement, previousValue: String?
   ) async -> TextInsertionOutcome {
-    guard AXIsProcessTrusted(), let source = CGEventSource(stateID: .combinedSessionState),
+    if IsSecureEventInputEnabled() {
+      insertionLogger.info(
+        "Secure Event Input is active; skipping synthetic paste for \(self.bundle, privacy: .public)"
+      )
+      return .unavailable
+    }
+    guard AXIsProcessTrusted(), let source = CGEventSource(stateID: .privateState),
       let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
     else {
@@ -117,7 +126,8 @@ private enum InsertionVerification {
       board.pasteboardItems?.map { item in
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
       } ?? []
-    guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+    guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
       let focused = Self.focus(pid) ?? Optional(element), !Self.isSecure(focused)
     else { return .unavailable }
     board.clearContents()
@@ -126,11 +136,12 @@ private enum InsertionVerification {
         "Could not place result on pasteboard for \(self.bundle, privacy: .public)")
       return .unavailable
     }
+    board.setData(Data(), forType: Self.transientPasteboardType)
     let change = board.changeCount
     down.flags = .maskCommand
     up.flags = .maskCommand
-    down.post(tap: .cghidEventTap)
-    up.post(tap: .cghidEventTap)
+    down.post(tap: .cgSessionEventTap)
+    up.post(tap: .cgSessionEventTap)
     defer {
       if board.changeCount == change {
         board.clearContents()
@@ -283,6 +294,7 @@ private struct RecordingWaveform {
   var levels = RecordingWaveform.silence
   var recording = false
   var status = ""
+  var liveTranscript = ""
   var result = ""
   var original = ""
   var retry: VoiceAction?
@@ -292,6 +304,7 @@ private struct RecordingWaveform {
   private var held = false
   private var mic: Capture?
   private var job: Task<Void, Never>?
+  private var muteTask: Task<Void, Never>?
   private var destination: Destination?
   private var panel: NSPanel?
   private var limit: Task<Void, Never>?
@@ -347,6 +360,9 @@ private struct RecordingWaveform {
       return
     }
     recording = false
+    muteTask?.cancel()
+    muteTask = nil
+    SystemMuter.shared.restore()
     SoundFeedback.shared.playStop()
     phase = .processing
     limit?.cancel()
@@ -360,8 +376,11 @@ private struct RecordingWaveform {
     generation = UUID()
     job?.cancel()
     limit?.cancel()
+    muteTask?.cancel()
     mic?.stop()
+    SystemMuter.shared.restore()
     job = nil
+    muteTask = nil
     mic = nil
     active = nil
     recording = false
@@ -371,6 +390,7 @@ private struct RecordingWaveform {
     panel?.orderOut(nil)
     destination = nil
     demoMode = false
+    liveTranscript = ""
     result = ""
     original = ""
     audio = Data()
@@ -418,14 +438,21 @@ private struct RecordingWaveform {
     isError = false
     isAskResult = false
     hudExpanded = false
+    liveTranscript = ""
+    muteTask?.cancel()
+    muteTask = nil
     if replay { result = "" }
     status = replay ? "正在处理…" : ""
     if replay { show() }
+    let initialFrontApp = NSWorkspace.shared.frontmostApplication
     let capture = Capture()
     if !replay { mic = capture }
     job = Task {
       defer {
         capture.stop()
+        muteTask?.cancel()
+        muteTask = nil
+        SystemMuter.shared.restore()
         history.busy.remove(recordID)
       }
       var textStart: Date?
@@ -448,6 +475,12 @@ private struct RecordingWaveform {
             }
           }
           let words = prefs.stringArray(forKey: "words") ?? []
+          let shouldCaptureWindowContext = !replay && !demoMode && ContextCapture.isEnabled
+          async let capturedContext = ContextCapture.capture(
+            frontmostApp: initialFrontApp,
+            hotwords: words,
+            includeWindowContext: shouldCaptureWindowContext
+          )
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
           var keepAlive: Task<Void, Never>?
@@ -466,6 +499,25 @@ private struct RecordingWaveform {
             let captureReady = CACurrentMediaTime()
             recording = true
             SoundFeedback.shared.playStart()
+            if SystemMuter.isEnabled {
+              let hasStartSound =
+                (prefs.string(forKey: SoundFeedback.startSoundKey)
+                  ?? SoundFeedback.defaultStartSound.rawValue) != RecordingSound.none.rawValue
+              muteTask = Task { @MainActor [weak self] in
+                if hasStartSound {
+                  try? await Task.sleep(for: .milliseconds(110))
+                }
+                guard let self, !Task.isCancelled, self.generation == id, self.recording else {
+                  return
+                }
+                SystemMuter.shared.muteIfNeeded()
+              }
+            }
+            if (action == .translate || (action == .dictation && DictationPolish.isEnabled)),
+              let textService = services.activeTextService
+            {
+              DeepSeekTextProviderAdapter.warmUp(service: textService)
+            }
             phase = .recording
             status = action.title + " · 正在聆听"
             show()
@@ -514,10 +566,18 @@ private struct RecordingWaveform {
             }
           }
           let recognitionStarted = Date()
+          let speechContext = await capturedContext
+          let onPartial: @Sendable (String) -> Void = { [weak self] partial in
+            Task { @MainActor [weak self] in
+              guard let self, self.generation == id, self.recording else { return }
+              self.liveTranscript = CJKSpacing.formatIfEnabled(partial)
+            }
+          }
           let text: String
           do {
             text = try await speechService.provider.makeAdapter().recognize(
-              service: speechService, words: words, audio: pipe.stream)
+              service: speechService, words: words, context: speechContext, audio: pipe.stream,
+              onPartialText: replay ? nil : onPartial)
           } catch {
             try Task.checkCancellation()
             // 网络提前断开或触发 45000081 时，继续接收完整本地音频直到松键。
@@ -535,7 +595,8 @@ private struct RecordingWaveform {
                 continuation.finish()
               }
               text = try await speechService.provider.makeAdapter().recognize(
-                service: speechService, words: words, audio: fallbackStream)
+                service: speechService, words: words, context: speechContext, audio: fallbackStream,
+                onPartialText: nil)
             } else {
               let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
               performanceLogger.error(
@@ -569,18 +630,26 @@ private struct RecordingWaveform {
           }
           destination = currentTarget
         }
-        let text: String
+        let rawOutputText: String
         let app = destination?.bundle ?? ""
-        let skipPolish = ShortDictation.shouldSkip(action, text: original)
+        let llmPolishDisabled = action == .dictation && !DictationPolish.isEnabled
+        let skipPolish = llmPolishDisabled || ShortDictation.shouldSkip(action, text: original)
         let skill = skipPolish ? nil : Skills.load().resolve(app)
         history.update(recordID) {
           $0.target = app.isEmpty ? nil : app
-          $0.skill = action == .dictation ? skill?.name : action.title
+          $0.skill =
+            action == .dictation
+            ? (llmPolishDisabled ? "直出（免润色）" : skill?.name)
+            : action.title
           $0.skipped = action == .dictation && skill == nil
         }
-        if skipPolish { performanceLogger.info("Short dictation: skipped polishing") }
+        if llmPolishDisabled {
+          performanceLogger.info("LLM polish disabled: outputting ASR transcript directly")
+        } else if skipPolish {
+          performanceLogger.info("Short dictation: skipped polishing")
+        }
         if action == .dictation && skill == nil {
-          text = original
+          rawOutputText = original
         } else if action == .ask {
           let services = try AIServiceStore.load()
           guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
@@ -597,11 +666,11 @@ private struct RecordingWaveform {
           history.update(recordID) { $0.textModel = quickAskService.historyModelName }
           let textProcessingStarted = Date()
           textStart = textProcessingStarted
-          text = try await quickAskService.provider.makeAdapter().ask(
+          rawOutputText = try await quickAskService.provider.makeAdapter().ask(
             service: quickAskService, question: original)
           let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
           try Task.checkCancellation()
-          history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = text }
+          history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = rawOutputText }
           performanceLogger.info(
             "Quick ask completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
           )
@@ -620,13 +689,19 @@ private struct RecordingWaveform {
           history.update(recordID) { $0.textModel = textService.model }
           let textProcessingStarted = Date()
           textStart = textProcessingStarted
-          text = try await action.process(original, promptText: skill?.prompt, service: textService)
+          rawOutputText = try await action.process(
+            original, promptText: skill?.prompt, service: textService)
           let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
           try Task.checkCancellation()
-          history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = text }
+          history.update(recordID) { $0.textTime = textProcessingElapsed }
           performanceLogger.info(
             "Text processing completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
           )
+        }
+        let text =
+          action == .dictation ? CJKSpacing.formatIfEnabled(rawOutputText) : rawOutputText
+        if action == .dictation {
+          history.update(recordID) { $0.output = text }
         }
         try Task.checkCancellation()
         processingFinished = true
@@ -758,8 +833,8 @@ private struct RecordingWaveform {
     let bottomMargin: CGFloat = 60
     if active != nil {
       hudExpanded = false
-      let width: CGFloat = 160
-      let height: CGFloat = 52
+      let width: CGFloat = 420
+      let height: CGFloat = 196
       panel.setFrame(
         NSRect(
           x: screen.midX - width / 2, y: screen.minY + bottomMargin, width: width, height: height
@@ -798,6 +873,7 @@ struct VoiceHUD: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private let capsuleWidth: CGFloat = 144
   private let capsuleHeight: CGFloat = 36
+  private let previewWidth: CGFloat = 380
 
   private var expandedWidth: CGFloat {
     voice.isAskResult ? 520 : 388
@@ -807,8 +883,21 @@ struct VoiceHUD: View {
     voice.active == nil && voice.hudExpanded
   }
 
+  private var isLivePreviewExpanded: Bool {
+    !isExpanded && voice.active != nil && voice.phase == .recording
+      && !voice.liveTranscript.isEmpty
+  }
+
+  private var currentWidth: CGFloat {
+    if isExpanded { return expandedWidth }
+    if isLivePreviewExpanded { return previewWidth }
+    return capsuleWidth
+  }
+
   private var cornerRadius: CGFloat {
-    isExpanded ? 20 : capsuleHeight / 2
+    if isExpanded { return 20 }
+    if isLivePreviewExpanded { return 18 }
+    return capsuleHeight / 2
   }
 
   private var rimAccentColor: Color {
@@ -820,18 +909,43 @@ struct VoiceHUD: View {
       RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         .fill(isExpanded ? Color(white: 0.08) : Color.black)
         .shadow(
-          color: .black.opacity(isExpanded ? 0.36 : 0.18),
-          radius: isExpanded ? 18 : 6,
-          y: isExpanded ? 8 : 2
+          color: .black.opacity(isExpanded ? 0.36 : (isLivePreviewExpanded ? 0.28 : 0.18)),
+          radius: isExpanded ? 18 : (isLivePreviewExpanded ? 14 : 6),
+          y: isExpanded ? 8 : (isLivePreviewExpanded ? 6 : 2)
         )
 
       if isExpanded {
         expandedContent
           .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
       } else if voice.active != nil {
-        compactContent
-          .frame(width: capsuleWidth, height: capsuleHeight)
-          .clipShape(Capsule())
+        VStack(spacing: 0) {
+          if isLivePreviewExpanded {
+            VStack(alignment: .leading, spacing: 0) {
+              Text(voice.liveTranscript)
+                .font(.system(size: 14, weight: .regular))
+                .foregroundStyle(.white.opacity(0.95))
+                .lineSpacing(4)
+                .lineLimit(3)
+                .truncationMode(.head)
+                .frame(maxWidth: .infinity, minHeight: 54, alignment: .topLeading)
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
+
+              Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.75)
+            }
+            .transition(.opacity)
+          }
+
+          compactContent
+            .frame(
+              width: isLivePreviewExpanded ? previewWidth : capsuleWidth,
+              height: isLivePreviewExpanded ? 46 : capsuleHeight
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
       } else {
         // 展开前首帧的深色胶囊占位，与胶囊态尺寸一致以实现无缝灵动岛展开
         Color.clear
@@ -851,14 +965,18 @@ struct VoiceHUD: View {
       }
     }
     .foregroundStyle(.white)
-    .frame(width: isExpanded ? expandedWidth : capsuleWidth)
+    .frame(width: currentWidth)
     .frame(minHeight: capsuleHeight)
     .fixedSize(horizontal: true, vertical: true)
-    .padding(isExpanded ? 20 : 6)
+    .padding(isExpanded ? 20 : (isLivePreviewExpanded ? 12 : 6))
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     .animation(
       reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.82),
       value: isExpanded
+    )
+    .animation(
+      reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.84),
+      value: isLivePreviewExpanded
     )
     .onExitCommand { voice.cancel() }
   }
@@ -869,10 +987,13 @@ struct VoiceHUD: View {
       HStack(spacing: 0) {
         control("xmark", label: "取消", prominent: false) { voice.cancel() }
         Spacer(minLength: 0)
-        HStack(spacing: 2) {
+        HStack(spacing: isLivePreviewExpanded ? 2.5 : 2) {
           ForEach(voice.levels.indices, id: \.self) { i in
             let level = voice.levels[i]
-            Capsule().fill(.white).frame(width: 2, height: 3 + 23 * level)
+            Capsule().fill(.white).frame(
+              width: isLivePreviewExpanded ? 2.5 : 2,
+              height: 3 + (isLivePreviewExpanded ? 24 : 23) * level
+            )
           }
         }.frame(height: 28)
           .animation(
@@ -882,7 +1003,7 @@ struct VoiceHUD: View {
           .accessibilityLabel("正在录音")
         Spacer(minLength: 0)
         control("checkmark", label: "完成录音", prominent: true) { voice.stop() }
-      }.padding(.horizontal, 8)
+      }.padding(.horizontal, isLivePreviewExpanded ? 14 : 8)
     } else {
       TimelineView(
         .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
@@ -1052,14 +1173,15 @@ struct VoiceHUD: View {
         .init(color: Color(red: 0.57, green: 0.72, blue: 1), location: 0.88),
         .init(color: ice, location: 1),
       ], center: .center, angle: angle)
-    // 压扁渐变的色场，减少颜色经过长直边时的突然加速。边框和柔光共用同一相位。
-    let colors =
-      gradient
-      .frame(width: capsuleWidth, height: capsuleHeight * 2)
-      .scaleEffect(x: 1, y: 0.5)
-      .frame(width: capsuleWidth, height: capsuleHeight)
-    return colors.mask(Capsule().strokeBorder(lineWidth: 1.5))
-      .background(colors.mask(Capsule().strokeBorder(lineWidth: 3)).blur(radius: 2).opacity(0.42))
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    return shape
+      .strokeBorder(gradient, lineWidth: isLivePreviewExpanded ? 1.0 : 1.5)
+      .background(
+        shape
+          .strokeBorder(gradient, lineWidth: isLivePreviewExpanded ? 2.0 : 3.0)
+          .blur(radius: 2)
+          .opacity(isLivePreviewExpanded ? 0.28 : 0.42)
+      )
   }
 
   private func processingTitle(elapsed: Double, animated: Bool) -> some View {

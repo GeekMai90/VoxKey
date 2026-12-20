@@ -1,5 +1,16 @@
 import Foundation
 
+enum DictationPolish {
+  static let enabledKey = "dictation.llmPolishEnabled"
+
+  static var isEnabled: Bool {
+    if UserDefaults.standard.object(forKey: enabledKey) == nil {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: enabledKey)
+  }
+}
+
 enum ShortDictation {
   static let key = "dictation.polishThreshold"
   static let defaultThreshold = 5
@@ -250,6 +261,19 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
   private struct ErrorResponse: Decodable {
     struct Detail: Decodable { let message: String? }
     let error: Detail?
+  }
+
+  /// 录音开始时提前预热 DeepSeek 的 TLS / HTTP2 连接，松手后进入润色阶段直接复用热连接。
+  static func warmUp(service: TextModelService) {
+    let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return }
+    var request = URLRequest(
+      url: baseURL.appending(path: "models"),
+      timeoutInterval: 10
+    )
+    request.httpMethod = "HEAD"
+    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    session.dataTask(with: request).resume()
   }
 
   func validate(service: TextModelService) async throws -> String {

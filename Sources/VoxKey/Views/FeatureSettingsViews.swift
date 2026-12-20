@@ -116,7 +116,11 @@ struct SettingsRow<Label: View, Control: View>: View {
 }
 
 struct SettingsView: View {
+  @AppStorage(DictationPolish.enabledKey) private var llmPolishEnabled = true
   @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
+  @AppStorage(CJKSpacing.enabledKey) private var cjkSpacingEnabled = true
+  @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
+  @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
   @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false
   @AppStorage("mic") private var selectedMicrophone = ""
   @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
@@ -298,12 +302,40 @@ struct SettingsView: View {
           Divider().padding(.leading, 16)
           SettingsRow("豆包识别模式") {
             Picker("", selection: $accuracyFirst) {
-              Text("速度优先（中英文）").tag(false)
-              Text("准确率优先（多语种）").tag(true)
+              Text("速度优先（流式 + 二遍顺滑）").tag(false)
+              Text("准确率优先（非流式多语种）").tag(true)
             }
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("窗口上下文增强")
+              InfoPopoverButton(
+                "录音时并行读取当前光标前后文本与窗口标题发送给豆包识别，可显著提升人名、项目名和专业术语准确率。绝不读取密码框内容。",
+                title: "窗口上下文增强"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $windowContextEnabled)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("录音时静音系统音频")
+              InfoPopoverButton(
+                "开始听写时临时静音电脑外放（如音乐或视频），避免背景人声干扰识别，结束时自动恢复原状态。",
+                title: "录音时静音系统音频"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $muteSystemAudio)
+              .labelsHidden()
+              .toggleStyle(.switch)
           }
           Divider().padding(.leading, 16)
           SettingsRow("开始提示音") {
@@ -328,6 +360,20 @@ struct SettingsView: View {
         SettingsCard("听写润色") {
           SettingsRow {
             HStack(spacing: 5) {
+              Text("启用 AI 润色")
+              InfoPopoverButton(
+                "关闭后，语音听写将跳过大模型润色，直接输出语音识别结果（已开启豆包语义顺滑与二遍识别），实现松手即上屏。翻译和快速问答不受影响。",
+                title: "启用 AI 润色"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $llmPolishEnabled)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
               Text("短句跳过润色")
               InfoPopoverButton(
                 "字数不含标点和空格。短句直接输入转写原文，选“关闭”则全部润色。翻译和快速问答不受影响。",
@@ -343,6 +389,22 @@ struct SettingsView: View {
             .labelsHidden()
             .pickerStyle(.menu)
             .fixedSize()
+            .disabled(!llmPolishEnabled)
+          }
+          .opacity(llmPolishEnabled ? 1 : 0.45)
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("中英文自动加空格")
+              InfoPopoverButton(
+                "在紧邻的中文与英文/数字之间自动插入空格（例如“在GitHub上”→“在 GitHub 上”），本地零延迟处理，不会改动标点。",
+                title: "中英文自动加空格"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $cjkSpacingEnabled)
+              .labelsHidden()
+              .toggleStyle(.switch)
           }
         }
 
