@@ -3,17 +3,19 @@ import AppKit
 import SwiftUI
 
 struct SpeechSettingsView: View {
+  @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
+  @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false
   @AppStorage("mic") private var selectedMicrophone = ""
   @AppStorage("indicator") private var showRecordingIndicator = true
+  @State private var selectedServiceName = "未配置"
 
   var body: some View {
     Form {
       Section {
-        LabeledContent("语音识别") {
-          Text("豆包 · 火山引擎").foregroundStyle(.secondary)
-        }
-        LabeledContent("识别模式") {
-          Text("准确率优先").foregroundStyle(.secondary)
+        LabeledContent("当前识别服务", value: selectedServiceName)
+        Picker("豆包识别模式", selection: $accuracyFirst) {
+          Text("速度优先（中英文）").tag(false)
+          Text("准确率优先（多语种）").tag(true)
         }
         Picker("麦克风", selection: $selectedMicrophone) {
           Text("系统默认").tag("")
@@ -23,150 +25,245 @@ struct SpeechSettingsView: View {
       } header: {
         Text("语音输入")
       } footer: {
-        Text("录音将发送至火山引擎进行识别。单次最长 3 分钟。")
+        Text("录音会发送给模型服务中选定的语音识别服务。单次最长 3 分钟。")
+      }
+      Section {
+        Stepper(value: $polishThreshold, in: ShortDictation.range) {
+          LabeledContent(
+            "短句跳过润色", value: polishThreshold == 0 ? "关闭" : "少于 \(polishThreshold) 字")
+        }
+      } header: {
+        Text("听写润色")
+      } footer: {
+        Text("字数不含标点和空格。短句直接输入转写原文，设为 0 可关闭。翻译和快速问答不受影响。")
       }
     }
     .formStyle(.grouped)
     .padding(.horizontal, 24)
     .padding(.top, 12)
     .navigationTitle("语音输入")
+    .onAppear(perform: refreshService)
+  }
+
+  private func refreshService() {
+    selectedServiceName = (try? AIServiceStore.load())?.activeSpeechService?.name ?? "未配置"
   }
 }
 
 struct AISettingsView: View {
-  @AppStorage("volcengine.asrResourceID") private var asrResourceID = "volc.seedasr.sauc.duration"
-  @State private var apiKey = SecretStore.read("volcengine.apiKey") ?? ""
-  @State private var saveMessage: String?
-  @State private var saveSucceeded = false
-  @State private var isValidating = false
-  @ObservedObject private var codexAuth = Voice.shared.auth
+  @State private var settings: AIServiceSettings
+  @State private var storageMessage: String?
+  @State private var speechMessage: String?
+  @State private var textMessage: String?
+  @State private var validatingSpeechID: UUID?
+  @State private var validatingTextID: UUID?
+
+  init() {
+    do {
+      _settings = State(initialValue: try AIServiceStore.load())
+      _storageMessage = State(initialValue: AIServiceStore.migrationWarning)
+    } catch {
+      _settings = State(initialValue: .defaults)
+      _storageMessage = State(initialValue: "无法读取本地模型服务配置：\(error.localizedDescription)")
+    }
+  }
+
+  private var activeSpeechIndex: Int? {
+    guard let id = settings.selectedSpeechServiceID else { return nil }
+    return settings.speechServices.firstIndex { $0.id == id }
+  }
+
+  private var activeTextIndex: Int? {
+    guard let id = settings.selectedTextServiceID else { return nil }
+    return settings.textServices.firstIndex { $0.id == id }
+  }
 
   var body: some View {
     Form {
       Section {
-        LabeledContent("ChatGPT 账号") {
-          Button(
-            codexAuth.isBusy ? "正在登录…" : (codexAuth.isSignedIn ? "重新登录 ChatGPT" : "使用 ChatGPT 账号登录")
-          ) {
-            codexAuth.signIn()
+        Picker("当前服务", selection: $settings.selectedSpeechServiceID) {
+          ForEach(settings.speechServices) { service in
+            Text(service.name).tag(Optional(service.id))
           }
-          .buttonStyle(.borderedProminent)
-          .disabled(codexAuth.isBusy)
         }
-        LabeledContent("状态") {
-          Text(codexAuth.status)
-            .foregroundStyle(codexAuth.isSignedIn ? .green : .secondary)
-        }
-      } header: {
-        Text("账号")
-      } footer: {
-        Text("使用本机 Codex 的 ChatGPT 订阅。听写时自动应用技能，问答与翻译单独处理。")
-      }
 
-      Section {
-        SecureField("火山引擎 API Key", text: $apiKey)
-          .disabled(isValidating)
-          .textContentType(.password)
-          .textFieldStyle(.roundedBorder)
+        if let index = activeSpeechIndex {
+          TextField("服务名称", text: $settings.speechServices[index].name)
+          Text("服务商 · \(settings.speechServices[index].provider.title)")
+            .font(.callout).foregroundStyle(.secondary)
+          SecureField("API Key", text: $settings.speechServices[index].apiKey)
+            .textContentType(.password)
+            .textFieldStyle(.roundedBorder)
+          TextField("模型资源 ID", text: $settings.speechServices[index].resourceID)
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
 
-        TextField("模型资源 ID", text: $asrResourceID)
-          .textFieldStyle(.roundedBorder)
-          .autocorrectionDisabled()
-          .disabled(isValidating)
-
-        HStack {
-          Button("保存豆包设置", action: saveDoubaoSettings)
-            .buttonStyle(.borderedProminent)
+          HStack {
+            Button {
+              Task { await validateSpeechService(settings.speechServices[index].id) }
+            } label: {
+              if validatingSpeechID == settings.speechServices[index].id {
+                ProgressView().controlSize(.small).padding(.horizontal, 5)
+              } else {
+                Text("验证连接")
+              }
+            }
             .disabled(
-              apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                || asrResourceID.isEmpty)
+              validatingSpeechID != nil
+                || settings.speechServices[index].apiKey.trimmingCharacters(
+                  in: .whitespacesAndNewlines
+                ).isEmpty
+                || settings.speechServices[index].resourceID.trimmingCharacters(
+                  in: .whitespacesAndNewlines
+                ).isEmpty)
 
-          Button {
-            Task { await validateDoubaoConnection() }
-          } label: {
-            if isValidating {
-              ProgressView()
-                .controlSize(.small)
-                .padding(.horizontal, 5)
-            } else {
-              Text("验证连接")
+            if settings.speechServices.count > 1 {
+              Button("移除服务", role: .destructive) {
+                settings.removeSpeechService(id: settings.speechServices[index].id)
+                speechMessage = nil
+              }
             }
           }
-          .disabled(
-            isValidating || apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-              || asrResourceID.isEmpty)
-
-          if !apiKey.isEmpty && !isValidating {
-            Button("移除密钥", role: .destructive, action: removeDoubaoKey)
+        }
+        Menu("添加转写服务") {
+          ForEach(SpeechServiceProvider.allCases) { provider in
+            Button(provider.title) { settings.addSpeechService(provider) }
           }
         }
-        if let saveMessage {
+        if let speechMessage {
           Label(
-            saveMessage,
-            systemImage: saveSucceeded ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+            speechMessage,
+            systemImage: speechMessage.hasPrefix("识别成功")
+              ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
           )
-          .foregroundStyle(saveSucceeded ? .green : .orange)
+          .foregroundStyle(speechMessage.hasPrefix("识别成功") ? .green : .orange)
           .font(.callout)
         }
       } header: {
-        Text("火山引擎 · 豆包语音识别")
+        Text("语音转写")
       } footer: {
         Text(
-          "API Key 使用火山引擎账号凭证，在火山引擎控制台创建。密钥保存在此 Mac 的钥匙串中。验证会发送约 2 秒的内置中文样音，消耗少量识别额度。常用资源 ID：volc.seedasr.sauc.duration（按时长计费）或 volc.seedasr.sauc.concurrent（并发版）。"
+          "豆包 API Key 使用火山引擎账号凭证，资源 ID 可在火山引擎控制台查看。验证会发送约 2 秒的内置中文样音并消耗少量识别额度。密钥保存在 VoxKey 的本地配置文件中；识别时会发送给所选服务商。"
         )
       }
 
+      Section {
+        Picker("当前服务", selection: $settings.selectedTextServiceID) {
+          ForEach(settings.textServices) { service in
+            Text(service.name).tag(Optional(service.id))
+          }
+        }
+
+        if let index = activeTextIndex {
+          TextField("服务名称", text: $settings.textServices[index].name)
+          Text("服务商 · \(settings.textServices[index].provider.title)")
+            .font(.callout).foregroundStyle(.secondary)
+          SecureField("API Key", text: $settings.textServices[index].apiKey)
+            .textContentType(.password)
+            .textFieldStyle(.roundedBorder)
+          TextField("模型名称", text: $settings.textServices[index].model)
+            .textFieldStyle(.roundedBorder)
+            .autocorrectionDisabled()
+
+          HStack {
+            Button {
+              Task { await validateTextService(settings.textServices[index].id) }
+            } label: {
+              if validatingTextID == settings.textServices[index].id {
+                ProgressView().controlSize(.small).padding(.horizontal, 5)
+              } else {
+                Text("验证连接")
+              }
+            }
+            .disabled(
+              validatingTextID != nil
+                || settings.textServices[index].apiKey.trimmingCharacters(
+                  in: .whitespacesAndNewlines
+                ).isEmpty
+                || settings.textServices[index].model.trimmingCharacters(
+                  in: .whitespacesAndNewlines
+                ).isEmpty)
+
+            if settings.textServices.count > 1 {
+              Button("移除服务", role: .destructive) {
+                settings.removeTextService(id: settings.textServices[index].id)
+                textMessage = nil
+              }
+            }
+          }
+        }
+        Menu("添加文本服务") {
+          ForEach(TextModelProvider.allCases) { provider in
+            Button(provider.title) { settings.addTextService(provider) }
+          }
+        }
+        if let textMessage {
+          Label(
+            textMessage,
+            systemImage: textMessage.hasPrefix("连接成功")
+              ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+          )
+          .foregroundStyle(textMessage.hasPrefix("连接成功") ? .green : .orange)
+          .font(.callout)
+        }
+      } header: {
+        Text("文本处理 · DeepSeek")
+      } footer: {
+        Text("听写技能、快速问答和翻译使用这里选定的服务。模型默认为 deepseek-flash，可按服务商提供的模型名称修改。连接验证会发送一条简短请求并消耗少量额度。")
+      }
+
+      if let storageMessage {
+        Section {
+          Label(
+            storageMessage,
+            systemImage: storageMessage.hasPrefix("已保存")
+              ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+          )
+          .foregroundStyle(storageMessage.hasPrefix("已保存") ? .green : .orange)
+          .font(.callout)
+        }
+      }
     }
     .formStyle(.grouped)
     .padding(.horizontal, 24)
     .padding(.top, 12)
-    .navigationTitle("AI 服务")
-    .onChange(of: apiKey) { saveMessage = nil }
-    .onChange(of: asrResourceID) { saveMessage = nil }
-    .task { codexAuth.refresh() }
+    .navigationTitle("模型服务")
+    .onChange(of: settings) { saveSettings() }
   }
 
-  private func saveDoubaoSettings() {
+  private func saveSettings() {
     do {
-      try SecretStore.save(
-        apiKey.trimmingCharacters(in: .whitespacesAndNewlines), account: "volcengine.apiKey")
-      asrResourceID = asrResourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-      saveSucceeded = true
-      saveMessage = "已保存到钥匙串"
+      try AIServiceStore.save(settings)
+      storageMessage = "已保存到 VoxKey 本地配置"
     } catch {
-      saveSucceeded = false
-      saveMessage = error.localizedDescription
-    }
-  }
-
-  private func removeDoubaoKey() {
-    do {
-      try SecretStore.delete("volcengine.apiKey")
-      apiKey = ""
-      saveSucceeded = true
-      saveMessage = "已移除密钥"
-    } catch {
-      saveSucceeded = false
-      saveMessage = error.localizedDescription
+      storageMessage = "本地配置保存失败：\(error.localizedDescription)"
     }
   }
 
   @MainActor
-  private func validateDoubaoConnection() async {
-    isValidating = true
-    saveMessage = nil
-    defer { isValidating = false }
-
+  private func validateSpeechService(_ id: UUID) async {
+    guard let service = settings.speechServices.first(where: { $0.id == id }) else { return }
+    validatingSpeechID = id
+    speechMessage = nil
+    defer { validatingSpeechID = nil }
     do {
-      let transcript = try await SpeechConnectionValidator.validate(
-        apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
-        resourceID: asrResourceID.trimmingCharacters(in: .whitespacesAndNewlines)
-      )
-      saveSucceeded = true
-      saveMessage = "识别成功 · " + transcript
+      speechMessage =
+        "识别成功 · " + (try await service.provider.makeAdapter().validate(service: service))
     } catch {
-      saveSucceeded = false
-      saveMessage = error.localizedDescription
+      speechMessage = error.localizedDescription
+    }
+  }
+
+  @MainActor
+  private func validateTextService(_ id: UUID) async {
+    guard let service = settings.textServices.first(where: { $0.id == id }) else { return }
+    validatingTextID = id
+    textMessage = nil
+    defer { validatingTextID = nil }
+    do {
+      textMessage = try await service.provider.makeAdapter().validate(service: service)
+    } catch {
+      textMessage = error.localizedDescription
     }
   }
 }

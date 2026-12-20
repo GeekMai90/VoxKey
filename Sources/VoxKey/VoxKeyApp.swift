@@ -7,6 +7,7 @@ struct VoxKeyApp: App {
   init() {
     UserDefaults.standard.register(defaults: ["hold": true])
     _ = HotKeys.shared
+    Capture.warmUp()
   }
   var body: some Scene {
     Window("VoxKey", id: "main") {
