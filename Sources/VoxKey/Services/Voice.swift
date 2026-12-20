@@ -25,7 +25,8 @@ private enum InsertionVerification {
   case unknown
 }
 
-@MainActor struct Destination {
+@MainActor final class Destination {
+  private(set) var insertionMethod = "辅助功能"
   let pid: pid_t
   let bundle: String
   let element: AXUIElement?
@@ -59,10 +60,18 @@ private enum InsertionVerification {
       return .unavailable
     }
     let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: element)
+    // Codex 的编辑器可能报告 AX 写入成功但不更新正文，直接走粘贴。
+    if bundle == "com.openai.codex" {
+      return await pasteFallback(text, in: element, previousValue: previousValue)
+    }
     let axStatus = AXUIElementSetAttributeValue(
       element, kAXSelectedTextAttribute as CFString, text as CFString)
     if axStatus == .success {
+      if Self.verifyInsertion(text, previousValue: previousValue, in: element) == .inserted {
+        return .inserted
+      }
       try? await Task.sleep(for: .milliseconds(100))
+      guard !Task.isCancelled else { return .unconfirmed }
       guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
         let current = Self.focus(pid), CFEqual(element, current)
       else {
@@ -97,11 +106,15 @@ private enum InsertionVerification {
       insertionLogger.error("Paste fallback unavailable for \(self.bundle, privacy: .public)")
       return .unavailable
     }
+    insertionMethod = "剪贴板粘贴"
     let board = NSPasteboard.general
     let saved =
       board.pasteboardItems?.map { item in
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
       } ?? []
+    guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      let focused = Self.focus(pid), CFEqual(element, focused), !secure
+    else { return .unavailable }
     board.clearContents()
     guard board.setString(text, forType: .string) else {
       insertionLogger.error(
@@ -113,33 +126,41 @@ private enum InsertionVerification {
     up.flags = .maskCommand
     down.post(tap: .cghidEventTap)
     up.post(tap: .cghidEventTap)
-    // 给目标应用时间读取剪贴板，期间用户复制的新内容必须保留。
-    try? await Task.sleep(for: .milliseconds(600))
-    if board.changeCount == change {
-      board.clearContents()
-      board.writeObjects(
-        saved.map { entries in
-          let item = NSPasteboardItem()
-          for (type, data) in entries { item.setData(data, forType: type) }
-          return item
-        })
+    defer {
+      if board.changeCount == change {
+        board.clearContents()
+        board.writeObjects(
+          saved.map { entries in
+            let item = NSPasteboardItem()
+            for (type, data) in entries { item.setData(data, forType: type) }
+            return item
+          })
+      }
     }
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-      let current = Self.focus(pid), CFEqual(element, current)
-    else {
-      insertionLogger.error(
-        "Paste fallback did not confirm insertion for \(self.bundle, privacy: .public)")
-      return .unconfirmed
+    // 只在正文确实发生变化时提前恢复剪贴板，选区原本就可能等于待粘贴文字。
+    let clock = ContinuousClock()
+    let start = clock.now
+    for delay in [50, 120, 250, 600] {
+      try? await clock.sleep(until: start.advanced(by: .milliseconds(delay)))
+      guard !Task.isCancelled else { return .unconfirmed }
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+        let current = Self.focus(pid), CFEqual(element, current)
+      else { continue }
+      if let previousValue,
+        let value = Self.stringAttribute(kAXValueAttribute as CFString, of: element),
+        value != previousValue, value.contains(text)
+      {
+        insertionLogger.info("Paste confirmed for \(self.bundle, privacy: .public)")
+        return .inserted
+      }
+      if delay == 600,
+        Self.verifyInsertion(text, previousValue: previousValue, in: element) == .inserted
+      {
+        return .inserted
+      }
     }
-    switch Self.verifyInsertion(text, previousValue: previousValue, in: element) {
-    case .inserted:
-      insertionLogger.info("Paste fallback confirmed for \(self.bundle, privacy: .public)")
-      return .inserted
-    case .unchanged, .unknown:
-      insertionLogger.error(
-        "Paste fallback did not change observable text for \(self.bundle, privacy: .public)")
-      return .unconfirmed
-    }
+    insertionLogger.error("Paste unconfirmed for \(self.bundle, privacy: .public)")
+    return .unconfirmed
   }
   private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
     var value: CFTypeRef?
@@ -237,6 +258,7 @@ private struct RecordingWaveform {
   @ObservationIgnored private var audio = Data()
   private var generation = UUID()
   private var demoMode = false
+  private var historyID = UUID()
   private init() {}
 
   func demo() {
@@ -244,6 +266,7 @@ private struct RecordingWaveform {
     cancel()
     destination = nil
     demoMode = true
+    historyID = UUID()
     do {
       audio = try DoubaoSpeechProviderAdapter.sample()
       start(.dictation, replay: true)
@@ -313,6 +336,28 @@ private struct RecordingWaveform {
     guard active == nil else { return }
     let id = UUID()
     generation = id
+    let history = HistoryStore.shared
+    if !replay { historyID = id }
+    let recordID = historyID
+    if replay, let previous = history.entry(recordID) {
+      if !previous.output.isEmpty || previous.original != original {
+        status = "历史记录已更新，请从历史记录查看最新结果"
+        retry = nil
+        return
+      }
+      guard !history.busy.contains(recordID) else {
+        NSSound.beep()
+        return
+      }
+      history.busy.insert(recordID)
+      history.update(recordID) {
+        $0.failure = nil
+        $0.textTime = nil
+        $0.textModel = nil
+        $0.total = nil
+        $0.retryTime = nil
+      }
+    }
     active = action
     phase = replay ? .processing : .preparingMicrophone
     rimStarted = Date()
@@ -327,7 +372,11 @@ private struct RecordingWaveform {
     let capture = Capture()
     if !replay { mic = capture }
     job = Task {
-      defer { capture.stop() }
+      defer {
+        capture.stop()
+        history.busy.remove(recordID)
+      }
+      var textStart: Date?
       do {
         if original.isEmpty {
           let services = try AIServiceStore.load()
@@ -337,6 +386,15 @@ private struct RecordingWaveform {
             throw VoxError("请先在模型服务中配置语音转写 API Key")
           }
           let prefs = UserDefaults.standard
+          let speechName = speechService.historyName
+          if replay {
+            if history.entry(recordID) == nil {
+              history.begin(
+                HistoryEntry(id: recordID, action: action, speechModel: speechName), pcm: audio)
+            } else {
+              history.update(recordID) { $0.speechModel = speechName }
+            }
+          }
           let words = prefs.stringArray(forKey: "words") ?? []
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
@@ -378,13 +436,12 @@ private struct RecordingWaveform {
               }
               pipe.continuation.finish()
               guard generation == id, !Task.isCancelled, phase == .processing else { return }
+              if !audio.isEmpty {
+                history.begin(
+                  HistoryEntry(id: recordID, action: action, speechModel: speechName), pcm: audio)
+              }
               let drainMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
               performanceLogger.info("Capture drained after stop in \(drainMS) ms")
-              if audio.count >= 3_200, action != .dictation || Skills.load().enabled,
-                let service = services.activeTextService, !service.apiKey.isEmpty
-              {
-                service.provider.makeAdapter().prepareConnection()
-              }
             }
           }
           let recognitionStarted = Date()
@@ -393,6 +450,9 @@ private struct RecordingWaveform {
             text = try await speechService.provider.makeAdapter().recognize(
               service: speechService, words: words, audio: pipe.stream)
           } catch {
+            try Task.checkCancellation()
+            // 网络提前断开也继续接收本地音频，直到松键或达到时限。
+            await forward?.value
             try Task.checkCancellation()
             let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
             performanceLogger.error(
@@ -411,6 +471,10 @@ private struct RecordingWaveform {
             throw VoxError("没有识别到语音，请重试", retryable: false)
           }
           original = text
+          history.update(recordID) {
+            $0.original = text
+            $0.speechTime = asrWaitAfterStop
+          }
           audio = Data()
         }
         if !demoMode && destination == nil {
@@ -425,6 +489,11 @@ private struct RecordingWaveform {
         let app = destination?.bundle ?? ""
         let skipPolish = ShortDictation.shouldSkip(action, text: original)
         let skill = skipPolish ? nil : Skills.load().resolve(app)
+        history.update(recordID) {
+          $0.target = app.isEmpty ? nil : app
+          $0.skill = action == .dictation ? skill?.name : action.title
+          $0.skipped = action == .dictation && skill == nil
+        }
         if skipPolish { performanceLogger.info("Short dictation: skipped polishing") }
         if action == .dictation && skill == nil {
           text = original
@@ -440,9 +509,13 @@ private struct RecordingWaveform {
             textService.name + " · "
             + (action == .dictation ? skill?.name ?? "听写" : action.title) + "…"
           try Task.checkCancellation()
+          history.update(recordID) { $0.textModel = textService.model }
           let textProcessingStarted = Date()
+          textStart = textProcessingStarted
           text = try await action.process(original, promptText: skill?.prompt, service: textService)
           let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
+          try Task.checkCancellation()
+          history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = text }
           performanceLogger.info(
             "Text processing completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
           )
@@ -456,11 +529,25 @@ private struct RecordingWaveform {
         let readyMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
         performanceLogger.info("Result ready after stop in \(readyMS) ms")
         result = text
+        if action == .dictation && skill == nil { history.update(recordID) { $0.output = text } }
+        let insertStart = Date()
         let insertion: TextInsertionOutcome =
           action == .ask ? .unavailable : await destination?.insert(text) ?? .unavailable
         guard generation == id else { return }
+        let elapsed = Date().timeIntervalSince(processingStarted)
+        history.update(recordID) {
+          $0.total = elapsed
+          if action != .ask && !demoMode {
+            $0.insertTime = Date().timeIntervalSince(insertStart)
+            $0.insertion =
+              insertion == .inserted
+              ? (destination?.insertionMethod ?? "已上屏")
+              : (insertion == .unconfirmed ? "未能确认" : "未上屏")
+          }
+        }
+        let finishMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
+        performanceLogger.info("Output handling finished after stop in \(finishMS) ms")
         if insertion == .inserted {
-          guard generation == id else { return }
           active = nil
           phase = .idle
           clearEscapeMonitors()
@@ -486,6 +573,12 @@ private struct RecordingWaveform {
         }
       } catch {
         guard generation == id else { return }
+        history.update(recordID) {
+          $0.failure = error.localizedDescription
+          $0.total = Date().timeIntervalSince(processingStarted)
+          if original.isEmpty { $0.speechTime = $0.total }
+          if let textStart { $0.textTime = Date().timeIntervalSince(textStart) }
+        }
         FailureLog.record("语音处理", error: error)
         limit?.cancel()
         recording = false
