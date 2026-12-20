@@ -13,7 +13,7 @@ struct VoxKeyApp: App {
     Window("VoxKey", id: "main") {
       MainWindowView().frame(minWidth: 820, minHeight: 560)
     }.windowToolbarStyle(.unified).commands { SidebarCommands() }
-    MenuBarExtra("VoxKey", systemImage: voice.recording ? "record.circle.fill" : "waveform") {
+    MenuBarExtra {
       if voice.active != nil {
         Text(voice.status)
         if voice.recording { Button("结束录音") { voice.stop() } }
@@ -29,6 +29,12 @@ struct VoxKeyApp: App {
         NSApp.activate()
       }
       Button("退出 VoxKey") { NSApp.terminate(nil) }
+    } label: {
+      if voice.recording {
+        Image(systemName: "record.circle.fill")
+      } else {
+        Image("MenuBarIcon").accessibilityLabel("VoxKey")
+      }
     }
   }
 }
