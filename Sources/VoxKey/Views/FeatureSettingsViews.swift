@@ -133,7 +133,6 @@ struct SettingsView: View {
   @State private var showingStartVolume = false
   @State private var showingStopVolume = false
   @State private var showingFailureLog = false
-  private let updater = AppUpdater.shared
 
   private func speakerSymbol(for volume: Double) -> String {
     if volume <= 0.01 { return "speaker.slash.fill" }
@@ -349,111 +348,7 @@ struct SettingsView: View {
 
         RecordingSettings()
 
-        SettingsCard("软件更新") {
-          SettingsRow {
-            VStack(alignment: .leading, spacing: 2) {
-              Text("当前版本")
-              Text(updater.displayVersion)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-            }
-          } control: {
-            switch updater.state {
-            case .idle, .upToDate, .failed:
-              Button("检查更新") {
-                updater.checkForUpdates()
-              }
-            case .checking:
-              HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("正在检查…")
-                  .font(.callout)
-                  .foregroundStyle(.secondary)
-              }
-            case .available(let release):
-              Button("下载更新（v\(release.version)）") {
-                updater.downloadUpdate(release)
-              }
-              .buttonStyle(.borderedProminent)
-            case .downloading(_, let progress):
-              HStack(spacing: 8) {
-                ProgressView(value: progress)
-                  .frame(width: 110)
-                Text("\(Int(round(progress * 100)))%")
-                  .font(.caption)
-                  .monospacedDigit()
-                  .foregroundStyle(.secondary)
-              }
-            case .readyToInstall(_, let stagedAppURL):
-              Button("重启并安装") {
-                updater.installAndRelaunch(stagedAppURL: stagedAppURL)
-              }
-              .buttonStyle(.borderedProminent)
-            case .installing:
-              HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("正在安装…")
-                  .font(.callout)
-                  .foregroundStyle(.secondary)
-              }
-            }
-          }
-
-          switch updater.state {
-          case .upToDate:
-            Divider().padding(.leading, 16)
-            HStack(spacing: 6) {
-              Image(systemName: "checkmark.circle.fill")
-                .foregroundStyle(.green)
-              Text("当前已是最新版本")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-              Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-          case .available(let release), .downloading(let release, _),
-            .readyToInstall(let release, _):
-            Divider().padding(.leading, 16)
-            VStack(alignment: .leading, spacing: 6) {
-              HStack {
-                Text("发现新版本 v\(release.version)")
-                  .font(.footnote.weight(.semibold))
-                  .foregroundStyle(Color.accentColor)
-                Spacer(minLength: 8)
-                Link("查看更新说明", destination: release.htmlURL)
-                  .font(.footnote)
-              }
-              if !release.notes.isEmpty {
-                Text(release.notes)
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                  .lineLimit(4)
-              }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-          case .failed(let message):
-            Divider().padding(.leading, 16)
-            HStack(spacing: 6) {
-              Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-              Text(message)
-                .font(.footnote)
-                .foregroundStyle(.orange)
-              Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-
-          case .idle, .checking, .installing:
-            EmptyView()
-          }
-        }
+        SoftwareUpdateCard()
 
         SettingsCard {
           HStack(spacing: 5) {
@@ -484,6 +379,105 @@ struct SettingsView: View {
       refreshLaunchAtLogin()
     }
     .sheet(isPresented: $showingFailureLog) { FailureLogView() }
+  }
+}
+
+struct SoftwareUpdateCard: View {
+  private let updater = AppUpdater.shared
+
+  var body: some View {
+    SettingsCard("软件更新") {
+      SettingsRow {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("当前版本")
+          Text(updater.displayVersion)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+      } control: {
+        switch updater.state {
+        case .idle, .upToDate, .failed:
+          Button("检查更新") {
+            updater.checkForUpdates()
+          }
+        case .checking:
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在检查…")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        case .available(let release):
+          Button("下载并安装") {
+            updater.install(release)
+          }
+          .disabled(Voice.shared.active != nil)
+          .buttonStyle(.borderedProminent)
+          .help("验证通过后会自动重启 VoxKey，请先结束语音输入。")
+        case .installing(let status):
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text(status)
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+
+      switch updater.state {
+      case .upToDate:
+        Divider().padding(.leading, 16)
+        HStack(spacing: 6) {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(.green)
+          Text("当前已是最新版本")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .available(let release):
+        Divider().padding(.leading, 16)
+        VStack(alignment: .leading, spacing: 6) {
+          HStack {
+            Text("发现新版本 V\(release.version.raw)")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(Color.accentColor)
+            Spacer(minLength: 8)
+            Link("查看更新说明", destination: release.htmlURL)
+              .font(.footnote)
+          }
+          if !release.notes.isEmpty {
+            Text(release.notes)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(4)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .failed(let message):
+        Divider().padding(.leading, 16)
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+          Text(message)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .idle, .checking, .installing:
+        EmptyView()
+      }
+    }
   }
 }
 

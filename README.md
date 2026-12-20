@@ -4,6 +4,8 @@ macOS 26 简体中文语音输入工具。使用 Xcode 26 和 XcodeGen 开发。
 
 ## 使用
 
+点击状态栏图标可打开「设置」、在线「检查更新」或「退出」。检查更新会查询 GitHub 上的最新正式版，找到新版本后可自行选择下载和安装。
+
 1. 在「模型服务」分别配置语音转写和文本处理服务。当前内置豆包语音识别与 DeepSeek 文本处理，可添加多个服务配置并分别选择当前使用项。豆包需要火山引擎 API Key 和资源 ID；DeepSeek 需要 API Key，默认模型为 `deepseek-flash`。连接验证会发起短请求并消耗少量额度。
 2. 在「概览」用内置样音测试听写，或允许麦克风后试用真人录音。自动写入需要在系统设置中允许辅助功能。Codex 直接使用模拟粘贴，其他应用优先通过辅助功能写入，失败时尝试模拟粘贴。确认粘贴生效后提前恢复原剪贴板，期间新复制的内容会保留。焦点变化或未授权时保留结果供恢复。录音使用黑色胶囊、十五根实时音量条以及取消和完成按钮，处理时切换为加载条。
 3. 在「快捷键」分别设置语音听写、快速问答和翻译为英文。默认按住说话，松开结束，也可切换为再按一次结束。单次最长 180 秒。
@@ -21,7 +23,16 @@ macOS 26 简体中文语音输入工具。使用 Xcode 26 和 XcodeGen 开发。
 
 ## 构建和验证
 
-运行 `xcodegen generate` 后用 Xcode 打开 VoxKey.xcodeproj 并运行。本机 Debug/Release 构建固定使用 FocusKey 的 20 年自签名代码签名证书（SHA-1 指纹 `23997C9C3CE745AC73838DD2B6870B743785B492`），以保持稳定的辅助功能授权身份；首次从 ad-hoc 签名迁移到此证书后，需在系统设置中重新授权一次。该证书不属于 Apple Developer ID，也未经过 Apple 公证，适用于本机安装测试。
+运行 `xcodegen generate` 后用 Xcode 打开 VoxKey.xcodeproj。维护者本机和正式版使用 VoxKey 独立的 20 年自签名代码签名证书（SHA-1 指纹 `09C9174E22FCF8BD8609BFF9117DDF38B9C837ED`），未经 Apple 公证。首次从早期签名版本切换时，可能需要重新授权辅助功能和麦克风。其他开发者可在本机用自己的签名身份构建。
+
+## 发布和升级
+
+[下载最新正式版 DMG](https://github.com/GeekMai90/VoxKey/releases/latest)。支持 macOS 26 及以上的 Apple 芯片与 Intel Mac。打开镜像，将 VoxKey 拖入应用程序文件夹。此后在菜单栏选择「检查更新」，点击「下载并安装」后，应用会校验 Ed25519 清单签名、镜像 SHA-256、应用身份、版本和架构，再自动重启。若新版启动确认失败，更新助手会尝试原子换回旧版。当前位置无法原地替换时，将提供已验证的文件供手动安装。
+
+维护者在 `project.yml` 更新版本并合入主分支后，推送对应的稳定标签（例如 `v0.1.0`）。PR 和手动运行只做隔离验证。正式发布由 GitHub 的 `release` 环境提供证书及独立清单密钥，生成 DMG、SHA-256 和签名清单，先核验草稿，公开后再核实标签提交、Latest 和三个附件。失败时查看 Actions 日志，发布后的检查不会自动撤销已公开的版本。
+
+本机可运行 `bash Tests/run_tests.sh`、`python3 Tools/verify-release-assets.py --self-test` 和 `SIGN_ID=- bash Tools/package-release.sh --output-dir build` 进行隔离演练。临时签名产物只用于开发。更新器、测试和发布工具改编自 [FocusKey](https://github.com/GeekMai90/FocusKey)，保留其 [MIT 许可](Tools/FocusKey-LICENSE)。
+
 
 ```sh
 mkdir -p build

@@ -4,18 +4,30 @@ import SwiftUI
 struct VoxKeyApp: App {
   @Environment(\.openWindow) var openWindow
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
-  let voice = Voice.shared
+  var voice: Voice { Voice.shared }
 
   private var appearance: AppAppearance {
     AppAppearance(rawValue: appearanceRaw) ?? .system
   }
 
   init() {
+    if CommandLine.arguments.contains("--update-helper") {
+      exit(UpdateSwapper.runCLI(arguments: CommandLine.arguments))
+    }
     _ = HistoryStore.shared
     _ = DictionaryStore.shared
     _ = HotKeys.shared
     Capture.warmUp()
     AppAppearance.applyStored()
+    DispatchQueue.main.async {
+      UpdateSwapper.writeLaunchConfirmationIfRequested()
+      if let failure = Updater.consumeSwapFailure() {
+        let alert = NSAlert()
+        alert.messageText = "VoxKey 更新未完成"
+        alert.informativeText = failure
+        alert.runModal()
+      }
+    }
   }
   var body: some Scene {
     Window("VoxKey", id: "main") {
@@ -25,27 +37,35 @@ struct VoxKeyApp: App {
         .onAppear { appearance.apply() }
         .onChange(of: appearanceRaw) { appearance.apply() }
     }.windowToolbarStyle(.unified)
+    Window("VoxKey 更新", id: "updates") {
+      SoftwareUpdateCard()
+        .padding(20)
+        .frame(width: 440)
+        .preferredColorScheme(appearance.colorScheme)
+    }
+    .windowResizability(.contentSize)
+    .defaultLaunchBehavior(.suppressed)
+    .restorationBehavior(.disabled)
+
     MenuBarExtra {
-      if voice.active != nil {
-        Text(voice.status)
-        if voice.recording { Button("结束录音") { voice.stop() } }
-        Button("取消") { voice.cancel() }
-      } else {
-        ForEach(VoiceAction.allCases) { action in
-          Button(action.title) { voice.trigger(action) }
-        }
-      }
-      Divider()
-      Button("打开 VoxKey") {
+      Button("设置") {
         openWindow(id: "main")
         NSApp.activate()
       }
-      Button("退出 VoxKey") { NSApp.terminate(nil) }
+      Button("检查更新") {
+        AppUpdater.shared.checkForUpdates()
+        openWindow(id: "updates")
+        NSApp.activate()
+      }
+      Divider()
+      Button("退出") { NSApp.terminate(nil) }
     } label: {
       if voice.recording {
         Image(systemName: "record.circle.fill")
       } else {
-        Image("MenuBarIcon").accessibilityLabel("VoxKey")
+        Image("MenuBarIcon")
+          .renderingMode(.template)
+          .accessibilityLabel("VoxKey")
       }
     }
   }
