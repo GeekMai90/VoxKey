@@ -1,5 +1,29 @@
 import AVFoundation
+import OSLog
 import SwiftUI
+
+private let insertionLogger = Logger(subsystem: "com.geekmai.VoxKey", category: "text-insertion")
+private let performanceLogger = Logger(
+  subsystem: "com.geekmai.VoxKey", category: "voice-performance")
+
+enum TextInsertionOutcome: Equatable {
+  case inserted
+  case unavailable
+  case unconfirmed
+}
+
+enum VoicePhase: Equatable {
+  case idle
+  case preparingMicrophone
+  case recording
+  case processing
+}
+
+private enum InsertionVerification {
+  case inserted
+  case unchanged
+  case unknown
+}
 
 @MainActor struct Destination {
   let pid: pid_t
@@ -27,26 +51,63 @@ import SwiftUI
     AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &role)
     return role as? String == kAXSecureTextFieldSubrole
   }
-  func insert(_ text: String) async -> Bool {
+  func insert(_ text: String) async -> TextInsertionOutcome {
     guard let element, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
       let current = Self.focus(pid), CFEqual(element, current), !secure
-    else { return false }
-    if AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFString)
-      == .success
-    {
-      return true
+    else {
+      insertionLogger.error("No valid focused input target for \(self.bundle, privacy: .public)")
+      return .unavailable
     }
+    let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: element)
+    let axStatus = AXUIElementSetAttributeValue(
+      element, kAXSelectedTextAttribute as CFString, text as CFString)
+    if axStatus == .success {
+      try? await Task.sleep(for: .milliseconds(100))
+      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+        let current = Self.focus(pid), CFEqual(element, current)
+      else {
+        insertionLogger.error(
+          "Focus changed after AX insertion for \(self.bundle, privacy: .public)")
+        return .unconfirmed
+      }
+      switch Self.verifyInsertion(text, previousValue: previousValue, in: element) {
+      case .inserted:
+        insertionLogger.info("AX insertion confirmed for \(self.bundle, privacy: .public)")
+        return .inserted
+      case .unchanged:
+        insertionLogger.info(
+          "AX made no text change; trying paste fallback for \(self.bundle, privacy: .public)")
+        return await pasteFallback(text, in: element, previousValue: previousValue)
+      case .unknown:
+        insertionLogger.error(
+          "AX returned success without observable text for \(self.bundle, privacy: .public)")
+        // 状态不明时不再尝试粘贴，避免重复输入；结果会留在小窗中。
+        return .unconfirmed
+      }
+    }
+    return await pasteFallback(text, in: element, previousValue: previousValue)
+  }
+  private func pasteFallback(
+    _ text: String, in element: AXUIElement, previousValue: String?
+  ) async -> TextInsertionOutcome {
     guard AXIsProcessTrusted(), let source = CGEventSource(stateID: .combinedSessionState),
       let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
-    else { return false }
+    else {
+      insertionLogger.error("Paste fallback unavailable for \(self.bundle, privacy: .public)")
+      return .unavailable
+    }
     let board = NSPasteboard.general
     let saved =
       board.pasteboardItems?.map { item in
         item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
       } ?? []
     board.clearContents()
-    guard board.setString(text, forType: .string) else { return false }
+    guard board.setString(text, forType: .string) else {
+      insertionLogger.error(
+        "Could not place result on pasteboard for \(self.bundle, privacy: .public)")
+      return .unavailable
+    }
     let change = board.changeCount
     down.flags = .maskCommand
     up.flags = .maskCommand
@@ -63,17 +124,103 @@ import SwiftUI
           return item
         })
     }
-    return true
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      let current = Self.focus(pid), CFEqual(element, current)
+    else {
+      insertionLogger.error(
+        "Paste fallback did not confirm insertion for \(self.bundle, privacy: .public)")
+      return .unconfirmed
+    }
+    switch Self.verifyInsertion(text, previousValue: previousValue, in: element) {
+    case .inserted:
+      insertionLogger.info("Paste fallback confirmed for \(self.bundle, privacy: .public)")
+      return .inserted
+    case .unchanged, .unknown:
+      insertionLogger.error(
+        "Paste fallback did not change observable text for \(self.bundle, privacy: .public)")
+      return .unconfirmed
+    }
+  }
+  private static func stringAttribute(_ attribute: CFString, of element: AXUIElement) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, attribute, &value) == .success else { return nil }
+    return value as? String
+  }
+  private static func verifyInsertion(
+    _ text: String, previousValue: String?, in element: AXUIElement
+  ) -> InsertionVerification {
+    if stringAttribute(kAXSelectedTextAttribute as CFString, of: element) == text {
+      return .inserted
+    }
+    guard let previousValue,
+      let currentValue = stringAttribute(kAXValueAttribute as CFString, of: element)
+    else { return .unknown }
+    guard currentValue != previousValue else { return .unchanged }
+    return currentValue.contains(text) ? .inserted : .unknown
+  }
+}
+
+private struct RecordingWaveform {
+  static let silence = Array(repeating: 0.0, count: 15)
+  private var levels = silence
+  private var history = Array(repeating: 0.0, count: 5)
+  private var gains = Array(repeating: 1.0, count: silence.count)
+  private var remaining = Array(repeating: 0, count: silence.count)
+  private var energy = 0.0
+  private var count = 0
+
+  // 16 kHz 单声道，每 20 ms 更新一次，避免动画节奏受录音分包影响。
+  mutating func consume(_ data: Data) -> [Double]? {
+    var updated = false
+    data.withUnsafeBytes { bytes in
+      for sample in bytes.bindMemory(to: Int16.self) {
+        let value = Double(sample) / 32768
+        energy += value * value
+        count += 1
+        if count == 320 {
+          let rms = sqrt(energy / Double(count))
+          advance(min(1, pow(max(0, rms - 0.002) * 13, 0.62)))
+          energy = 0
+          count = 0
+          updated = true
+        }
+      }
+    }
+    return updated ? levels : nil
+  }
+
+  private mutating func advance(_ volume: Double) {
+    history.insert(volume, at: 0)
+    history.removeLast()
+    let center = levels.count / 2
+    for i in levels.indices {
+      // 邻柱错开取最近 80 ms 的音量，左右两侧独立起落。
+      let delay = (i * 3 + 4) % history.count
+      let signal = 0.35 * volume + 0.65 * history[delay]
+      let distance = Double(abs(i - center)) / Double(center)
+      let envelope = 1 - 0.58 * pow(distance, 1.55)
+      // 每根柱独立保持目标 60–160 ms，平滑追随，静音时不产生额外高度。
+      if remaining[i] == 0 {
+        gains[i] = Double.random(in: 0.38...1.48)
+        remaining[i] = Int.random(in: 3...8)
+      }
+      remaining[i] -= 1
+      let target = envelope * min(1, signal * gains[i])
+      let response = target > levels[i] ? 0.56 : 0.31
+      levels[i] += (target - levels[i]) * response
+      if levels[i] < 0.01 { levels[i] = 0 }
+    }
   }
 }
 
 @MainActor @Observable final class Voice {
   static let shared = Voice()
-  let auth = CodexAuthentication()
   var active: VoiceAction?
+  var phase = VoicePhase.idle
+  var rimStarted = Date()
   var processingStarted = Date()
   var processingFinished = false
-  var levels = Array(repeating: 0.0, count: 9)
+  var levels = RecordingWaveform.silence
   var recording = false
   var status = ""
   var result = ""
@@ -85,16 +232,20 @@ import SwiftUI
   private var destination: Destination?
   private var panel: NSPanel?
   private var limit: Task<Void, Never>?
-  private var audio = Data()
+  private var localEscapeMonitor: Any?
+  private var globalEscapeMonitor: Any?
+  @ObservationIgnored private var audio = Data()
   private var generation = UUID()
-  private init() { auth.refresh() }
+  private var demoMode = false
+  private init() {}
 
   func demo() {
     guard active == nil else { return }
     cancel()
     destination = nil
+    demoMode = true
     do {
-      audio = try SpeechConnectionValidator.sample()
+      audio = try DoubaoSpeechProviderAdapter.sample()
       start(.dictation, replay: true)
     } catch {
       status = error.localizedDescription
@@ -102,19 +253,22 @@ import SwiftUI
     }
   }
   func trigger(_ action: VoiceAction, held: Bool = false) {
+    let triggeredAt = CACurrentMediaTime()
     if let active {
       if active == action && !self.held { stop() } else { NSSound.beep() }
       return
     }
     cancel()
-    destination = Destination()
-    guard destination?.secure != true else {
+    demoMode = false
+    let focusedTarget = Destination()
+    guard focusedTarget.secure != true else {
       status = "密码框中已暂停语音输入"
       show()
       return
     }
+    destination = nil
     self.held = held
-    start(action, replay: false)
+    start(action, replay: false, triggeredAt: triggeredAt)
   }
   func release(_ action: VoiceAction) {
     if active == action && held { stop() }
@@ -126,12 +280,13 @@ import SwiftUI
       return
     }
     recording = false
+    phase = .processing
     limit?.cancel()
     processingStarted = Date()
-    status = "正在识别…"
+    status = "正在处理…"
     mic.stop()
     self.mic = nil
-    show()
+    if panel?.isVisible != true { show() }
   }
   func cancel() {
     generation = UUID()
@@ -142,37 +297,46 @@ import SwiftUI
     mic = nil
     active = nil
     recording = false
-    levels = Array(repeating: 0.0, count: 9)
+    phase = .idle
+    levels = RecordingWaveform.silence
+    clearEscapeMonitors()
     panel?.orderOut(nil)
+    destination = nil
+    demoMode = false
     result = ""
     original = ""
     audio = Data()
     status = ""
     retry = nil
   }
-  func start(_ action: VoiceAction, replay: Bool) {
+  func start(_ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime()) {
     guard active == nil else { return }
     let id = UUID()
     generation = id
     active = action
+    phase = replay ? .processing : .preparingMicrophone
+    rimStarted = Date()
+    levels = RecordingWaveform.silence
+    monitorEscape()
     processingStarted = Date()
     processingFinished = false
     retry = nil
     if replay { result = "" }
-    status = replay ? "正在处理…" : "正在准备麦克风…"
-    show()
+    status = replay ? "正在处理…" : ""
+    if replay { show() }
     let capture = Capture()
     if !replay { mic = capture }
     job = Task {
       defer { capture.stop() }
       do {
         if original.isEmpty {
-          guard let key = SecretStore.read("volcengine.apiKey"), !key.isEmpty else {
-            throw VoxError("请先在 AI 服务中保存豆包密钥")
+          let services = try AIServiceStore.load()
+          guard let speechService = services.activeSpeechService,
+            !speechService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          else {
+            throw VoxError("请先在模型服务中配置语音转写 API Key")
           }
           let prefs = UserDefaults.standard
-          let resource =
-            prefs.string(forKey: "volcengine.asrResourceID") ?? "volc.seedasr.sauc.duration"
           let words = prefs.stringArray(forKey: "words") ?? []
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
@@ -184,75 +348,139 @@ import SwiftUI
             pipe.continuation.yield(audio)
             pipe.continuation.finish()
           } else {
+            let captureStart = CACurrentMediaTime()
             try await capture.start(prefs.string(forKey: "mic") ?? "")
             try Task.checkCancellation()
+            let captureReady = CACurrentMediaTime()
             recording = true
+            phase = .recording
             status = action.title + " · 正在聆听"
-            show()
-            if prefs.object(forKey: "indicator") as? Bool == false { panel?.orderOut(nil) }
+            let showIndicator = prefs.object(forKey: "indicator") as? Bool != false
+            if showIndicator { show() }
+            let setupMS = Int((captureStart - triggeredAt) * 1000)
+            let micMS = Int((captureReady - captureStart) * 1000)
+            let totalMS = Int((CACurrentMediaTime() - triggeredAt) * 1000)
+            performanceLogger.info(
+              "Voice startup: setup \(setupMS) ms, mic \(micMS) ms, total \(totalMS) ms")
             limit = Task {
               try? await Task.sleep(for: .seconds(180))
               if !Task.isCancelled && generation == id { stop() }
             }
             forward = Task {
+              var waveform = RecordingWaveform()
               for await data in capture.stream {
                 guard generation == id && !Task.isCancelled else { break }
-                let values = data.withUnsafeBytes { raw in
-                  Array(raw.bindMemory(to: Int16.self))
-                }
-                if !values.isEmpty {
-                  let step = max(1, values.count / 9)
-                  levels = (0..<9).map { bar in
-                    let samples = values.dropFirst(bar * step).prefix(step)
-                    let rms = sqrt(
-                      samples.reduce(0.0) { $0 + pow(Double($1) / 32768, 2) }
-                        / Double(max(1, samples.count)))
-                    return min(1, pow(rms * 8, 0.65))
-                  }
-                }
                 audio.append(data)
                 pipe.continuation.yield(data)
+                if showIndicator, recording, let next = waveform.consume(data), next != levels {
+                  levels = next
+                }
               }
               pipe.continuation.finish()
+              guard generation == id, !Task.isCancelled, phase == .processing else { return }
+              let drainMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
+              performanceLogger.info("Capture drained after stop in \(drainMS) ms")
+              if audio.count >= 3_200, action != .dictation || Skills.load().enabled,
+                let service = services.activeTextService, !service.apiKey.isEmpty
+              {
+                service.provider.makeAdapter().prepareConnection()
+              }
             }
           }
-          let text = try await SpeechConnectionValidator.recognize(
-            key, resource, words, pipe.stream)
+          let recognitionStarted = Date()
+          let text: String
+          do {
+            text = try await speechService.provider.makeAdapter().recognize(
+              service: speechService, words: words, audio: pipe.stream)
+          } catch {
+            try Task.checkCancellation()
+            let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
+            performanceLogger.error(
+              "ASR failed after stop in \(asrFailureWait, format: .fixed(precision: 2), privacy: .public)s: \(error.localizedDescription, privacy: .public)"
+            )
+            throw error
+          }
+          let asrWaitAfterStop = Date().timeIntervalSince(self.processingStarted)
+          let capturedAudioDuration = Double(self.audio.count) / 32_000
+          let recognizerElapsed = Date().timeIntervalSince(recognitionStarted)
+          performanceLogger.info(
+            "ASR ready after stop in \(asrWaitAfterStop, format: .fixed(precision: 2), privacy: .public)s; audio duration \(capturedAudioDuration, format: .fixed(precision: 2), privacy: .public)s; recognizer elapsed \(recognizerElapsed, format: .fixed(precision: 2), privacy: .public)s"
+          )
           try Task.checkCancellation()
+          guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw VoxError("没有识别到语音，请重试", retryable: false)
+          }
           original = text
           audio = Data()
         }
+        if !demoMode && destination == nil {
+          // 以进入润色阶段时的前台应用和焦点作为本轮目标，不沿用开始录音时的窗口。
+          let currentTarget = Destination()
+          guard !currentTarget.secure else {
+            throw VoxError("当前焦点是安全输入框，已停止处理", retryable: false)
+          }
+          destination = currentTarget
+        }
         let text: String
         let app = destination?.bundle ?? ""
-        let skill = Skills.load().resolve(app)
+        let skipPolish = ShortDictation.shouldSkip(action, text: original)
+        let skill = skipPolish ? nil : Skills.load().resolve(app)
+        if skipPolish { performanceLogger.info("Short dictation: skipped polishing") }
         if action == .dictation && skill == nil {
           text = original
         } else {
-          status = "ChatGPT · " + (action == .dictation ? skill?.name ?? "听写" : action.title) + "…"
-          guard let cli = CodexAuthentication.executableURL(),
-            await CodexAuthentication.signedIn(cli)
-          else { throw VoxError("请在 AI 服务中通过 ChatGPT 登录 Codex") }
+          let services = try AIServiceStore.load()
+          guard let textService = services.activeTextService,
+            !textService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          else {
+            throw VoxError("请先在模型服务中配置文本处理 API Key")
+          }
+          phase = .processing
+          status =
+            textService.name + " · "
+            + (action == .dictation ? skill?.name ?? "听写" : action.title) + "…"
           try Task.checkCancellation()
-          text = try await action.process(original, promptText: skill?.prompt, executable: cli)
+          let textProcessingStarted = Date()
+          text = try await action.process(original, promptText: skill?.prompt, service: textService)
+          let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
+          performanceLogger.info(
+            "Text processing completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
+          )
         }
         try Task.checkCancellation()
         processingFinished = true
-        try await Task.sleep(for: .milliseconds(220))
+        // 让 HUD 提交已补满的一帧，不附加固定完成等待。
+        await Task.yield()
         try Task.checkCancellation()
+        panel?.orderOut(nil)
+        let readyMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
+        performanceLogger.info("Result ready after stop in \(readyMS) ms")
         result = text
-        let inserted = action == .ask ? false : await destination?.insert(text) == true
+        let insertion: TextInsertionOutcome =
+          action == .ask ? .unavailable : await destination?.insert(text) ?? .unavailable
         guard generation == id else { return }
-        if inserted {
+        if insertion == .inserted {
           guard generation == id else { return }
           active = nil
+          phase = .idle
+          clearEscapeMonitors()
           status = "已输入"
-          panel?.orderOut(nil)
         } else {
           active = nil
+          phase = .idle
+          clearEscapeMonitors()
           switch action {
           case .ask: status = "快速问答"
-          case .translate: status = "英文翻译完成，可复制结果"
-          case .dictation: status = (skill.map { "已应用" + $0.name } ?? "豆包原文") + "，可复制结果"
+          case .translate:
+            status =
+              insertion == .unconfirmed
+              ? "未能确认内容已上屏，结果保留在窗口中，可复制"
+              : "翻译完成，结果保留在窗口中，可复制"
+          case .dictation:
+            status =
+              insertion == .unconfirmed
+              ? "未能确认内容已上屏，结果保留在窗口中，可复制"
+              : (skill.map { "已应用" + $0.name } ?? "识别原文") + "，结果保留在窗口中，可复制"
           }
           show()
         }
@@ -262,12 +490,39 @@ import SwiftUI
         recording = false
         mic = nil
         active = nil
+        phase = .idle
+        clearEscapeMonitors()
         status = error.localizedDescription
         result = original
-        if !audio.isEmpty || !original.isEmpty { retry = action }
+        if (error as? VoxError)?.retryable != false && (!audio.isEmpty || !original.isEmpty) {
+          retry = action
+        }
         show()
       }
     }
+  }
+  private func monitorEscape() {
+    clearEscapeMonitors()
+    localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      guard event.keyCode == 53, self?.active != nil else { return event }
+      self?.cancel()
+      return nil
+    }
+    // HUD 是非激活面板，录音时键盘焦点仍留在目标应用，因此也需要监听其他应用的 Esc。
+    globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) {
+      [weak self] event in
+      guard event.keyCode == 53 else { return }
+      Task { @MainActor [weak self] in
+        guard let self, self.active != nil else { return }
+        self.cancel()
+      }
+    }
+  }
+  private func clearEscapeMonitors() {
+    if let localEscapeMonitor { NSEvent.removeMonitor(localEscapeMonitor) }
+    if let globalEscapeMonitor { NSEvent.removeMonitor(globalEscapeMonitor) }
+    localEscapeMonitor = nil
+    globalEscapeMonitor = nil
   }
   func show() {
     if panel == nil {
@@ -301,7 +556,10 @@ struct ResultHUD: View {
     GlassEffectContainer {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Image(systemName: voice.recording ? "waveform" : "mic.fill").foregroundStyle(.tint)
+          Image(systemName: voice.recording ? "waveform" : "mic.fill")
+            .font(.system(size: 25, weight: .medium))
+            .frame(width: 34, height: 34)
+            .foregroundStyle(.tint)
           Text(voice.status).lineLimit(3).fixedSize(horizontal: false, vertical: true)
           Spacer()
           if voice.recording { Button("完成") { voice.stop() }.buttonStyle(.glassProminent) }
@@ -332,62 +590,102 @@ struct ResultHUD: View {
 struct VoiceHUD: View {
   let voice: Voice
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  private let width: CGFloat = 168
-  private let height: CGFloat = 42
-  private var volume: Double {
-    voice.levels.reduce(0, +) / Double(max(1, voice.levels.count))
-  }
+  private let width: CGFloat = 144
+  private let height: CGFloat = 36
   var body: some View {
     if voice.active == nil {
       ResultHUD(voice: voice)
     } else {
       ZStack {
         Capsule().fill(.black)
-        if voice.recording {
+        if voice.phase == .recording {
           HStack(spacing: 0) {
             control("xmark", label: "取消", prominent: false) { voice.cancel() }
             Spacer(minLength: 0)
-            HStack(spacing: 3) {
-              ForEach(0..<9) { i in
-                // 中心包络保持山峰轮廓，幅度来自真实音量。
-                let envelope = 1 - Double(abs(i - 4)) / 5
-                Capsule().fill(.white).frame(width: 3, height: 3 + 22 * volume * envelope)
+            HStack(spacing: 2) {
+              ForEach(voice.levels.indices, id: \.self) { i in
+                let level = voice.levels[i]
+                Capsule().fill(.white).frame(width: 2, height: 3 + 23 * level)
               }
-            }.frame(width: 54, height: 26)
-              .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: voice.levels)
+            }.frame(height: 28)
+              .animation(
+                reduceMotion ? nil : .spring(response: 0.105, dampingFraction: 0.84),
+                value: voice.levels
+              )
               .accessibilityLabel("正在录音")
             Spacer(minLength: 0)
             control("checkmark", label: "完成录音", prominent: true) { voice.stop() }
-          }.padding(.horizontal, 9)
+          }.padding(.horizontal, 8)
         } else {
           TimelineView(
-            .animation(minimumInterval: 0.05, paused: reduceMotion || voice.processingFinished)
+            .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
           ) { context in
             let elapsed = max(0, context.date.timeIntervalSince(voice.processingStarted))
-            // 服务没有百分比，等待动画最多到九成，真实响应后才填满。
+            // 按处理耗时非线性推进，等待时逐渐接近完成；真实结果到达时立即补满。
             let progress =
               voice.processingFinished
-              ? 1 : reduceMotion ? 0.45 : 0.08 + 0.82 * (1 - exp(-elapsed / 8))
-            Rectangle().fill(Color(white: 0.19))
-              .frame(width: width * progress, height: height)
-              .frame(width: width, alignment: .leading)
-              .animation(
-                reduceMotion ? nil : .easeOut(duration: 0.18), value: voice.processingFinished)
+              ? 1 : reduceMotion ? 0.45 : 0.06 + 0.90 * (1 - exp(-pow(elapsed / 0.7, 1.5)))
+            ZStack {
+              Rectangle().fill(Color(white: 0.19))
+                .frame(width: width * progress, height: height)
+                .frame(width: width, alignment: .leading)
+              processingTitle(
+                elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
+            }
           }.clipShape(Capsule())
-          Text("思考中").font(.system(size: 14, weight: .semibold)).tracking(1)
         }
-        Capsule().strokeBorder(
-          LinearGradient(
-            colors: [.yellow, .orange, .pink, .purple, .blue, .cyan],
-            startPoint: .topLeading, endPoint: .bottomTrailing),
-          lineWidth: 2
-        )
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+          let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
+          rim(angle: .degrees(reduceMotion ? 0 : elapsed * 30))
+        }
         .allowsHitTesting(false)
       }.foregroundStyle(.white).frame(width: width, height: height)
-        .padding(4)
+        .padding(3)
         .onExitCommand { voice.cancel() }
     }
   }
+  private func rim(angle: Angle) -> some View {
+    let ice = Color(red: 0.42, green: 0.88, blue: 1)
+    let gradient = AngularGradient(
+      stops: [
+        .init(color: ice, location: 0),
+        .init(color: Color(red: 0.42, green: 0.56, blue: 1), location: 0.10),
+        .init(color: Color(red: 0.69, green: 0.52, blue: 1), location: 0.34),
+        .init(color: Color(red: 1, green: 0.56, blue: 0.74), location: 0.46),
+        .init(color: Color(red: 1, green: 0.77, blue: 0.60), location: 0.54),
+        .init(color: Color(red: 0.88, green: 0.67, blue: 1), location: 0.67),
+        .init(color: Color(red: 0.57, green: 0.72, blue: 1), location: 0.88),
+        .init(color: ice, location: 1),
+      ], center: .center, angle: angle)
+    // 压扁渐变的色场，减少颜色经过长直边时的突然加速。边框和柔光共用同一相位。
+    let colors =
+      gradient
+      .frame(width: width, height: height * 2)
+      .scaleEffect(x: 1, y: 0.5)
+      .frame(width: width, height: height)
+    return colors.mask(Capsule().strokeBorder(lineWidth: 1.5))
+      .background(colors.mask(Capsule().strokeBorder(lineWidth: 3)).blur(radius: 2).opacity(0.42))
+  }
+
+  private func processingTitle(elapsed: Double, animated: Bool) -> some View {
+    let title = Text("正在处理").font(.system(size: 12, weight: .semibold)).tracking(0.5)
+    // 光带完全离开文字后再循环，短请求也能立即看到第一道光。
+    let x = elapsed.truncatingRemainder(dividingBy: 1.2) * 1.5 - 0.2
+    return title.foregroundStyle(Color(white: animated ? 0.74 : 1))
+      .overlay {
+        if animated {
+          title.foregroundStyle(
+            LinearGradient(
+              colors: [.clear, .white, .white, .clear],
+              startPoint: UnitPoint(x: x - 0.32, y: 0.35),
+              endPoint: UnitPoint(x: x + 0.32, y: 0.65))
+          )
+          .shadow(color: Color(red: 0.62, green: 0.8, blue: 1), radius: 2.5)
+          .accessibilityHidden(true)
+        }
+      }
+  }
+
   private func control(
     _ symbol: String, label: String, prominent: Bool,
     action: @escaping () -> Void
@@ -395,9 +693,9 @@ struct VoiceHUD: View {
     Button(action: action) {
       Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
         .foregroundStyle(prominent ? .black : .white)
-        .frame(width: 26, height: 26)
+        .frame(width: 23, height: 23)
         .background(prominent ? Color.white : Color(white: 0.22), in: Circle())
-        .frame(width: 30, height: 32)
+        .frame(width: 25, height: 27)
         .contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityLabel(label).help(label)
   }

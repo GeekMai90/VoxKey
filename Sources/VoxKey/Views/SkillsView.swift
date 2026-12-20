@@ -15,7 +15,7 @@ struct SkillsView: View {
         Toggle("全局技能", isOn: $model.enabled).font(.headline)
         editor($model.prompt, label: "全局提示词", height: 84)
       } footer: {
-        Text("未命中场景时使用全局技能。关闭全局技能后，未匹配的听写直接输出豆包原文。")
+        Text("未命中场景时使用全局技能。关闭全局技能后，未匹配的听写直接输出识别原文。")
       }
       Section {
         HStack(alignment: .top, spacing: 16) {
@@ -146,7 +146,7 @@ struct SkillsView: View {
     let name =
       NSWorkspace.shared.urlForApplication(withBundleIdentifier: id)?.deletingPathExtension()
       .lastPathComponent ?? id
-    if id == "com.openai.codex" && name == "ChatGPT" { return "Codex（ChatGPT）" }
+    if id == "com.openai.codex" { return "Codex" }
     return name
   }
   func choose(_ skill: SceneSkill) {

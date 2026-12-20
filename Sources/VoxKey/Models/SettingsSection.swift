@@ -3,7 +3,7 @@ import SwiftUI
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"
   case speech = "语音输入"
-  case ai = "AI 服务"
+  case ai = "模型服务"
   case skills = "技能"
   case dictionary = "自定义词典"
   case shortcuts = "快捷键"

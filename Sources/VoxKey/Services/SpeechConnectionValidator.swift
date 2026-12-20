@@ -1,23 +1,49 @@
 import AVFoundation
 import Foundation
+import OSLog
 import zlib
 
 struct VoxError: LocalizedError {
   let message: String
-  init(_ text: String) { message = text }
+  let retryable: Bool
+  init(_ text: String, retryable: Bool = true) {
+    message = text
+    self.retryable = retryable
+  }
   var errorDescription: String? { message }
 }
 
-enum SpeechConnectionValidator {
-  static func validate(apiKey: String, resourceID: String) async throws -> String {
-    let data = try sample()
+protocol SpeechRecognitionProviderAdapter: Sendable {
+  func validate(service: SpeechService) async throws -> String
+  func recognize(service: SpeechService, words: [String], audio: AsyncStream<Data>) async throws
+    -> String
+}
+
+struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
+  static let accuracyKey = "doubao.accuracyFirst"
+  private static let logger = Logger(subsystem: "com.geekmai.VoxKey", category: "voice-performance")
+  func validate(service: SpeechService) async throws -> String {
+    guard !service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw VoxError("请填写豆包 API Key")
+    }
+    guard !service.resourceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      throw VoxError("请填写豆包资源 ID")
+    }
+    let data = try Self.sample()
     return try await recognize(
-      apiKey, resourceID, [],
-      AsyncStream {
+      service: service, words: [],
+      audio: AsyncStream {
         $0.yield(data)
         $0.finish()
       })
   }
+
+  func recognize(
+    service: SpeechService, words: [String], audio: AsyncStream<Data>
+  ) async throws -> String {
+    try await Self.recognize(service.apiKey, service.resourceID, words, audio)
+  }
+
   static func sample() throws -> Data {
     guard let url = Bundle.main.url(forResource: "Probe", withExtension: "wav") else {
       throw VoxError("缺少验证音频")
@@ -32,18 +58,12 @@ enum SpeechConnectionValidator {
 
   }
 
-  static func recognize(
+  private static func recognize(
     _ key: String, _ resource: String, _ words: [String], _ audio: AsyncStream<Data>
   ) async throws -> String {
-    var request = URLRequest(
-      url: URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_nostream")!,
-      timeoutInterval: 15)
-    request.setValue(key, forHTTPHeaderField: "X-Api-Key")
-    request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
-    for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
-      request.setValue(UUID().uuidString, forHTTPHeaderField: name)
-    }
-    request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
+    let accuracyFirst = UserDefaults.standard.bool(forKey: accuracyKey)
+    let endpoint = accuracyFirst ? "bigmodel_nostream" : "bigmodel_async"
+    var byteCount = 0
     var settings: [String: Any] = [
       "model_name": "bigmodel", "enable_itn": true, "enable_punc": true, "result_type": "full",
     ]
@@ -60,55 +80,137 @@ enum SpeechConnectionValidator {
       "request": settings,
     ])
     let session = URLSession(configuration: .ephemeral)
-    let socket = session.webSocketTask(with: request)
-    socket.resume()
+    var socket: URLSessionWebSocketTask?
+    var receiver: Task<String, Error>?
+    var uploadBuffer = Data()
+    let packetBytes = 6_400
+    let preRollBytes = 32_000
     defer {
-      socket.cancel(with: .normalClosure, reason: nil)
+      receiver?.cancel()
+      socket?.cancel(with: .normalClosure, reason: nil)
       session.invalidateAndCancel()
     }
     do {
-      return try await withTaskCancellationHandler {
-        try await socket.send(.data(frame(0x10, config)))
-        // 留下最后一个音频包，用结束标记提交，避免空尾包。
-        var pending = Data()
-        for await chunk in audio {
-          try Task.checkCancellation()
-          pending.append(chunk)
-          while pending.count > 6400 {
-            try await socket.send(.data(frame(0x20, pending.prefix(6400))))
-            pending.removeFirst(6400)
-          }
-        }
+      for await chunk in audio {
         try Task.checkCancellation()
-        guard !pending.isEmpty else { throw VoxError("没有收到音频，请检查麦克风") }
-        try await socket.send(.data(frame(0x22, pending)))
-        let deadline = Task {
-          try await Task.sleep(for: .seconds(15))
-          socket.cancel(with: .goingAway, reason: nil)
-        }
-        defer { deadline.cancel() }
-        var transcript = ""
-        while true {
-          guard case .data(let data) = try await socket.receive() else {
-            throw VoxError("识别响应格式异常")
+        byteCount += chunk.count
+        uploadBuffer.append(chunk)
+
+        if socket == nil {
+          // 只裁剪开头的静音。重试时整段录音可能在同一个 chunk 中。
+          guard hasAudibleAudio(chunk) else {
+            if uploadBuffer.count > preRollBytes {
+              uploadBuffer = Data(uploadBuffer.suffix(preRollBytes))
+            }
+            continue
           }
-          let (last, text) = try parse(data)
-          if !text.isEmpty { transcript = text }
-          if last {
-            guard !transcript.isEmpty else { throw VoxError("没有识别到语音，请重试") }
-            return transcript
+          var request = URLRequest(
+            url: URL(string: "wss://openspeech.bytedance.com/api/v3/sauc/\(endpoint)")!,
+            timeoutInterval: 15)
+          request.setValue(key, forHTTPHeaderField: "X-Api-Key")
+          request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
+          for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
+            request.setValue(UUID().uuidString, forHTTPHeaderField: name)
+          }
+          request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
+          let connection = session.webSocketTask(with: request)
+          socket = connection
+          connection.resume()
+          try await connection.send(.data(frame(0x10, config)))
+          receiver = Task { try await receiveTranscript(from: connection) }
+        }
+
+        // 保留最多 200 ms 作为结束包，双向流式模式在录音时同步识别其余音频。
+        if let socket {
+          while uploadBuffer.count > packetBytes {
+            try Task.checkCancellation()
+            let packet = Data(uploadBuffer.prefix(packetBytes))
+            uploadBuffer.removeFirst(packetBytes)
+            try await socket.send(.data(frame(0x20, packet)))
           }
         }
+      }
+
+      if !byteCount.isMultiple(of: 2) {
+        byteCount -= 1
+        if !uploadBuffer.isEmpty { uploadBuffer.removeLast() }
+      }
+      guard byteCount >= 3_200 else {
+        throw VoxError("录音时间太短，没有录到可识别的语音", retryable: false)
+      }
+      guard let socket, let receiver else {
+        throw VoxError("没有录到声音，请说话后再结束", retryable: false)
+      }
+
+      try Task.checkCancellation()
+      let tailStart = Date()
+      try await socket.send(.data(frame(0x22, uploadBuffer)))
+      let deadline = Task {
+        try await Task.sleep(for: .seconds(15))
+        socket.cancel(with: .goingAway, reason: nil)
+      }
+      defer { deadline.cancel() }
+      let result = try await withTaskCancellationHandler {
+        try await receiver.value
       } onCancel: {
         socket.cancel(with: .goingAway, reason: nil)
       }
-    } catch let error as VoxError { throw error } catch {
-      let status = (socket.response as? HTTPURLResponse)?.statusCode ?? 0
+      let tailMS = Int(Date().timeIntervalSince(tailStart) * 1000)
+      logger.info("ASR \(endpoint, privacy: .public) last packet to final: \(tailMS) ms")
+      return result
+    } catch let error as VoxError {
+      if let logID = (socket?.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Tt-Logid")
+      {
+        throw VoxError("\(error.message)（火山引擎日志 ID：\(logID)）", retryable: error.retryable)
+      }
+      throw error
+    } catch {
+      let status = (socket?.response as? HTTPURLResponse)?.statusCode ?? 0
+      let networkError = error as NSError
       switch status {
-      case 401, 403: throw VoxError("豆包鉴权失败，请检查密钥和资源权限（\(status)）")
+      case 401:
+        throw VoxError("豆包 API Key 无效或已失效（401），请检查密钥")
+      case 403:
+        throw VoxError("豆包 API Key 没有调用资源 \(resource) 的权限（403），请在火山引擎控制台开通对应模型")
       case 429: throw VoxError("豆包请求过多，请稍后重试")
       default:
-        throw VoxError("豆包连接失败，请检查网络、密钥和资源 ID（\(status > 101 ? status : (error as NSError).code)）")
+        if networkError.code == -1001 {
+          throw VoxError("等待豆包识别结果超时，请检查网络后重试")
+        }
+        let code = status > 101 ? "HTTP \(status)" : "网络错误 \(networkError.code)"
+        throw VoxError("豆包连接失败（\(code)）：\(networkError.localizedDescription)")
+      }
+    }
+  }
+
+  private static func hasAudibleAudio(_ pcm: Data) -> Bool {
+    pcm.withUnsafeBytes { bytes in
+      let samples = bytes.bindMemory(to: Int16.self)
+      return stride(from: 0, to: samples.count, by: 800).contains { start in
+        let end = min(start + 800, samples.count)
+        let sum = samples[start..<end].reduce(0.0) { sum, sample in
+          let value = Double(sample) / 32_768
+          return sum + value * value
+        }
+        return sqrt(sum / Double(end - start)) >= 0.0015
+      }
+    }
+  }
+
+  private static func receiveTranscript(from socket: URLSessionWebSocketTask) async throws -> String
+  {
+    var transcript = ""
+    while true {
+      guard case .data(let data) = try await socket.receive() else {
+        throw VoxError("识别响应格式异常")
+      }
+      let (last, text) = try parse(data)
+      if !text.isEmpty { transcript = text }
+      if last {
+        guard !transcript.isEmpty else {
+          throw VoxError("没有识别到语音，请重试", retryable: false)
+        }
+        return transcript
       }
     }
   }
@@ -131,7 +233,31 @@ enum SpeechConnectionValidator {
         $0.loadUnaligned(fromByteOffset: offset, as: UInt32.self).bigEndian
       }
     }
-    if data[1] >> 4 == 15 { throw VoxError("豆包返回错误 \(try number())，请检查服务权限、余量和音频") }
+    if data[1] >> 4 == 15 {
+      let code = try number()
+      var detail = ""
+      if offset + 4 <= data.count {
+        let size = Int(try number())
+        if size > 0, offset + size == data.count {
+          let payload = Data(data[offset..<data.count])
+          if let object = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+            detail =
+              (object["message"] as? String)
+              ?? (object["error_message"] as? String)
+              ?? ((object["error"] as? [String: Any])?["message"] as? String)
+              ?? ""
+          }
+          if detail.isEmpty, let raw = String(data: payload, encoding: .utf8) {
+            detail = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+        }
+      }
+      if code == 45_000_081 {
+        detail = "8 秒内未收到下一段音频，服务端已结束会话；请检查麦克风输入和网络后重试"
+      }
+      if detail.count > 240 { detail = String(detail.prefix(240)) + "…" }
+      throw VoxError("豆包服务端错误 \(code)" + (detail.isEmpty ? "" : "：\(detail)"))
+    }
     guard data[1] >> 4 == 9 else { throw invalid }
     if data[1] & 1 != 0 { _ = try number() }
     let count = Int(try number())
