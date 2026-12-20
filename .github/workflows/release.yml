@@ -37,7 +37,10 @@ jobs:
 
       - name: Prepare XcodeGen and read project version
         run: |
-          command -v xcodegen || brew install xcodegen
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.2/xcodegen.zip
+          echo "b1c92c5213884ed3c4282d99126832feb9a36e9e036b93ca4b47261833faed90  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
           ruby -ryaml -e 's = YAML.load_file("project.yml").fetch("settings").fetch("base"); %w[PRODUCT_BUNDLE_IDENTIFIER MARKETING_VERSION CURRENT_PROJECT_VERSION MACOSX_DEPLOYMENT_TARGET].each { |k| puts "#{k}=#{s.fetch(k)}" }' >> "$GITHUB_ENV"
 
       - name: Assert macOS 26+ SDK and runner diagnostics
@@ -307,7 +310,10 @@ jobs:
 
       - name: Prepare XcodeGen and read project version
         run: |
-          command -v xcodegen || brew install xcodegen
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.2/xcodegen.zip
+          echo "b1c92c5213884ed3c4282d99126832feb9a36e9e036b93ca4b47261833faed90  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
           ruby -ryaml -e 's = YAML.load_file("project.yml").fetch("settings").fetch("base"); %w[PRODUCT_BUNDLE_IDENTIFIER MARKETING_VERSION CURRENT_PROJECT_VERSION MACOSX_DEPLOYMENT_TARGET].each { |k| puts "#{k}=#{s.fetch(k)}" }' >> "$GITHUB_ENV"
 
       - name: Assert macOS 26+ SDK and runner diagnostics
