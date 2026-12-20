@@ -145,9 +145,17 @@ struct DictionaryView: View {
         .foregroundStyle(entry.source == .auto ? Color.teal : Color.secondary)
         .frame(width: 14)
 
-      Text(entry.word)
-        .font(.system(size: 13.5))
-        .lineLimit(1)
+      VStack(alignment: .leading, spacing: 2) {
+        Text(entry.word)
+          .font(.system(size: 13.5))
+          .lineLimit(1)
+        if !entry.aliases.isEmpty {
+          Text("← " + entry.aliases.joined(separator: " / "))
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+      }
 
       Spacer(minLength: 4)
 
@@ -264,6 +272,7 @@ private struct AddWordSheet: View {
   let store: DictionaryStore
   @Environment(\.dismiss) private var dismiss
   @State private var input = ""
+  @State private var aliasesInput = ""
   @State private var importMessage: String?
   @FocusState private var isFocused: Bool
 
@@ -271,13 +280,24 @@ private struct AddWordSheet: View {
     input.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  private var parsedAliases: [String] {
+    aliasesInput
+      .components(separatedBy: CharacterSet(charactersIn: ",，/、\n"))
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+  }
+
   private var canAdd: Bool {
-    !trimmed.isEmpty && trimmed.count <= DictionaryStore.maxWordLength && !store.contains(trimmed)
+    guard !trimmed.isEmpty && trimmed.count <= DictionaryStore.maxWordLength else { return false }
+    if store.contains(trimmed) {
+      return !parsedAliases.isEmpty
+    }
+    return true
   }
 
   private func submit() {
     guard canAdd else { return }
-    if store.add(trimmed, source: .manual) {
+    if store.add(trimmed, aliases: parsedAliases, source: .manual) {
       dismiss()
     }
   }
@@ -297,11 +317,16 @@ private struct AddWordSheet: View {
       Text("添加到词典")
         .font(.title2.bold())
 
-      VStack(alignment: .leading, spacing: 6) {
-        TextField("添加新词", text: $input)
+      VStack(alignment: .leading, spacing: 10) {
+        TextField("目标正词（例如：VoxKey）", text: $input)
           .textFieldStyle(.roundedBorder)
           .controlSize(.large)
           .focused($isFocused)
+          .onSubmit(submit)
+
+        TextField("常见误识别词（可选，逗号分隔，如：vox key, 沃克斯）", text: $aliasesInput)
+          .textFieldStyle(.roundedBorder)
+          .controlSize(.regular)
           .onSubmit(submit)
 
         if let importMessage {
@@ -309,9 +334,13 @@ private struct AddWordSheet: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         } else if store.contains(trimmed) {
-          Text("该词汇已在词典中")
+          Text(parsedAliases.isEmpty ? "该词汇已在词典中，可填写误识别词补充替换规则" : "将为已有词条补充替换规则")
             .font(.caption)
-            .foregroundStyle(.orange)
+            .foregroundStyle(parsedAliases.isEmpty ? .orange : .secondary)
+        } else {
+          Text("填写误识别词后，听写上屏前会在本地 0 延迟自动替换为目标正词。")
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
       }
 

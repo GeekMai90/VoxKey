@@ -119,6 +119,7 @@ struct SettingsView: View {
   @AppStorage(DictationPolish.enabledKey) private var llmPolishEnabled = true
   @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
   @AppStorage(CJKSpacing.enabledKey) private var cjkSpacingEnabled = true
+  @AppStorage(TrailingPunctuationTrimmer.enabledKey) private var trimTrailingPeriod = true
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
   @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
   @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false
@@ -403,6 +404,20 @@ struct SettingsView: View {
             }
           } control: {
             Toggle("", isOn: $cjkSpacingEnabled)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("聊天/搜索框去尾句号")
+              InfoPopoverButton(
+                "在微信、飞书、Slack、Raycast、Spotlight 或任意应用的搜索框中，自动去掉单句末尾多余的“。”，多句段落及问号/感叹号不受影响。",
+                title: "聊天/搜索框去尾句号"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $trimTrailingPeriod)
               .labelsHidden()
               .toggleStyle(.switch)
           }

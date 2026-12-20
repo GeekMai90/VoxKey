@@ -10,8 +10,28 @@ private let autoLearnLogger = Logger(
 
   private struct PendingCandidate: Codable {
     var term: String
+    var wrongForms: [String] = []
     var count: Int
     var lastSeen: Date
+
+    enum CodingKeys: String, CodingKey {
+      case term, wrongForms, count, lastSeen
+    }
+
+    init(term: String, wrongForms: [String] = [], count: Int, lastSeen: Date) {
+      self.term = term
+      self.wrongForms = wrongForms
+      self.count = count
+      self.lastSeen = lastSeen
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      term = try container.decode(String.self, forKey: .term)
+      wrongForms = try container.decodeIfPresent([String].self, forKey: .wrongForms) ?? []
+      count = try container.decode(Int.self, forKey: .count)
+      lastSeen = try container.decode(Date.self, forKey: .lastSeen)
+    }
   }
 
   private struct Session {
@@ -119,19 +139,35 @@ private let autoLearnLogger = Logger(
       edited != finished.insertedText
     else { return }
 
-    if let term = Self.extractCorrectedTerm(original: finished.insertedText, corrected: edited) {
-      recordCorrection(term)
+    if let pair = Self.extractCorrection(original: finished.insertedText, corrected: edited) {
+      recordCorrection(wrong: pair.wrong, right: pair.right)
     }
   }
 
-  private func recordCorrection(_ term: String) {
+  private func recordCorrection(wrong: String?, right term: String) {
     let store = DictionaryStore.shared
-    guard store.autoLearnEnabled, !store.contains(term) else { return }
+    guard store.autoLearnEnabled else { return }
+
+    // 如果目标正词已在词典中，且捕获到了新的错词，直接把错词补充为替换映射。
+    if store.contains(term) {
+      if let wrong, !wrong.isEmpty {
+        if store.add(term, aliases: [wrong], source: .auto) {
+          autoLearnLogger.info(
+            "Added alias '\(wrong, privacy: .public)' -> '\(term, privacy: .public)'")
+        }
+      }
+      return
+    }
 
     let key = term.lowercased()
     let now = Date()
     var entry = pending[key] ?? PendingCandidate(term: term, count: 0, lastSeen: now)
     entry.term = term
+    if let wrong, !wrong.isEmpty,
+      !entry.wrongForms.contains(where: { $0.caseInsensitiveCompare(wrong) == .orderedSame })
+    {
+      entry.wrongForms.append(wrong)
+    }
     entry.count += 1
     entry.lastSeen = now
 
@@ -141,7 +177,7 @@ private let autoLearnLogger = Logger(
 
     if entry.count >= store.autoLearnThreshold {
       pending.removeValue(forKey: key)
-      store.add(term, source: .auto)
+      store.add(term, aliases: entry.wrongForms, source: .auto)
       autoLearnLogger.info("Auto-added term '\(term, privacy: .public)' to dictionary")
     } else {
       pending[key] = entry
@@ -176,6 +212,12 @@ private let autoLearnLogger = Logger(
   }
 
   static func extractCorrectedTerm(original: String, corrected: String) -> String? {
+    extractCorrection(original: original, corrected: corrected)?.right
+  }
+
+  static func extractCorrection(original: String, corrected: String) -> (
+    wrong: String?, right: String
+  )? {
     let origChars = Array(original.precomposedStringWithCanonicalMapping)
     let corrChars = Array(corrected.precomposedStringWithCanonicalMapping)
     guard origChars != corrChars, !origChars.isEmpty, !corrChars.isEmpty else { return nil }
@@ -194,8 +236,8 @@ private let autoLearnLogger = Logger(
       suffixLen += 1
     }
 
-    let origStart = prefixLen
-    let origEnd = origChars.count - suffixLen
+    var origStart = prefixLen
+    var origEnd = origChars.count - suffixLen
     var corrStart = prefixLen
     var corrEnd = corrChars.count - suffixLen
 
@@ -221,13 +263,34 @@ private let autoLearnLogger = Logger(
     {
       corrEnd += 1
     }
+    while origStart > 0 && isLatinWordChar(origChars[origStart - 1])
+      && isLatinWordChar(origChars[origStart])
+    {
+      origStart -= 1
+    }
+    while origEnd < origChars.count && isLatinWordChar(origChars[origEnd])
+      && isLatinWordChar(origChars[origEnd - 1])
+    {
+      origEnd += 1
+    }
 
-    let raw = String(corrChars[corrStart..<corrEnd])
-    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-    guard trimmed.count >= 2, trimmed.count <= 24 else { return nil }
-    guard trimmed.contains(where: { $0.isLetter }) else { return nil }
-    guard !trimmed.contains(where: { $0.isNewline }) else { return nil }
-    return trimmed
+    let rawRight = String(corrChars[corrStart..<corrEnd])
+    let trimmedRight = rawRight.trimmingCharacters(
+      in: .whitespacesAndNewlines.union(.punctuationCharacters))
+    guard trimmedRight.count >= 2, trimmedRight.count <= 24 else { return nil }
+    guard trimmedRight.contains(where: { $0.isLetter }) else { return nil }
+    guard !trimmedRight.contains(where: { $0.isNewline }) else { return nil }
+
+    let rawWrong = String(origChars[origStart..<origEnd])
+    let trimmedWrong = rawWrong.trimmingCharacters(
+      in: .whitespacesAndNewlines.union(.punctuationCharacters))
+    let validWrong: String? =
+      (trimmedWrong.count >= 2 && trimmedWrong.count <= 24
+        && trimmedWrong.caseInsensitiveCompare(trimmedRight) != .orderedSame
+        && !trimmedWrong.contains(where: { $0.isNewline }))
+      ? trimmedWrong : nil
+
+    return (validWrong, trimmedRight)
   }
 
   private static func isLatinWordChar(_ ch: Character) -> Bool {

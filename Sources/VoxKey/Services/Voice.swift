@@ -32,11 +32,13 @@ private enum InsertionVerification {
   private(set) var insertionMethod = "辅助功能"
   let pid: pid_t
   let bundle: String
+  let isElectron: Bool
   let element: AXUIElement?
   init() {
     let front = NSWorkspace.shared.frontmostApplication
     pid = front?.processIdentifier ?? 0
     bundle = front?.bundleIdentifier ?? ""
+    isElectron = ContextCapture.isElectron(bundleURL: front?.bundleURL)
     element = pid == getpid() || !AXIsProcessTrusted() ? nil : Self.focus(pid)
   }
   static func focus(_ pid: pid_t) -> AXUIElement? {
@@ -55,6 +57,12 @@ private enum InsertionVerification {
     AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &role)
     return role as? String == kAXSecureTextFieldSubrole
   }
+  var isSearchField: Bool {
+    guard let element else { return false }
+    var subrole: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+    return subrole as? String == kAXSearchFieldSubrole
+  }
   func insert(_ text: String) async -> TextInsertionOutcome {
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
       insertionLogger.error("Frontmost app changed for \(self.bundle, privacy: .public)")
@@ -65,8 +73,8 @@ private enum InsertionVerification {
       return .unavailable
     }
     let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: targetElement)
-    // Codex 的编辑器可能报告 AX 写入成功但不更新正文，直接走粘贴。
-    if bundle == "com.openai.codex" {
+    // Codex 及 Electron 应用的编辑器常报告 AX 写入成功但不更新正文，直接走粘贴可省去 100ms 试探。
+    if bundle == "com.openai.codex" || isElectron {
       return await pasteFallback(text, in: targetElement, previousValue: previousValue)
     }
     let axStatus = AXUIElementSetAttributeValue(
@@ -142,10 +150,14 @@ private enum InsertionVerification {
     up.flags = .maskCommand
     down.post(tap: .cgSessionEventTap)
     up.post(tap: .cgSessionEventTap)
-    defer {
-      if board.changeCount == change {
-        board.clearContents()
-        board.writeObjects(
+    // 后台延时恢复剪贴板，不阻塞本次上屏与会话结束（目标应用异步读取剪贴板有充足时间）。
+    Task { @MainActor in
+      try? await Task.sleep(for: .milliseconds(1200))
+      let pb = NSPasteboard.general
+      guard pb.changeCount == change else { return }
+      pb.clearContents()
+      if !saved.isEmpty {
+        pb.writeObjects(
           saved.map { entries in
             let item = NSPasteboardItem()
             for (type, data) in entries { item.setData(data, forType: type) }
@@ -153,43 +165,8 @@ private enum InsertionVerification {
           })
       }
     }
-    let clock = ContinuousClock()
-    let start = clock.now
-    // 如果目标输入框不暴露 kAXValue（如部分 Electron / 富文本编辑器），等待目标应用读取剪贴板后即视为完成。
-    if previousValue == nil {
-      try? await clock.sleep(until: start.advanced(by: .milliseconds(180)))
-      guard !Task.isCancelled else { return .unconfirmed }
-      if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-        insertionLogger.info(
-          "Paste dispatched (unreadable value) for \(self.bundle, privacy: .public)")
-        return .inserted
-      }
-      return .unconfirmed
-    }
-    // 轮询以便在正文发生变化时尽早恢复剪贴板；Electron / 富文本输入框常不更新 kAXValue，
-    // 只要前台应用未切换且已完成粘贴派发，即视为上屏成功，不再误弹“未能确认”小窗。
-    for delay in [50, 120, 220, 350] {
-      try? await clock.sleep(until: start.advanced(by: .milliseconds(delay)))
-      guard !Task.isCancelled else { return .unconfirmed }
-      guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-        return .unconfirmed
-      }
-      let current = Self.focus(pid) ?? focused
-      if let previousValue,
-        let value = Self.stringAttribute(kAXValueAttribute as CFString, of: current),
-        value != previousValue,
-        Self.normalizedContains(value, needle: text) || value.count > previousValue.count
-      {
-        insertionLogger.info("Paste confirmed for \(self.bundle, privacy: .public)")
-        return .inserted
-      }
-    }
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
-      insertionLogger.info("Paste dispatched and assumed inserted for \(self.bundle, privacy: .public)")
-      return .inserted
-    }
-    insertionLogger.error("Paste unconfirmed for \(self.bundle, privacy: .public)")
-    return .unconfirmed
+    insertionLogger.info("Paste dispatched asynchronously for \(self.bundle, privacy: .public)")
+    return .inserted
   }
   private static func isSecure(_ element: AXUIElement) -> Bool {
     var role: CFTypeRef?
@@ -570,7 +547,8 @@ private struct RecordingWaveform {
           let onPartial: @Sendable (String) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id, self.recording else { return }
-              self.liveTranscript = CJKSpacing.formatIfEnabled(partial)
+              let replaced = DictionaryStore.shared.applyReplacements(to: partial)
+              self.liveTranscript = CJKSpacing.formatIfEnabled(replaced)
             }
           }
           let text: String
@@ -698,10 +676,15 @@ private struct RecordingWaveform {
             "Text processing completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s"
           )
         }
-        let text =
-          action == .dictation ? CJKSpacing.formatIfEnabled(rawOutputText) : rawOutputText
+        let text: String
         if action == .dictation {
+          let replaced = DictionaryStore.shared.applyReplacements(to: rawOutputText)
+          let spaced = CJKSpacing.formatIfEnabled(replaced)
+          text = TrailingPunctuationTrimmer.trimIfNeeded(
+            spaced, bundle: app, isSearchField: destination?.isSearchField == true)
           history.update(recordID) { $0.output = text }
+        } else {
+          text = rawOutputText
         }
         try Task.checkCancellation()
         processingFinished = true

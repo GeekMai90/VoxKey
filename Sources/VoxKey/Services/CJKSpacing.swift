@@ -110,3 +110,51 @@ enum CJKSpacing {
     }
   }
 }
+
+/// 在聊天软件、快速启动器或任意应用的搜索框中，自动去掉单句末尾多余的中文句号 `。`。
+/// 多句段落、问号、感叹号及英文句点不受影响。
+enum TrailingPunctuationTrimmer {
+  static let enabledKey = "dictation.trimTrailingPeriod"
+
+  static var isEnabled: Bool {
+    if UserDefaults.standard.object(forKey: enabledKey) == nil {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: enabledKey)
+  }
+
+  private static let chatAndLauncherBundles: Set<String> = [
+    "com.tencent.xinWeChat",
+    "com.tencent.qq",
+    "com.electron.lark",
+    "com.bytedance.feishu",
+    "com.alibaba.DingTalkMac",
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.Discord",
+    "ru.keepcoder.Telegram",
+    "org.telegram.desktop",
+    "net.whatsapp.WhatsApp",
+    "com.apple.MobileSMS",
+    "com.apple.Spotlight",
+    "com.raycast.macos",
+    "com.runningwithcrayons.Alfred",
+  ]
+
+  static func trimIfNeeded(_ text: String, bundle: String, isSearchField: Bool) -> String {
+    guard isEnabled, isSearchField || chatAndLauncherBundles.contains(bundle) else {
+      return text
+    }
+    return trimSingleSentencePeriod(text)
+  }
+
+  static func trimSingleSentencePeriod(_ text: String) -> String {
+    guard text.hasSuffix("。"), !text.contains("\n") else { return text }
+    let body = text.dropLast()
+    guard !body.isEmpty else { return text }
+    // 多句段落保留句号，仅处理单句聊天/搜索输入。
+    if body.contains(where: { $0 == "。" || $0 == "！" || $0 == "？" }) {
+      return text
+    }
+    return String(body)
+  }
+}
