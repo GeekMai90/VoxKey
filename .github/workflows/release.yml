@@ -1,74 +1,795 @@
-name: Release macOS App
+name: Release VoxKey
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*.*.*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      version:
-        description: "Release version (e.g. 1.0.1)"
-        required: true
+      dry_run_note:
+        description: '手动演练备注（无生产密钥、不创建 Release）'
+        required: false
+        default: 'Manual dry-run verification'
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: voxkey-release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    runs-on: macos-latest
+  # 无密钥验证与演练任务：PR、手动演练与稳定标签推送均先执行真实测试、模拟草稿校验与无密干跑。
+  verify:
+    name: Verify & Dry-Run Package
+    runs-on: macos-26-intel
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Resolve version
-        id: version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
-            TAG="v${VERSION#v}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${TAG#v}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode project
-        run: xcodegen generate
-
-      - name: Build Release app
-        run: |
-          xcodebuild \
-            -project VoxKey.xcodeproj \
-            -scheme VoxKey \
-            -configuration Release \
-            -derivedDataPath build/DerivedData \
-            MARKETING_VERSION="${{ steps.version.outputs.version }}" \
-            CURRENT_PROJECT_VERSION="${{ github.run_number }}" \
-            CODE_SIGN_STYLE=Automatic \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          codesign --force --deep --sign - build/DerivedData/Build/Products/Release/VoxKey.app
-
-      - name: Package zip
-        run: |
-          mkdir -p dist
-          ASSET="dist/VoxKey-${{ steps.version.outputs.version }}-macOS.zip"
-          ditto -c -k --sequesterRsrc --keepParent \
-            build/DerivedData/Build/Products/Release/VoxKey.app \
-            "${ASSET}"
-          echo "asset=${ASSET}" >> "$GITHUB_ENV"
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: VoxKey ${{ steps.version.outputs.tag }}
-          generate_release_notes: true
-          files: ${{ env.asset }}
+          persist-credentials: false
+
+      - name: Prepare XcodeGen and read project version
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.2/xcodegen.zip
+          echo "b1c92c5213884ed3c4282d99126832feb9a36e9e036b93ca4b47261833faed90  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          ruby -ryaml -e 's = YAML.load_file("project.yml").fetch("settings").fetch("base"); %w[PRODUCT_BUNDLE_IDENTIFIER MARKETING_VERSION CURRENT_PROJECT_VERSION MACOSX_DEPLOYMENT_TARGET].each { |k| puts "#{k}=#{s.fetch(k)}" }' >> "$GITHUB_ENV"
+
+      - name: Assert macOS 26+ SDK and runner diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          OS_VER="$(sw_vers -productVersion)"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "Host arch: $HOST_ARCH"
+          echo "macOS version: $OS_VER"
+          xcodebuild -version || true
+          xcrun swiftc --version
+          echo "macOS SDK path: $SDK_PATH"
+          echo "macOS SDK version: $SDK_VER"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ ! "$SDK_MAJOR" =~ ^[0-9]+$ || "$SDK_MAJOR" -lt 26 ]]; then
+            echo "::error::VoxKey requires macOS 26+ SDK, got SDK $SDK_VER ($SDK_PATH)"
+            exit 1
+          fi
+
+      - name: Validate version and project.yml consistency
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="$PRODUCT_BUNDLE_IDENTIFIER"
+          PLIST_VER="$MARKETING_VERSION"
+          MIN_OS="$MACOSX_DEPLOYMENT_TARGET"
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
+            exit 1
+          fi
+          BUILD_NUM="$CURRENT_PROJECT_VERSION"
+          MIN_OS="$MACOSX_DEPLOYMENT_TARGET"
+
+          if [[ "$BUNDLE_ID" != "com.geekmai.VoxKey" ]]; then
+            echo "::error::Unexpected CFBundleIdentifier: $BUNDLE_ID"
+            exit 1
+          fi
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
+            exit 1
+          fi
+          if [[ ! "$PLIST_VER" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::CFBundleShortVersionString must be strict X.Y.Z, got: $PLIST_VER"
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Only stable vX.Y.Z tags are allowed to trigger release, got: $TAG"
+              exit 1
+            fi
+            TAG_VER="${TAG#v}"
+            if [[ "$TAG_VER" != "$PLIST_VER" ]]; then
+              echo "::error::Tag version ($TAG_VER) does not match project.yml CFBundleShortVersionString ($PLIST_VER)"
+              exit 1
+            fi
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$PLIST_VER" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
+          echo "Validated VoxKey $PLIST_VER ($BUILD_NUM), minOS=$MIN_OS"
+
+      - name: Run isolated updater regression tests and builds
+        shell: bash
+        run: bash Tests/run_tests.sh
+
+      - name: Test draft release asset verification script
+        shell: bash
+        run: python3 Tools/verify-release-assets.py --self-test
+
+      - name: Dry-run universal packaging and ephemeral Ed25519 manifest verification
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          SIGN_ID: '-'
+        run: |
+          set -euo pipefail
+          DRY_DIR="$RUNNER_TEMP/voxkey-dry-run"
+          rm -rf "$DRY_DIR"
+          mkdir -p "$DRY_DIR"
+          bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DRY_DIR"
+          bash Tools/sign-release-manifest.sh dry-run --dmg "$DRY_DIR/VoxKey-${VERSION}-universal.dmg"
+
+      - name: Dry-run ephemeral self-signed universal packaging, clean-Mac verify & Ed25519 manifest check
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          SELF_DIR="$RUNNER_TEMP/voxkey-selfsign-dry-run"
+          KC_PATH="$RUNNER_TEMP/voxkey-verify-selfsign.keychain-db"
+          ORIG_KC_FILE="$RUNNER_TEMP/verify-orig-keychains.txt"
+          rm -rf "$SELF_DIR" "$KC_PATH" "$ORIG_KC_FILE"
+          mkdir -p "$SELF_DIR/work" "$SELF_DIR/dist"
+          chmod 700 "$SELF_DIR" "$SELF_DIR/work"
+
+          ORIG_KCS=()
+          while IFS= read -r line; do
+            kc="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')"
+            if [[ -n "$kc" ]]; then
+              ORIG_KCS+=("$kc")
+              printf '%s\n' "$kc" >> "$ORIG_KC_FILE"
+            fi
+          done < <(security list-keychains -d user)
+
+          MOUNT_POINT=""
+          cleanup_selfsign() {
+            if [[ -n "$MOUNT_POINT" ]]; then
+              hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || hdiutil detach "$MOUNT_POINT" -force -quiet >/dev/null 2>&1 || true
+            fi
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [[ -f "$KC_PATH" ]]; then
+              security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+              rm -f "$KC_PATH"
+            fi
+            rm -rf "$SELF_DIR/work"
+          }
+          trap cleanup_selfsign EXIT
+
+          cat > "$SELF_DIR/work/ext.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          x509_extensions = v3_codesign
+          prompt = no
+
+          [dn]
+          CN = VoxKey CI Ephemeral Self-Signed
+
+          [v3_codesign]
+          keyUsage = critical, digitalSignature
+          extendedKeyUsage = critical, codeSigning
+          subjectKeyIdentifier = hash
+          EOF
+
+          openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+            -keyout "$SELF_DIR/work/key.pem" \
+            -out "$SELF_DIR/work/cert.pem" \
+            -config "$SELF_DIR/work/ext.cnf" 2>/dev/null
+
+          EPHEMERAL_SHA1_UPPER="$(openssl x509 -in "$SELF_DIR/work/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g' | tr 'a-f' 'A-F')"
+          EPHEMERAL_SHA1_LOWER="$(printf '%s' "$EPHEMERAL_SHA1_UPPER" | tr 'A-F' 'a-f')"
+          if [[ ! "$EPHEMERAL_SHA1_UPPER" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::Invalid ephemeral certificate SHA-1 fingerprint"
+            exit 1
+          fi
+
+          P12_PASS="$(openssl rand -hex 24)"
+          printf '%s' "$P12_PASS" > "$SELF_DIR/work/p12.pass"
+          openssl pkcs12 -export \
+            -in "$SELF_DIR/work/cert.pem" \
+            -inkey "$SELF_DIR/work/key.pem" \
+            -out "$SELF_DIR/work/cert.p12" \
+            -passout file:"$SELF_DIR/work/p12.pass" \
+            -certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1
+          base64 < "$SELF_DIR/work/cert.p12" | tr -d '\n' > "$SELF_DIR/work/cert.p12.b64"
+          base64 --decode < "$SELF_DIR/work/cert.p12.b64" > "$SELF_DIR/work/import.p12"
+          chmod 0600 "$SELF_DIR/work/import.p12"
+
+          KC_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 1800 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "$KC_PATH" "${ORIG_KCS[@]}"
+          else
+            security list-keychains -d user -s "$KC_PATH"
+          fi
+          security import "$SELF_DIR/work/import.p12" -P "$P12_PASS" -A -t cert -f pkcs12 -k "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH" >/dev/null
+          rm -rf "$SELF_DIR/work"
+          unset P12_PASS KC_PASS
+
+          ID_LIST="$(security find-identity -p codesigning "$KC_PATH")"
+          if ! printf '%s\n' "$ID_LIST" | grep -qiF "$EPHEMERAL_SHA1_UPPER"; then
+            echo "::error::Ephemeral self-signed identity not found in temporary keychain"
+            exit 1
+          fi
+
+          SIGN_ID="$EPHEMERAL_SHA1_UPPER" bash Tools/package-release.sh \
+            --isolated \
+            --expected-version "$VERSION" \
+            --output-dir "$SELF_DIR/dist"
+
+          # 删除临时钥匙串并恢复搜索列表，模拟未安装且未信任该证书的干净 Mac 环境。
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KCS[@]}"
+          fi
+          security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+          rm -f "$KC_PATH"
+          if [[ -f "$KC_PATH" ]]; then
+            echo "::error::Failed to delete ephemeral verify keychain"
+            exit 1
+          fi
+
+          DMG_PATH="$SELF_DIR/dist/VoxKey-${VERSION}-universal.dmg"
+          ATTACH_PLIST="$SELF_DIR/attach.plist"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+          rm -f "$ATTACH_PLIST"
+          MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+
+          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+            echo "::error::Self-signed dry-run app unexpectedly fell back to ad-hoc cdhash!"
+            exit 1
+          fi
+          EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${EPHEMERAL_SHA1_LOWER}\""
+          if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+            echo "::error::Unexpected Designated Requirement: ${DR_OUT}"
+            exit 1
+          fi
+
+          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+          MOUNT_POINT=""
+
+          # 在无临时钥匙串的干净环境中运行生产 Updater 严格验签 + 双架构兼容 + 篡改拒绝干跑。
+          bash Tools/sign-release-manifest.sh dry-run --dmg "$DMG_PATH"
+          echo "Ephemeral self-signed clean-Mac verification and Updater dry-run passed (DR=${EXPECTED_DR})."
+
+      - name: Clean temporary dry-run artifacts
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/verify-orig-keychains.txt" ]]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/verify-orig-keychains.txt"
+            if [[ ${#RESTORE_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
+          if [[ -f "$RUNNER_TEMP/voxkey-verify-selfsign.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/voxkey-verify-selfsign.keychain-db" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/voxkey-verify-selfsign.keychain-db"
+          fi
+          rm -rf "$RUNNER_TEMP/voxkey-dry-run" \
+            "$RUNNER_TEMP/voxkey-selfsign-dry-run" \
+            "$RUNNER_TEMP/verify-orig-keychains.txt"
+
+  # 受保护正式发布任务：仅稳定 vX.Y.Z 标签推送且 verify 通过后才进入受限 release 环境。
+  publish:
+    name: Build, Sign Manifest & Publish Release
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-26-intel
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare XcodeGen and read project version
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.2/xcodegen.zip
+          echo "b1c92c5213884ed3c4282d99126832feb9a36e9e036b93ca4b47261833faed90  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          ruby -ryaml -e 's = YAML.load_file("project.yml").fetch("settings").fetch("base"); %w[PRODUCT_BUNDLE_IDENTIFIER MARKETING_VERSION CURRENT_PROJECT_VERSION MACOSX_DEPLOYMENT_TARGET].each { |k| puts "#{k}=#{s.fetch(k)}" }' >> "$GITHUB_ENV"
+
+      - name: Assert macOS 26+ SDK and runner diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          OS_VER="$(sw_vers -productVersion)"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "Host arch: $HOST_ARCH"
+          echo "macOS version: $OS_VER"
+          xcodebuild -version || true
+          xcrun swiftc --version
+          echo "macOS SDK path: $SDK_PATH"
+          echo "macOS SDK version: $SDK_VER"
+          SDK_MAJOR="${SDK_VER%%.*}"
+          if [[ ! "$SDK_MAJOR" =~ ^[0-9]+$ || "$SDK_MAJOR" -lt 26 ]]; then
+            echo "::error::VoxKey requires macOS 26+ SDK, got SDK $SDK_VER ($SDK_PATH)"
+            exit 1
+          fi
+
+      - name: Re-validate strict stable vX.Y.Z tag and project.yml
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Refusing non-stable tag: $TAG"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          PLIST_VER="$MARKETING_VERSION"
+          MIN_OS="$MACOSX_DEPLOYMENT_TARGET"
+          MIN_OS_MAJOR="${MIN_OS%%.*}"
+          if [[ ! "$MIN_OS_MAJOR" =~ ^[0-9]+$ || "$MIN_OS_MAJOR" -lt 26 ]]; then
+            echo "::error::LSMinimumSystemVersion must be >= 26.0, got: $MIN_OS"
+            exit 1
+          fi
+          if [[ "$VERSION" != "$PLIST_VER" ]]; then
+            echo "::error::Tag version ($VERSION) != project.yml ($PLIST_VER)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "min_os=$MIN_OS" >> "$GITHUB_OUTPUT"
+
+      - name: Guard against duplicate or overwriting GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Published release already exists for tag ${TAG}; refusing to overwrite."
+            exit 1
+          fi
+          EXISTING_DRAFT="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n 1 || true)"
+          if [[ -n "$EXISTING_DRAFT" ]]; then
+            echo "::error::A draft or existing release (id=${EXISTING_DRAFT}) already exists for tag ${TAG}; please inspect or delete it manually before retrying."
+            exit 1
+          fi
+
+      # 最小密钥暴露面：仅本打包签名步骤接触代码签名证书 Secrets；签名完成后立即恢复钥匙串搜索列表并删除临时钥匙串，再以干净环境验证签名与 DR，绝不回退临时签名。
+      - name: Build universal app, sign with protected certificate, verify & package DMG
+        id: pkg
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          CERT_P12_B64: ${{ secrets.APPLE_SIGNING_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_SIGNING_CERT_PASSWORD }}
+          CERT_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set +x
+          set -euo pipefail
+          umask 077
+
+          CERT_IDENTITY="$(printf '%s' "${CERT_IDENTITY:-}" | tr -d '\r\n')"
+          HAS_P12=0
+          HAS_PASS=0
+          HAS_ID=0
+          [[ -n "${CERT_P12_B64:-}" ]] && HAS_P12=1
+          [[ -n "${CERT_PASSWORD:-}" ]] && HAS_PASS=1
+          [[ -n "${CERT_IDENTITY:-}" ]] && HAS_ID=1
+          if [[ "$HAS_P12" -ne 1 || "$HAS_PASS" -ne 1 || "$HAS_ID" -ne 1 ]]; then
+            echo "::error::Missing required code signing secrets in protected 'release' environment (p12=${HAS_P12}, password=${HAS_PASS}, identity=${HAS_ID}). Ad-hoc fallback is forbidden for formal releases."
+            exit 1
+          fi
+          if [[ "$CERT_IDENTITY" == "-" ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY cannot be '-' (ad-hoc signing is forbidden for formal releases)."
+            exit 1
+          fi
+
+          KC_PATH="$RUNNER_TEMP/voxkey-ci-signing.keychain-db"
+          P12_PATH="$RUNNER_TEMP/voxkey-ci-cert.p12"
+          ORIG_KC_FILE="$RUNNER_TEMP/publish-orig-keychains.txt"
+          rm -f "$KC_PATH" "$P12_PATH" "$ORIG_KC_FILE"
+
+          ORIG_KCS=()
+          while IFS= read -r line; do
+            kc="$(printf '%s\n' "$line" | sed -E 's/^[[:space:]]*"(.*)"[[:space:]]*$/\1/')"
+            if [[ -n "$kc" ]]; then
+              ORIG_KCS+=("$kc")
+              printf '%s\n' "$kc" >> "$ORIG_KC_FILE"
+            fi
+          done < <(security list-keychains -d user)
+
+          MOUNT_POINT=""
+          cleanup_signing() {
+            if [[ -n "$MOUNT_POINT" ]]; then
+              hdiutil detach "$MOUNT_POINT" -quiet >/dev/null 2>&1 || hdiutil detach "$MOUNT_POINT" -force -quiet >/dev/null 2>&1 || true
+            fi
+            if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${ORIG_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+            if [[ -f "$KC_PATH" ]]; then
+              security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+              rm -f "$KC_PATH"
+            fi
+            rm -f "$P12_PATH" "$RUNNER_TEMP/publish-dmg-attach.plist"
+          }
+          trap cleanup_signing EXIT
+
+          printf '%s' "$CERT_P12_B64" | tr -d '\r\n ' | base64 --decode > "$P12_PATH"
+          chmod 0600 "$P12_PATH"
+
+          KC_PASS="$(openssl rand -hex 24)"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings -lut 1800 "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "$KC_PATH" "${ORIG_KCS[@]}"
+          else
+            security list-keychains -d user -s "$KC_PATH"
+          fi
+          security import "$P12_PATH" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KC_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KC_PATH" >/dev/null
+
+          # 立即清除 .p12 文件与证书密码环境变量，确保后续编译与打包子进程不接触敏感凭据。
+          rm -f "$P12_PATH"
+          unset CERT_P12_B64 CERT_PASSWORD KC_PASS
+
+          ID_LIST="$(security find-identity -p codesigning "$KC_PATH")"
+          MATCH_LINE="$(printf '%s\n' "$ID_LIST" | grep -iF -m 1 "$CERT_IDENTITY" || true)"
+          if [[ -z "$MATCH_LINE" ]]; then
+            echo "::error::Configured APPLE_SIGNING_IDENTITY was not found in the ephemeral signing keychain."
+            exit 1
+          fi
+          CERT_SHA1_LOWER="$(printf '%s\n' "$MATCH_LINE" | sed -E 's/^[[:space:]]*[0-9]+\)[[:space:]]+([0-9A-Fa-f]{40})[[:space:]].*/\1/' | tr 'A-F' 'a-f')"
+          CERT_CN="$(printf '%s\n' "$MATCH_LINE" | sed -E 's/^[^"]*"([^"]+)".*/\1/')"
+          if [[ ! "$CERT_SHA1_LOWER" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Failed to parse 40-character SHA-1 fingerprint from imported signing identity."
+            exit 1
+          fi
+          if [[ "$CERT_IDENTITY" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+            EXPECTED_ID_LOWER="$(printf '%s' "$CERT_IDENTITY" | tr 'A-F' 'a-f')"
+            if [[ "$CERT_SHA1_LOWER" != "$EXPECTED_ID_LOWER" ]]; then
+              echo "::error::Imported identity SHA-1 does not match configured APPLE_SIGNING_IDENTITY."
+              exit 1
+            fi
+          fi
+          if [[ "$CERT_IDENTITY" == "Developer ID Application"* || "$CERT_CN" == "Developer ID Application"* ]]; then
+            SIGNING_MODE="developer-id"
+          else
+            SIGNING_MODE="self-signed"
+          fi
+
+          DIST_DIR="$RUNNER_TEMP/voxkey-release-dist"
+          rm -rf "$DIST_DIR"
+          mkdir -p "$DIST_DIR"
+          [[ "$CERT_SHA1_LOWER" == "09c9174e22fcf8bd8609bff9117ddf38b9c837ed" ]] || { echo "::error::Unexpected signing certificate"; exit 1; }
+          SIGN_ID="$CERT_IDENTITY" bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DIST_DIR"
+
+          # 签名打包完成后立即恢复用户钥匙串搜索列表并删除临时钥匙串，再在干净环境中核验签名与 DR。
+          if [[ ${#ORIG_KCS[@]} -gt 0 ]]; then
+            security list-keychains -d user -s "${ORIG_KCS[@]}"
+          fi
+          security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true
+          rm -f "$KC_PATH"
+          if [[ -f "$KC_PATH" ]]; then
+            echo "::error::Failed to delete ephemeral signing keychain."
+            exit 1
+          fi
+
+          DMG_NAME="VoxKey-${VERSION}-universal.dmg"
+          DMG_PATH="$DIST_DIR/$DMG_NAME"
+          SHA_PATH="$DIST_DIR/${DMG_NAME}.sha256"
+
+          ATTACH_PLIST="$RUNNER_TEMP/publish-dmg-attach.plist"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+          rm -f "$ATTACH_PLIST"
+          MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+
+          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+            echo "::error::Signed VoxKey.app unexpectedly fell back to ad-hoc cdhash designated requirement!"
+            exit 1
+          fi
+          if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+            if ! printf '%s\n' "$DR_OUT" | grep -Fq 'anchor apple generic'; then
+              echo "::error::Developer ID signed VoxKey.app is missing expected anchor apple generic requirement."
+              exit 1
+            fi
+          else
+            EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${CERT_SHA1_LOWER}\""
+            if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+              echo "::error::Signed VoxKey.app designated requirement does not match expected certificate leaf SHA-1."
+              exit 1
+            fi
+          fi
+
+          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+          MOUNT_POINT=""
+
+          SHA_HEX="$(awk '{print $1}' "$SHA_PATH")"
+          echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+          echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
+          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+          echo "sha_path=$SHA_PATH" >> "$GITHUB_OUTPUT"
+          echo "dmg_sha256=$SHA_HEX" >> "$GITHUB_OUTPUT"
+          echo "Built, signed, and verified VoxKey ${VERSION} (mode=${SIGNING_MODE}, clean-keychain=ok)."
+
+      - name: Precompile ReleaseManifestTool without secrets
+        id: tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOL_BIN="$RUNNER_TEMP/ReleaseManifestTool"
+          rm -f "$TOOL_BIN"
+          bash Tools/sign-release-manifest.sh build "$TOOL_BIN"
+          echo "bin=$TOOL_BIN" >> "$GITHUB_OUTPUT"
+
+      # 最小密钥暴露面：本步骤仅执行预编译的签名二进制并通过内存 stdin 传入 Ed25519 私钥，不运行 swiftc、Python 或其他子进程。
+      - name: Sign Ed25519 manifest via memory pipe (minimal secret scope)
+        id: manifest
+        shell: bash
+        env:
+          ED25519_PRIVATE_KEY: ${{ secrets.VOXKEY_RELEASE_ED25519_PRIVATE_KEY }}
+          TOOL_BIN: ${{ steps.tool.outputs.bin }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set +x
+          set -euo pipefail
+          if [[ -z "${ED25519_PRIVATE_KEY:-}" ]]; then
+            echo "::error::Missing VOXKEY_RELEASE_ED25519_PRIVATE_KEY in protected 'release' environment."
+            exit 1
+          fi
+          MANIFEST_NAME="VoxKey-${VERSION}-universal.manifest.json"
+          MANIFEST_PATH="$DIST_DIR/$MANIFEST_NAME"
+          printf '%s' "$ED25519_PRIVATE_KEY" | \
+            "$TOOL_BIN" sign --dmg "$DMG_PATH" --output "$MANIFEST_PATH" --key-stdin
+          echo "manifest_name=$MANIFEST_NAME" >> "$GITHUB_OUTPUT"
+          echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signed manifest and tamper rejection without secrets
+        shell: bash
+        env:
+          TOOL_BIN: ${{ steps.tool.outputs.bin }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
+          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
+        run: |
+          set -euo pipefail
+          "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$MANIFEST_PATH"
+
+          BAD_MANIFEST="$RUNNER_TEMP/tampered-check.manifest.json"
+          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["version"]="9.9.9"; json.dump(d, open(sys.argv[2],"w"))' \
+            "$MANIFEST_PATH" "$BAD_MANIFEST"
+          if "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$BAD_MANIFEST" >/dev/null 2>&1; then
+            rm -f "$BAD_MANIFEST"
+            echo "::error::Tampered manifest unexpectedly passed verification!"
+            exit 1
+          fi
+          rm -f "$BAD_MANIFEST"
+
+      - name: Prepare release notes
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          MIN_OS: ${{ steps.meta.outputs.min_os }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          DMG_SHA256: ${{ steps.pkg.outputs.dmg_sha256 }}
+          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+          SIGNING_MODE: ${{ steps.pkg.outputs.signing_mode }}
+        run: |
+          set -euo pipefail
+          NOTES_PATH="$RUNNER_TEMP/release-notes.md"
+          CURATED="docs/releases/${TAG}.md"
+          if [[ -f "$CURATED" ]]; then
+            cp "$CURATED" "$NOTES_PATH"
+          else
+            cat > "$NOTES_PATH" <<EOF
+          [下载 VoxKey ${VERSION} 通用安装包（DMG）](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${DMG_NAME})
+
+          ## 安装与升级
+
+          适用于 macOS ${MIN_OS} 及以上，支持 Apple 芯片和 Intel。退出旧版，打开 DMG，将 VoxKey 拖入 Applications，再从「应用程序」启动。
+          EOF
+          fi
+
+          if [[ "$SIGNING_MODE" == "self-signed" ]]; then
+            SIGN_NOTE="此版本使用固定自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单（绑定整包 DMG SHA-256、版本、双架构与最低系统版本，由应用内更新器校验镜像并核对本机架构切片代码摘要）。首次通过浏览器手动下载打开仍需先核实来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次；如无法自动输入，请在系统设置中核对辅助功能授权。"
+          elif [[ "$SIGNING_MODE" == "developer-id" ]]; then
+            SIGN_NOTE="此版本使用 Developer ID 证书签名并附带 Ed25519 发布签名清单供应用内更新器验签。更新后如语音输入未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新核对授权。"
+          else
+            echo "::error::Unexpected SIGNING_MODE: ${SIGNING_MODE}"
+            exit 1
+          fi
+
+          cat >> "$NOTES_PATH" <<EOF
+
+          ---
+
+          ## 校验与签名说明
+
+          ${SIGN_NOTE}
+
+          - 安装包：\`${DMG_NAME}\`
+          - SHA-256：\`${DMG_SHA256}\`
+          - 签名清单：\`${MANIFEST_NAME}\`
+          EOF
+
+      - name: Create draft release by ID, verify all 3 uploaded assets, then publish
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
+          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+        run: |
+          set -euo pipefail
+          NOTES_PATH="$RUNNER_TEMP/release-notes.md"
+          CREATED_JSON="$RUNNER_TEMP/created-draft.json"
+          DRAFT_JSON="$RUNNER_TEMP/verified-draft.json"
+          PUBLISHED_JSON="$RUNNER_TEMP/published-release.json"
+
+          # 1. 创建 Draft Release 并获取唯一数字 Release ID。
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="$TAG" \
+            -f target_commitish="$GITHUB_SHA" \
+            -f name="VoxKey ${VERSION}" \
+            -F body=@"$NOTES_PATH" \
+            -F draft=true \
+            -F prerelease=false > "$CREATED_JSON"
+
+          RELEASE_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$CREATED_JSON")"
+          if [[ -z "$RELEASE_ID" || ! "$RELEASE_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Failed to obtain numeric draft release ID"
+            exit 1
+          fi
+          echo "Created draft release id=${RELEASE_ID}"
+
+          # 2. 按唯一 Release ID 逐个上传三个产物。
+          upload_asset() {
+            local file_path="$1"
+            local file_name="$2"
+            local content_type="$3"
+            local encoded_name
+            encoded_name="$(python3 -c 'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))' "$file_name")"
+            curl --fail-with-body --silent --show-error \
+              -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: ${content_type}" \
+              --data-binary "@${file_path}" \
+              "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${encoded_name}" >/dev/null
+          }
+          upload_asset "$DMG_PATH" "$DMG_NAME" "application/x-apple-diskimage"
+          upload_asset "$MANIFEST_PATH" "$MANIFEST_NAME" "application/json"
+          upload_asset "$SHA_PATH" "${DMG_NAME}.sha256" "text/plain"
+
+          # 3. 按唯一 Release ID 读取草稿 JSON 到文件，校验全部 3 个附件的状态、大小和 SHA-256（缺 digest 自动回读）。
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$DRAFT_JSON"
+          python3 Tools/verify-release-assets.py \
+            --release-json "$DRAFT_JSON" \
+            --expect-release-id "$RELEASE_ID" \
+            --expect-tag "$TAG" \
+            --expect-draft true \
+            --expect-target-commitish "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --asset "${DMG_NAME}::${DMG_PATH}" \
+            --asset "${MANIFEST_NAME}::${MANIFEST_PATH}" \
+            --asset "${DMG_NAME}.sha256::${SHA_PATH}"
+
+          # 4. 全部校验通过后，按唯一 Release ID 正式公开为 Latest Release。
+          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -f make_latest=true > "$PUBLISHED_JSON"
+
+          echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Post-publish verification of latest release, tag commit, and all 3 assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ steps.release.outputs.release_id }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
+          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
+          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
+          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
+          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+        run: |
+          set -euo pipefail
+          LATEST_JSON="$RUNNER_TEMP/latest-release.json"
+          TAG_REF_JSON="$RUNNER_TEMP/tag-ref.json"
+
+          # 核实远端标签指向目标提交 SHA（兼容轻量标签与附注标签）。
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" > "$TAG_REF_JSON"
+          TAG_OBJ_TYPE="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["type"])' "$TAG_REF_JSON")"
+          TAG_OBJ_SHA="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["object"]["sha"])' "$TAG_REF_JSON")"
+          if [[ "$TAG_OBJ_TYPE" == "tag" ]]; then
+            TAG_COMMIT_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJ_SHA}" --jq '.object.sha')"
+          else
+            TAG_COMMIT_SHA="$TAG_OBJ_SHA"
+          fi
+          if [[ "$TAG_COMMIT_SHA" != "$GITHUB_SHA" ]]; then
+            echo "::error::Remote tag ${TAG} resolves to ${TAG_COMMIT_SHA}, expected ${GITHUB_SHA}"
+            exit 1
+          fi
+
+          # 核实 /releases/latest 返回的正是本次 RELEASE_ID、目标标签、非草稿、目标提交且三附件完整一致。
+          gh api "repos/${GITHUB_REPOSITORY}/releases/latest" > "$LATEST_JSON"
+          python3 Tools/verify-release-assets.py \
+            --release-json "$LATEST_JSON" \
+            --expect-release-id "$RELEASE_ID" \
+            --expect-tag "$TAG" \
+            --expect-draft false \
+            --expect-target-commitish "$GITHUB_SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --asset "${DMG_NAME}::${DMG_PATH}" \
+            --asset "${MANIFEST_NAME}::${MANIFEST_PATH}" \
+            --asset "${DMG_NAME}.sha256::${SHA_PATH}"
+
+          echo "Post-publish verification passed for latest Release id=${RELEASE_ID} tag=${TAG} commit=${GITHUB_SHA}."
+
+      - name: Cleanup temporary files and ephemeral keychain
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/publish-orig-keychains.txt" ]]; then
+            RESTORE_KCS=()
+            while IFS= read -r kc; do
+              [[ -n "$kc" ]] && RESTORE_KCS+=("$kc")
+            done < "$RUNNER_TEMP/publish-orig-keychains.txt"
+            if [[ ${#RESTORE_KCS[@]} -gt 0 ]]; then
+              security list-keychains -d user -s "${RESTORE_KCS[@]}" >/dev/null 2>&1 || true
+            fi
+          fi
+          rm -rf "$RUNNER_TEMP/voxkey-release-dist" \
+            "$RUNNER_TEMP/ReleaseManifestTool" \
+            "$RUNNER_TEMP/release-notes.md" \
+            "$RUNNER_TEMP/tampered-check.manifest.json" \
+            "$RUNNER_TEMP/created-draft.json" \
+            "$RUNNER_TEMP/verified-draft.json" \
+            "$RUNNER_TEMP/published-release.json" \
+            "$RUNNER_TEMP/latest-release.json" \
+            "$RUNNER_TEMP/tag-ref.json" \
+            "$RUNNER_TEMP/publish-dmg-attach.plist" \
+            "$RUNNER_TEMP/publish-orig-keychains.txt" \
+            "$RUNNER_TEMP/voxkey-ci-cert.p12"
+          if [[ -f "$RUNNER_TEMP/voxkey-ci-signing.keychain-db" ]]; then
+            security delete-keychain "$RUNNER_TEMP/voxkey-ci-signing.keychain-db" >/dev/null 2>&1 || true
+            rm -f "$RUNNER_TEMP/voxkey-ci-signing.keychain-db"
+          fi
