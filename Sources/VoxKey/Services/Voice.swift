@@ -486,6 +486,7 @@ private struct RecordingWaveform {
         }
       } catch {
         guard generation == id else { return }
+        FailureLog.record("语音处理", error: error)
         limit?.cancel()
         recording = false
         mic = nil

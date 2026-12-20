@@ -57,6 +57,7 @@ struct AISettingsView: View {
   @State private var textMessage: String?
   @State private var validatingSpeechID: UUID?
   @State private var validatingTextID: UUID?
+  @State private var showingFailureLog = false
 
   init() {
     do {
@@ -223,12 +224,16 @@ struct AISettingsView: View {
           .font(.callout)
         }
       }
+      Section("故障日志") {
+        Button("查看错误日志") { showingFailureLog = true }
+      }
     }
     .formStyle(.grouped)
     .padding(.horizontal, 24)
     .padding(.top, 12)
     .navigationTitle("模型服务")
     .onChange(of: settings) { saveSettings() }
+    .sheet(isPresented: $showingFailureLog) { FailureLogView() }
   }
 
   private func saveSettings() {
@@ -265,5 +270,21 @@ struct AISettingsView: View {
     } catch {
       textMessage = error.localizedDescription
     }
+  }
+}
+
+private struct FailureLogView: View {
+  @State private var contents = FailureLog.read()
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("错误日志").font(.title2)
+      TextEditor(text: .constant(contents)).font(.system(.body, design: .monospaced)).frame(minWidth: 620, minHeight: 360)
+      HStack {
+        Button("刷新") { contents = FailureLog.read() }
+        Button("复制") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(contents, forType: .string) }
+        Spacer()
+        Button("关闭") { NSApp.keyWindow?.close() }
+      }
+    }.padding(20)
   }
 }
