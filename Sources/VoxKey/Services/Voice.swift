@@ -334,6 +334,7 @@ private struct RecordingWaveform {
   }
   func start(_ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime()) {
     guard active == nil else { return }
+    DictionaryAutoLearn.shared.finalizeActiveObservation()
     let id = UUID()
     generation = id
     let history = HistoryStore.shared
@@ -548,6 +549,9 @@ private struct RecordingWaveform {
         let finishMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
         performanceLogger.info("Output handling finished after stop in \(finishMS) ms")
         if insertion == .inserted {
+          if action == .dictation, let destination {
+            DictionaryAutoLearn.shared.beginObservation(insertedText: text, destination: destination)
+          }
           active = nil
           phase = .idle
           clearEscapeMonitors()

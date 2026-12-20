@@ -15,8 +15,12 @@ struct Skills: Codable, Equatable {
   var scenes: [SceneSkill] = []
   static func load(_ store: UserDefaults = .standard) -> Self {
     if let data = store.data(forKey: "skills.v1"),
-      let saved = try? JSONDecoder().decode(Self.self, from: data)
+      var saved = try? JSONDecoder().decode(Self.self, from: data)
     {
+      if saved.prompt == VoiceAction.legacyStandard {
+        saved.prompt = VoiceAction.standard
+        saved.save(store)
+      }
       return saved
     }
     let old = store.dictionary(forKey: "prompts") as? [String: String] ?? VoiceAction.defaults

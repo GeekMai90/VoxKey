@@ -5,15 +5,15 @@ struct VoxKeyApp: App {
   @Environment(\.openWindow) var openWindow
   let voice = Voice.shared
   init() {
-    UserDefaults.standard.register(defaults: ["hold": true])
     _ = HistoryStore.shared
+    _ = DictionaryStore.shared
     _ = HotKeys.shared
     Capture.warmUp()
   }
   var body: some Scene {
     Window("VoxKey", id: "main") {
       MainWindowView().frame(minWidth: 820, minHeight: 560)
-    }.windowToolbarStyle(.unified).commands { SidebarCommands() }
+    }.windowToolbarStyle(.unified)
     MenuBarExtra {
       if voice.active != nil {
         Text(voice.status)

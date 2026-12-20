@@ -2,6 +2,18 @@ import AVFoundation
 import AppKit
 import SwiftUI
 
+struct SettingsView: View {
+  var body: some View {
+    Form {
+      ShortcutsSettingsSections()
+    }
+    .formStyle(.grouped)
+    .padding(.horizontal, 24)
+    .padding(.top, 12)
+    .navigationTitle("设置")
+  }
+}
+
 struct SpeechSettingsView: View {
   @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
   @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false

@@ -16,24 +16,12 @@ struct HistoryView: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      HStack(spacing: 12) {
-        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-        TextField("搜索历史记录…", text: $searchText)
-          .textFieldStyle(.plain).font(.title3)
-        if !searchText.isEmpty {
-          Button {
-            searchText = ""
-          } label: {
-            Image(systemName: "xmark.circle.fill")
-          }
-          .buttonStyle(.plain).foregroundStyle(.tertiary)
-        }
+      if let warning = store.warning {
+        Text(warning)
+          .foregroundStyle(.red)
+          .padding(.horizontal, 44)
+          .padding(.top, 12)
       }
-      .padding(18)
-      .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
-      .padding(.horizontal, 24).padding(.top, 24).padding(.bottom, 16)
-
-      if let warning = store.warning { Text(warning).foregroundStyle(.red) }
       if filtered.isEmpty {
         ContentUnavailableView(
           searchText.isEmpty ? "还没有历史记录" : "没有匹配的记录",
@@ -63,15 +51,19 @@ struct HistoryView: View {
                     }
                   }
                 }
-              Divider().padding(.leading, 18)
+              Divider().padding(.leading, 52)
             }
           }
-          .padding(.horizontal, 24).padding(.bottom, 24)
+          .padding(.horizontal, 44)
+          .padding(.top, 12)
+          .padding(.bottom, 24)
         }
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     .background(.background)
+    .navigationTitle("历史记录")
+    .searchable(text: $searchText, placement: .toolbar, prompt: "搜索历史记录")
     .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
       if let selected, let entry = store.entry(selected) {
         HistoryDetail(entry: entry, ids: filtered.map(\.id), selection: $selected)
