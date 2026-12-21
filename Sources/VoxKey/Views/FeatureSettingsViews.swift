@@ -117,7 +117,7 @@ struct SettingsRow<Label: View, Control: View>: View {
 
 struct SettingsView: View {
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
-  @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
+  @State private var systemAudioMode = SystemMuter.mode
   @AppStorage(InsertionFallbackCopy.enabledKey) private var autoCopyOnInsertionFailure = true
   private var audioDevices: AudioDeviceManager { AudioDeviceManager.shared }
   @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
@@ -318,16 +318,24 @@ struct SettingsView: View {
           Divider().padding(.leading, 16)
           SettingsRow {
             HStack(spacing: 5) {
-              Text("录音时静音系统音频")
+              Text("录音时系统音频")
               InfoPopoverButton(
-                "开始听写时临时静音电脑外放（如音乐或视频），避免背景人声干扰识别，结束时自动恢复原状态。",
-                title: "录音时静音系统音频"
+                "开始听写时自动处理电脑外放或耳机音量，结束时恢复。\n• 压低音量：平滑降至原音量的 15%，适合听音乐、开会和佩戴蓝牙耳机；\n• 完全静音：彻底静音外放（蓝牙耳机不支持硬静音时自动降至 0），适合外放人声视频场景。",
+                title: "录音时系统音频"
               )
             }
           } control: {
-            Toggle("", isOn: $muteSystemAudio)
-              .labelsHidden()
-              .toggleStyle(.switch)
+            Picker("", selection: $systemAudioMode) {
+              ForEach(SystemAudioControlMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .onChange(of: systemAudioMode) { _, newValue in
+              SystemMuter.mode = newValue
+            }
           }
           Divider().padding(.leading, 16)
           SettingsRow {
