@@ -314,6 +314,7 @@ private struct RecordingWaveform {
   private var tailStopTask: Task<Void, Never>?
   private var destination: Destination?
   private var panel: NSPanel?
+  private var panelFadeToken = UUID()
   private var limit: Task<Void, Never>?
   private var localEscapeMonitor: Any?
   private var globalEscapeMonitor: Any?
@@ -413,6 +414,8 @@ private struct RecordingWaveform {
     phase = .idle
     levels = RecordingWaveform.silence
     clearEscapeMonitors()
+    panelFadeToken = UUID()
+    panel?.alphaValue = 1
     panel?.orderOut(nil)
     destination = nil
     demoMode = false
@@ -896,11 +899,8 @@ private struct RecordingWaveform {
         }
         try Task.checkCancellation()
         processingFinished = true
-        // 让 HUD 提交已补满的一帧，不附加固定完成等待。
-        await Task.yield()
-        try Task.checkCancellation()
         if action != .ask {
-          panel?.orderOut(nil)
+          dismissPanelSmoothly()
         }
         let readyMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
         performanceLogger.info("Result ready after stop in \(readyMS) ms")
@@ -1046,7 +1046,24 @@ private struct RecordingWaveform {
     localEscapeMonitor = nil
     globalEscapeMonitor = nil
   }
+  private func dismissPanelSmoothly() {
+    guard let panel, panel.isVisible else { return }
+    let token = UUID()
+    panelFadeToken = token
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.12
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      panel.animator().alphaValue = 0
+    } completionHandler: { [weak self, weak panel] in
+      Task { @MainActor [weak self, weak panel] in
+        guard let self, let panel, self.panelFadeToken == token else { return }
+        panel.orderOut(nil)
+        panel.alphaValue = 1
+      }
+    }
+  }
   func show() {
+    panelFadeToken = UUID()
     if panel == nil {
       let window = NSPanel(
         contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -1062,6 +1079,7 @@ private struct RecordingWaveform {
       panel = window
     }
     guard let panel, let screen = NSScreen.main?.visibleFrame else { return }
+    panel.alphaValue = 1
     let bottomMargin: CGFloat = 60
     if active != nil {
       hudExpanded = false
@@ -1226,7 +1244,7 @@ struct VoiceHUD: View {
       }
 
       if !isExpanded {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
           rim(angle: .degrees(reduceMotion ? 0 : elapsed * 30))
         }
@@ -1284,17 +1302,8 @@ struct VoiceHUD: View {
         .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
       ) { context in
         let elapsed = max(0, context.date.timeIntervalSince(voice.processingStarted))
-        // 按处理耗时非线性推进，等待时逐渐接近完成；真实结果到达时立即补满。
-        let progress =
-          voice.processingFinished
-          ? 1 : reduceMotion ? 0.45 : 0.06 + 0.90 * (1 - exp(-pow(elapsed / 0.7, 1.5)))
-        ZStack {
-          Rectangle().fill(Color(white: 0.19))
-            .frame(width: capsuleWidth * progress, height: capsuleHeight)
-            .frame(width: capsuleWidth, alignment: .leading)
-          processingTitle(
-            elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
-        }
+        processingTitle(
+          elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
       }
     }
   }
