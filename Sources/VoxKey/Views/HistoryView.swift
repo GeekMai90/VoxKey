@@ -121,7 +121,7 @@ private struct HistoryDetail: View {
   @State private var deleting = false
   @State private var pending: SpeechService?
   @State private var services = try? AIServiceStore.load()
-  @State private var skills = Skills.load()
+  @State private var promptLibrary = PromptLibraryModel.load()
   @State private var copied = false
   private var busy: Bool { store.busy.contains(entry.id) }
   private var position: Int { ids.firstIndex(of: entry.id) ?? -1 }
@@ -223,10 +223,12 @@ private struct HistoryDetail: View {
                 ForEach(services?.textServices ?? []) { service in
                   Section(service.name + " · " + service.model) {
                     if entry.action == .dictation {
-                      retryButton(service, "标准润色", VoiceAction.standard)
-                      if !skills.prompt.isEmpty { retryButton(service, "全局技能", skills.prompt) }
-                      ForEach(skills.scenes.filter { $0.enabled && !$0.prompt.isEmpty }) { scene in
-                        retryButton(service, scene.name, scene.prompt)
+                      ForEach(promptLibrary.prompts.filter { !$0.trimmedContent.isEmpty }) { item in
+                        retryButton(
+                          service,
+                          item.trimmedTitle.isEmpty ? "默认转写" : item.trimmedTitle,
+                          item.trimmedContent
+                        )
                       }
                     } else {
                       retryButton(service, entry.action.title, "")
@@ -307,7 +309,7 @@ private struct HistoryDetail: View {
       Text("处理信息").font(.headline)
       LabeledContent("目标应用", value: entry.target ?? "未记录")
       LabeledContent("操作", value: entry.action.title)
-      LabeledContent("技能", value: entry.skill ?? "—")
+      LabeledContent("模式", value: entry.skill ?? "—")
       LabeledContent("录音时长", value: seconds(entry.duration))
       LabeledContent("转写等待", value: seconds(entry.speechTime))
       LabeledContent(processTitle, value: seconds(entry.textTime))

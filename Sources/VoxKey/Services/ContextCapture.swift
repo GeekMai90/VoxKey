@@ -8,9 +8,26 @@ private let contextLogger = Logger(subsystem: "com.geekmai.VoxKey", category: "c
 struct SpeechContext: Sendable, Equatable {
   var hotwords: [String] = []
   var texts: [String] = []
+  var accuracyFirstOverride: Bool? = nil
 
   var isEmpty: Bool {
     hotwords.isEmpty && texts.isEmpty
+  }
+}
+
+struct PromptContextSnapshot: Sendable, Equatable {
+  var selectedText: String = ""
+  var clipboardText: String = ""
+  var screenText: String = ""
+  var vocabulary: [String] = []
+
+  func dictionary() -> [PromptVariable: String] {
+    [
+      .selectedText: selectedText,
+      .clipboard: clipboardText,
+      .screen: screenText,
+      .vocabulary: vocabulary.prefix(500).joined(separator: "\n"),
+    ]
   }
 }
 
@@ -279,6 +296,160 @@ enum ContextCapture {
       }
     }
     return result
+  }
+
+  /// 读取当前前台应用的光标选中文本（绝不读取密码框），用于提示词 `{{selected_text}}` 变量。
+  @MainActor
+  static func captureSelectedText(frontmostApp: NSRunningApplication?) async -> String {
+    guard AXIsProcessTrusted(), let app = frontmostApp,
+      app.processIdentifier != getpid()
+    else { return "" }
+    let pid = app.processIdentifier
+    let bundleURL = app.bundleURL
+    let text = await firstResult(within: 0.12) {
+      _ = configureAXTimeout
+      let appElement = AXUIElementCreateApplication(pid)
+      if isElectron(bundleURL: bundleURL) {
+        enableManualAccessibility(pid: pid)
+      }
+      guard let focused = copyElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString),
+        !isSecureField(focused)
+      else { return "" }
+      if let selected = copyString(focused, attribute: kAXSelectedTextAttribute as CFString),
+        !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      {
+        return String(selected.prefix(4000))
+      }
+      if let value = copyString(focused, attribute: kAXValueAttribute as CFString),
+        let range = copySelectedRange(focused),
+        range.length > 0
+      {
+        let ns = value as NSString
+        if range.location >= 0, range.location < ns.length {
+          let len = min(range.length, ns.length - range.location)
+          return String(ns.substring(with: NSRange(location: range.location, length: len)).prefix(4000))
+        }
+      }
+      return ""
+    }
+    return text ?? ""
+  }
+
+  /// 读取当前剪贴板纯文本（忽略瞬时粘贴板标记），用于提示词 `{{clipboard_context}}` 变量。
+  @MainActor
+  static func captureClipboardText() -> String {
+    let pb = NSPasteboard.general
+    let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    if pb.types?.contains(transient) == true { return "" }
+    guard let text = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !text.isEmpty
+    else { return "" }
+    return String(text.prefix(4000))
+  }
+
+  private static let browserBundleIDs: Set<String> = [
+    "com.apple.Safari",
+    "com.apple.SafariTechnologyPreview",
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "company.thebrowser.Browser",
+    "com.brave.Browser",
+    "com.microsoft.edgemac",
+    "org.chromium.Chromium",
+    "com.vivaldi.Vivaldi",
+    "org.mozilla.firefox",
+    "app.zen-browser.zen",
+    "ai.perplexity.comet",
+    "com.kagi.kagimacOS",
+  ]
+
+  /// 快速通过辅助功能树读取当前浏览器前台标签页 URL，用于按网站 URL 自动匹配模式。
+  @MainActor
+  static func captureActiveBrowserURL(frontmostApp: NSRunningApplication?) async -> String? {
+    guard AXIsProcessTrusted(), let app = frontmostApp,
+      let bundle = app.bundleIdentifier,
+      browserBundleIDs.contains(bundle),
+      app.processIdentifier != getpid()
+    else { return nil }
+    let pid = app.processIdentifier
+    return await firstResult(within: 0.10) {
+      let deadline = Date().addingTimeInterval(0.10)
+      return extractBrowserURL(pid: pid, deadline: deadline)
+    } ?? nil
+  }
+
+  private static func extractBrowserURL(pid: pid_t, deadline: Date) -> String? {
+    _ = configureAXTimeout
+    let appElement = AXUIElementCreateApplication(pid)
+    guard let win = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString) else {
+      return nil
+    }
+    if let doc = copyString(win, attribute: kAXDocumentAttribute as CFString),
+      looksLikeWebURL(doc)
+    {
+      return doc
+    }
+    if let focused = copyElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString),
+      let url = copyURLString(focused)
+    {
+      return url
+    }
+    return findBrowserURLInTree(root: win, deadline: deadline)
+  }
+
+  private static func findBrowserURLInTree(root: AXUIElement, deadline: Date) -> String? {
+    var visited = 0
+    func walk(_ el: AXUIElement, depth: Int) -> String? {
+      guard depth <= 8, visited < 140, Date() < deadline else { return nil }
+      visited += 1
+      let role = copyString(el, attribute: kAXRoleAttribute as CFString) ?? ""
+      if role == "AXWebArea", let url = copyURLString(el) {
+        return url
+      }
+      if role == "AXTextField" {
+        let desc = (copyString(el, attribute: kAXDescriptionAttribute as CFString) ?? "").lowercased()
+        let subrole = (copyString(el, attribute: kAXSubroleAttribute as CFString) ?? "").lowercased()
+        if desc.contains("address") || desc.contains("url") || desc.contains("地址")
+          || subrole.contains("url")
+        {
+          if let val = copyString(el, attribute: kAXValueAttribute as CFString),
+            looksLikeWebURL(val)
+          {
+            return val
+          }
+        }
+      }
+      if let children = copyChildren(el) {
+        for child in children {
+          if let found = walk(child, depth: depth + 1) {
+            return found
+          }
+        }
+      }
+      return nil
+    }
+    return walk(root, depth: 0)
+  }
+
+  private static func copyURLString(_ element: AXUIElement) -> String? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, "AXURL" as CFString, &value) == .success,
+      let ref = value
+    else { return nil }
+    if let url = ref as? URL {
+      return looksLikeWebURL(url.absoluteString) ? url.absoluteString : nil
+    }
+    if let str = ref as? String {
+      return looksLikeWebURL(str) ? str : nil
+    }
+    return nil
+  }
+
+  private static func looksLikeWebURL(_ text: String) -> Bool {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t.hasPrefix("http://") || t.hasPrefix("https://") { return true }
+    if t.contains(" ") || !t.contains(".") { return false }
+    return t.count >= 4 && t.count <= 2048
   }
 
   private static func copyElement(_ element: AXUIElement, attribute: CFString) -> AXUIElement? {

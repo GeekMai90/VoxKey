@@ -48,7 +48,7 @@ enum AppAppearance: String, CaseIterable, Identifiable, Sendable {
 
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"
-  case skills = "技能"
+  case modes = "模式"
   case history = "历史记录"
   case ai = "模型服务"
   case dictionary = "词典"
@@ -61,7 +61,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case .overview: "gauge.medium"
     case .history: "clock"
     case .ai: "sparkles"
-    case .skills: "square.grid.2x2"
+    case .modes: "square.grid.2x2"
     case .dictionary: "text.book.closed"
     case .settings: "gearshape"
     }
@@ -72,7 +72,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case .overview: .blue
     case .history: .teal
     case .ai: .purple
-    case .skills: .indigo
+    case .modes: .indigo
     case .dictionary: .green
     case .settings: .gray
     }

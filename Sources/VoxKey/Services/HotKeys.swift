@@ -1,30 +1,6 @@
 import Carbon.HIToolbox
 import SwiftUI
 
-enum TriggerMode: String, CaseIterable, Identifiable, Codable, Sendable {
-  case hybrid
-  case hold
-  case toggle
-
-  var id: String { rawValue }
-
-  var title: String {
-    switch self {
-    case .hybrid: "混合"
-    case .hold: "按住"
-    case .toggle: "切换"
-    }
-  }
-
-  var summary: String {
-    switch self {
-    case .hybrid: "短按一次开始、再按一次结束；按住说话、松手即结束"
-    case .hold: "按住快捷键开始录音，松开快捷键立即结束"
-    case .toggle: "按一次开始录音，说完后再按一次结束"
-    }
-  }
-}
-
 struct SecondaryShortcut: Identifiable, Codable, Equatable, Sendable {
   var id: UUID
   var key: String
@@ -40,13 +16,19 @@ struct SecondaryShortcut: Identifiable, Codable, Equatable, Sendable {
 enum ShortcutSlot: Hashable, Sendable {
   case primaryDictation
   case secondaryDictation(UUID)
+  case mode(UUID)
   case action(VoiceAction)
 
   var voiceAction: VoiceAction {
     switch self {
-    case .primaryDictation, .secondaryDictation: .dictation
+    case .primaryDictation, .secondaryDictation, .mode: .dictation
     case .action(let action): action
     }
+  }
+
+  var forcedModeID: UUID? {
+    if case .mode(let id) = self { return id }
+    return nil
   }
 }
 
@@ -55,6 +37,9 @@ enum ShortcutSlot: Hashable, Sendable {
   var keys: [VoiceAction: String] = [:]
   var modes: [VoiceAction: TriggerMode] = [:]
   var secondaryDictations: [SecondaryShortcut] = []
+  var modeShortcuts: [UUID: String] = [:]
+  var modeTriggerModes: [UUID: TriggerMode] = [:]
+  var modeNames: [UUID: String] = [:]
   var editing: ShortcutSlot?
   var warning = ""
 
@@ -169,11 +154,47 @@ enum ShortcutSlot: Hashable, Sendable {
       }
     }
 
+    syncModeShortcuts()
+
+    NotificationCenter.default.addObserver(
+      forName: ModeStoreModel.didChangeNotification, object: nil, queue: .main
+    ) { _ in
+      MainActor.assumeIsolated {
+        HotKeys.shared.syncModeShortcuts()
+      }
+    }
+
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { _ in
       MainActor.assumeIsolated {
         HotKeys.shared.ensureFnEventTapIfNeeded()
+      }
+    }
+  }
+
+  func syncModeShortcuts(from store: ModeStoreModel = ModeStoreModel.load()) {
+    let validIDs = Set(store.modes.map(\.id))
+    let existingModeIDs = Set(modeShortcuts.keys).union(modeTriggerModes.keys).union(modeNames.keys)
+    for removedID in existingModeIDs where !validIDs.contains(removedID) {
+      let slot = ShortcutSlot.mode(removedID)
+      if editing == slot { cancel() }
+      unregisterHotKey(for: slot)
+      downSlots.remove(slot)
+      if activeSlot == slot { resetGestureState() }
+      modeShortcuts.removeValue(forKey: removedID)
+      modeTriggerModes.removeValue(forKey: removedID)
+      modeNames.removeValue(forKey: removedID)
+    }
+
+    for mode in store.modes {
+      modeNames[mode.id] = mode.name.isEmpty ? "未命名模式" : mode.name
+      modeTriggerModes[mode.id] = mode.shortcutTriggerMode
+      let trimmed = mode.shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+      let current = modeShortcuts[mode.id] ?? ""
+      if trimmed != current {
+        modeShortcuts[mode.id] = trimmed.isEmpty ? nil : trimmed
+        registerHotKey(for: .mode(mode.id), key: trimmed, updateStorage: false)
       }
     }
   }
@@ -189,6 +210,9 @@ enum ShortcutSlot: Hashable, Sendable {
     case .secondaryDictation(let id):
       let value = secondaryDictations.first(where: { $0.id == id })?.key ?? ""
       return value.isEmpty ? nil : value
+    case .mode(let id):
+      let value = modeShortcuts[id] ?? ""
+      return value.isEmpty ? nil : value
     case .action(let action):
       return keys[action]
     }
@@ -200,6 +224,8 @@ enum ShortcutSlot: Hashable, Sendable {
       return modes[.dictation] ?? .hybrid
     case .secondaryDictation(let id):
       return secondaryDictations.first(where: { $0.id == id })?.mode ?? .hybrid
+    case .mode(let id):
+      return modeTriggerModes[id] ?? .hybrid
     case .action(let action):
       return modes[action] ?? .hybrid
     }
@@ -215,6 +241,13 @@ enum ShortcutSlot: Hashable, Sendable {
       guard let index = secondaryDictations.firstIndex(where: { $0.id == id }) else { return }
       secondaryDictations[index].mode = mode
       persistSecondaryDictations()
+    case .mode(let id):
+      modeTriggerModes[id] = mode
+      var store = ModeStoreModel.load()
+      if let index = store.modes.firstIndex(where: { $0.id == id }) {
+        store.modes[index].shortcutTriggerMode = mode
+        store.save()
+      }
     case .action(let action):
       modes[action] = mode
       UserDefaults.standard.set(mode.rawValue, forKey: modeStorageKey(for: action))
@@ -250,6 +283,8 @@ enum ShortcutSlot: Hashable, Sendable {
         return "辅助快捷键 \(index + 1)"
       }
       return "辅助快捷键"
+    case .mode(let id):
+      return "模式“\(modeNames[id] ?? "未命名模式")”"
     case .action(let action):
       return action.title
     }
@@ -294,7 +329,7 @@ enum ShortcutSlot: Hashable, Sendable {
           activeSlot = slot
           activePressStartTime = nil
           isHandsFree = true
-          voice.trigger(action, held: false)
+          voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
         } else if isCapturingCurrentAction {
           resetGestureState()
           voice.stop()
@@ -307,7 +342,7 @@ enum ShortcutSlot: Hashable, Sendable {
           activeSlot = slot
           activePressStartTime = now
           isHandsFree = false
-          voice.trigger(action, held: true)
+          voice.trigger(action, held: true, forcedModeID: slot.forcedModeID)
         } else {
           NSSound.beep()
         }
@@ -320,7 +355,7 @@ enum ShortcutSlot: Hashable, Sendable {
           activeSlot = slot
           activePressStartTime = now
           isHandsFree = false
-          voice.trigger(action, held: false)
+          voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
         } else if voice.active != action {
           NSSound.beep()
         }
@@ -464,6 +499,13 @@ enum ShortcutSlot: Hashable, Sendable {
         if let index = secondaryDictations.firstIndex(where: { $0.id == id }) {
           secondaryDictations[index].key = key
           persistSecondaryDictations()
+        }
+      case .mode(let id):
+        modeShortcuts[id] = key.isEmpty ? nil : key
+        var store = ModeStoreModel.load()
+        if let index = store.modes.firstIndex(where: { $0.id == id }) {
+          store.modes[index].shortcut = key
+          store.save()
         }
       case .action(let action):
         keys[action] = key.isEmpty ? nil : key
@@ -810,6 +852,10 @@ enum ShortcutSlot: Hashable, Sendable {
     }
     for item in secondaryDictations where item.key == key {
       let slot = ShortcutSlot.secondaryDictation(item.id)
+      if slot != current { return slot }
+    }
+    for (modeID, shortcut) in modeShortcuts where shortcut == key {
+      let slot = ShortcutSlot.mode(modeID)
       if slot != current { return slot }
     }
     for action in VoiceAction.allCases where action != .dictation {

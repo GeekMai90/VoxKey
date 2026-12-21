@@ -140,8 +140,10 @@ enum TrailingPunctuationTrimmer {
     "com.runningwithcrayons.Alfred",
   ]
 
-  static func trimIfNeeded(_ text: String, bundle: String, isSearchField: Bool) -> String {
-    guard isEnabled, isSearchField || chatAndLauncherBundles.contains(bundle) else {
+  static func trimIfNeeded(
+    _ text: String, bundle: String, isSearchField: Bool, enabled: Bool? = nil
+  ) -> String {
+    guard (enabled ?? isEnabled), isSearchField || chatAndLauncherBundles.contains(bundle) else {
       return text
     }
     return trimSingleSentencePeriod(text)

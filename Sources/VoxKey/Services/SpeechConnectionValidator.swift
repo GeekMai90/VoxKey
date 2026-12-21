@@ -72,7 +72,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   ) async throws -> String {
     let effectiveContext =
       context.hotwords.isEmpty && !words.isEmpty
-      ? SpeechContext(hotwords: words, texts: context.texts)
+      ? SpeechContext(
+        hotwords: words, texts: context.texts, accuracyFirstOverride: context.accuracyFirstOverride)
       : context
     return try await Self.recognize(
       service.apiKey, service.resourceID, effectiveContext, audio, onPartialText: onPartialText)
@@ -321,7 +322,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   ) async throws -> String {
     let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
     let isAgentPlan = trimmedKey.lowercased().hasPrefix("ark-")
-    let accuracyFirst = UserDefaults.standard.bool(forKey: accuracyKey)
+    let accuracyFirst =
+      context.accuracyFirstOverride ?? UserDefaults.standard.bool(forKey: accuracyKey)
     let endpoint = accuracyFirst ? "bigmodel_nostream" : "bigmodel_async"
     let pathPrefix = isAgentPlan ? "plan/sauc" : "sauc"
 

@@ -82,7 +82,7 @@ struct MainWindowView: View {
         case .overview: OverviewView(onOpenHistory: { selection = .history })
         case .history: HistoryView()
         case .ai: AISettingsView()
-        case .skills: SkillsView()
+        case .modes: ModesView()
         case .dictionary: DictionaryView()
         case .settings: SettingsView()
         }

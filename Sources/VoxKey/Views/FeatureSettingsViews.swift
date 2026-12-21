@@ -116,13 +116,8 @@ struct SettingsRow<Label: View, Control: View>: View {
 }
 
 struct SettingsView: View {
-  @AppStorage(DictationPolish.enabledKey) private var llmPolishEnabled = true
-  @AppStorage(ShortDictation.key) private var polishThreshold = ShortDictation.defaultThreshold
-  @AppStorage(CJKSpacing.enabledKey) private var cjkSpacingEnabled = true
-  @AppStorage(TrailingPunctuationTrimmer.enabledKey) private var trimTrailingPeriod = true
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
   @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
-  @AppStorage(DoubaoSpeechProviderAdapter.accuracyKey) private var accuracyFirst = false
   @AppStorage("mic") private var selectedMicrophone = ""
   @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
     SoundFeedback.defaultStartSound.rawValue
@@ -237,12 +232,6 @@ struct SettingsView: View {
     }
   }
 
-  private var polishThresholdOptions: [Int] {
-    let presets = [0, 5, 10, 15, 20, 30]
-    if presets.contains(polishThreshold) { return presets }
-    return (presets + [polishThreshold]).sorted()
-  }
-
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 24) {
@@ -301,16 +290,6 @@ struct SettingsView: View {
             .fixedSize()
           }
           Divider().padding(.leading, 16)
-          SettingsRow("豆包识别模式") {
-            Picker("", selection: $accuracyFirst) {
-              Text("速度优先（流式 + 二遍顺滑）").tag(false)
-              Text("准确率优先（非流式多语种）").tag(true)
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-          }
-          Divider().padding(.leading, 16)
           SettingsRow {
             HStack(spacing: 5) {
               Text("窗口上下文增强")
@@ -355,71 +334,6 @@ struct SettingsView: View {
               volume: $stopSoundVolume,
               showingVolume: $showingStopVolume
             )
-          }
-        }
-
-        SettingsCard("听写润色") {
-          SettingsRow {
-            HStack(spacing: 5) {
-              Text("启用 AI 润色")
-              InfoPopoverButton(
-                "关闭后，语音听写将跳过大模型润色，直接输出语音识别结果（已开启豆包语义顺滑与二遍识别），实现松手即上屏。翻译和快速问答不受影响。",
-                title: "启用 AI 润色"
-              )
-            }
-          } control: {
-            Toggle("", isOn: $llmPolishEnabled)
-              .labelsHidden()
-              .toggleStyle(.switch)
-          }
-          Divider().padding(.leading, 16)
-          SettingsRow {
-            HStack(spacing: 5) {
-              Text("短句跳过润色")
-              InfoPopoverButton(
-                "字数不含标点和空格。短句直接输入转写原文，选“关闭”则全部润色。翻译和快速问答不受影响。",
-                title: "短句跳过润色"
-              )
-            }
-          } control: {
-            Picker("", selection: $polishThreshold) {
-              ForEach(polishThresholdOptions, id: \.self) { count in
-                Text(count == 0 ? "关闭" : "少于 \(count) 字").tag(count)
-              }
-            }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .fixedSize()
-            .disabled(!llmPolishEnabled)
-          }
-          .opacity(llmPolishEnabled ? 1 : 0.45)
-          Divider().padding(.leading, 16)
-          SettingsRow {
-            HStack(spacing: 5) {
-              Text("中英文自动加空格")
-              InfoPopoverButton(
-                "在紧邻的中文与英文/数字之间自动插入空格（例如“在GitHub上”→“在 GitHub 上”），本地零延迟处理，不会改动标点。",
-                title: "中英文自动加空格"
-              )
-            }
-          } control: {
-            Toggle("", isOn: $cjkSpacingEnabled)
-              .labelsHidden()
-              .toggleStyle(.switch)
-          }
-          Divider().padding(.leading, 16)
-          SettingsRow {
-            HStack(spacing: 5) {
-              Text("聊天/搜索框去尾句号")
-              InfoPopoverButton(
-                "在微信、飞书、Slack、Raycast、Spotlight 或任意应用的搜索框中，自动去掉单句末尾多余的“。”，多句段落及问号/感叹号不受影响。",
-                title: "聊天/搜索框去尾句号"
-              )
-            }
-          } control: {
-            Toggle("", isOn: $trimTrailingPeriod)
-              .labelsHidden()
-              .toggleStyle(.switch)
           }
         }
 
@@ -758,7 +672,7 @@ struct AISettingsView: View {
             }
           }
 
-          Text("听写技能和翻译使用当前启用的文本润色服务。双击列表项可修改 API Key 与模型名称。")
+          Text("听写模式和翻译默认使用当前启用的文本润色服务，也可在各模式中单独指定。双击列表项可修改 API Key 与模型名称。")
             .font(.caption)
             .foregroundStyle(.tertiary)
             .padding(.horizontal, 4)

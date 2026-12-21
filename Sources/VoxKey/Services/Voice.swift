@@ -168,6 +168,29 @@ private enum InsertionVerification {
     insertionLogger.info("Paste dispatched asynchronously for \(self.bundle, privacy: .public)")
     return .inserted
   }
+  func sendAutoKey(_ action: AutoSendAction) async {
+    guard action != .none else { return }
+    guard AXIsProcessTrusted(),
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled()
+    else { return }
+    // 等待前一步文本写入/粘贴稳定后再发送回车键。
+    try? await Task.sleep(for: .milliseconds(90))
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled(),
+      let source = CGEventSource(stateID: .privateState),
+      let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
+      let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false)
+    else { return }
+    if action == .commandEnter {
+      down.flags = .maskCommand
+      up.flags = .maskCommand
+    }
+    down.post(tap: .cgSessionEventTap)
+    up.post(tap: .cgSessionEventTap)
+    insertionLogger.info("Auto-send dispatched (\(action.rawValue, privacy: .public)) for \(self.bundle, privacy: .public)")
+  }
+
   private static func isSecure(_ element: AXUIElement) -> Bool {
     var role: CFTypeRef?
     AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &role)
@@ -278,6 +301,11 @@ private struct RecordingWaveform {
   var isError = false
   var isAskResult = false
   var hudExpanded = false
+  var activeMode: DictationMode?
+  var modeSwitchToast = ""
+  private var forcedModeID: UUID?
+  private var modeManuallyLocked = false
+  private var modeSwitchToastTask: Task<Void, Never>?
   private var held = false
   private var mic: Capture?
   private var job: Task<Void, Never>?
@@ -308,7 +336,7 @@ private struct RecordingWaveform {
       show()
     }
   }
-  func trigger(_ action: VoiceAction, held: Bool = false) {
+  func trigger(_ action: VoiceAction, held: Bool = false, forcedModeID: UUID? = nil) {
     let triggeredAt = CACurrentMediaTime()
     if let active {
       if active == action && !self.held { stop() } else { NSSound.beep() }
@@ -325,7 +353,7 @@ private struct RecordingWaveform {
     }
     destination = nil
     self.held = held
-    start(action, replay: false, triggeredAt: triggeredAt)
+    start(action, replay: false, triggeredAt: triggeredAt, forcedModeID: forcedModeID)
   }
   func release(_ action: VoiceAction) {
     if active == action && held { stop() }
@@ -376,8 +404,42 @@ private struct RecordingWaveform {
     isError = false
     isAskResult = false
     hudExpanded = false
+    activeMode = nil
+    modeSwitchToast = ""
+    forcedModeID = nil
+    modeManuallyLocked = false
+    modeSwitchToastTask?.cancel()
+    modeSwitchToastTask = nil
   }
-  func start(_ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime()) {
+  private func showModeToast(_ name: String) {
+    modeSwitchToastTask?.cancel()
+    modeSwitchToast = name
+    modeSwitchToastTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(1800))
+      guard let self, !Task.isCancelled else { return }
+      self.modeSwitchToast = ""
+    }
+  }
+  func selectMode(_ target: DictationMode) {
+    guard active == .dictation, recording || phase == .preparingMicrophone else { return }
+    activeMode = target
+    forcedModeID = target.id
+    modeManuallyLocked = true
+    if !target.effectiveLivePreview {
+      liveTranscript = ""
+    }
+    showModeToast(target.name.isEmpty ? "未命名模式" : target.name)
+  }
+  private func switchMode(optionNumber: Int) {
+    guard active == .dictation, recording || phase == .preparingMicrophone else { return }
+    let store = ModeStoreModel.load()
+    guard let target = store.mode(atOptionNumber: optionNumber) else { return }
+    selectMode(target)
+  }
+  func start(
+    _ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime(),
+    forcedModeID: UUID? = nil
+  ) {
     guard active == nil else { return }
     DictionaryAutoLearn.shared.finalizeActiveObservation()
     let id = UUID()
@@ -422,6 +484,9 @@ private struct RecordingWaveform {
     status = replay ? "正在处理…" : ""
     if replay { show() }
     let initialFrontApp = NSWorkspace.shared.frontmostApplication
+    let initialStore = ModeStoreModel.load()
+    self.forcedModeID = forcedModeID
+    self.modeManuallyLocked = forcedModeID != nil
     let capture = Capture()
     if !replay { mic = capture }
     job = Task {
@@ -433,10 +498,39 @@ private struct RecordingWaveform {
         history.busy.remove(recordID)
       }
       var textStart: Date?
+      var promptContext = PromptContextSnapshot(
+        clipboardText: (!replay && !demoMode && action == .dictation)
+          ? ContextCapture.captureClipboardText() : "",
+        vocabulary: UserDefaults.standard.stringArray(forKey: "words") ?? []
+      )
       do {
+        if action == .dictation {
+          let needsURLCheck =
+            forcedModeID == nil
+            && initialStore.modes.contains { !$0.isDefault && $0.enabled && !$0.urls.isEmpty }
+          let initialURL =
+            needsURLCheck
+            ? await ContextCapture.captureActiveBrowserURL(frontmostApp: initialFrontApp) : nil
+          let initialMode = initialStore.resolveInitial(
+            app: initialFrontApp?.bundleIdentifier ?? "",
+            url: initialURL,
+            forcedModeID: forcedModeID
+          )
+          activeMode = initialMode
+          if forcedModeID != nil || !initialMode.isDefault {
+            showModeToast(initialMode.name.isEmpty ? "未命名模式" : initialMode.name)
+          }
+        } else {
+          activeMode = nil
+        }
+
         if original.isEmpty {
           let services = try AIServiceStore.load()
-          guard let speechService = services.activeSpeechService,
+          let selectedSpeechService: SpeechService? =
+            (action == .dictation ? activeMode?.speechServiceID : nil)
+            .flatMap { id in services.speechServices.first { $0.id == id } }
+            ?? services.activeSpeechService
+          guard let speechService = selectedSpeechService,
             !speechService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
           else {
             throw VoxError("请先在模型服务中配置语音转写 API Key")
@@ -458,6 +552,10 @@ private struct RecordingWaveform {
             hotwords: words,
             includeWindowContext: shouldCaptureWindowContext
           )
+          let shouldCaptureSelectedText = !replay && !demoMode && action == .dictation
+          async let capturedSelectedText =
+            shouldCaptureSelectedText
+            ? ContextCapture.captureSelectedText(frontmostApp: initialFrontApp) : ""
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
           var keepAlive: Task<Void, Never>?
@@ -490,8 +588,13 @@ private struct RecordingWaveform {
                 SystemMuter.shared.muteIfNeeded()
               }
             }
-            if (action == .translate || (action == .dictation && DictationPolish.isEnabled)),
-              let textService = services.activeTextService
+            let warmTextService: TextModelService? =
+              (action == .dictation ? activeMode?.textServiceID : nil)
+              .flatMap { id in services.textServices.first { $0.id == id } }
+              ?? services.activeTextService
+            if (action == .translate
+              || (action == .dictation && (activeMode?.effectivePolishActive ?? true))),
+              let textService = warmTextService
             {
               DeepSeekTextProviderAdapter.warmUp(service: textService)
             }
@@ -543,19 +646,32 @@ private struct RecordingWaveform {
             }
           }
           let recognitionStarted = Date()
-          let speechContext = await capturedContext
+          var speechContext = await capturedContext
+          let selectedText = await capturedSelectedText
+          if action == .dictation {
+            speechContext.accuracyFirstOverride = activeMode?.speechLanguage.usesNonStreamMultilingual
+            promptContext.selectedText = selectedText
+            promptContext.screenText = speechContext.texts.joined(separator: "\n")
+          }
+          let allowLivePreview =
+            !replay && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
           let onPartial: @Sendable (String) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id, self.recording else { return }
+              if action == .dictation, let mode = self.activeMode, !mode.effectiveLivePreview {
+                self.liveTranscript = ""
+                return
+              }
               let replaced = DictionaryStore.shared.applyReplacements(to: partial)
-              self.liveTranscript = CJKSpacing.formatIfEnabled(replaced)
+              let useCJKSpacing = self.activeMode?.cjkSpacingEnabled ?? true
+              self.liveTranscript = useCJKSpacing ? CJKSpacing.apply(replaced) : replaced
             }
           }
           let text: String
           do {
             text = try await speechService.provider.makeAdapter().recognize(
               service: speechService, words: words, context: speechContext, audio: pipe.stream,
-              onPartialText: replay ? nil : onPartial)
+              onPartialText: allowLivePreview ? onPartial : nil)
           } catch {
             try Task.checkCancellation()
             // 网络提前断开或触发 45000081 时，继续接收完整本地音频直到松键。
@@ -610,24 +726,61 @@ private struct RecordingWaveform {
         }
         let rawOutputText: String
         let app = destination?.bundle ?? ""
-        let llmPolishDisabled = action == .dictation && !DictationPolish.isEnabled
-        let skipPolish = llmPolishDisabled || ShortDictation.shouldSkip(action, text: original)
-        let skill = skipPolish ? nil : Skills.load().resolve(app)
+        let modeStore = ModeStoreModel.load()
+        var workingOriginal = original
+        let resolvedMode: DictationMode
+        if action == .dictation {
+          if modeManuallyLocked, let locked = activeMode {
+            resolvedMode = modeStore.mode(id: locked.id) ?? locked
+          } else {
+            let needsURLCheck = modeStore.modes.contains {
+              !$0.isDefault && $0.enabled && !$0.urls.isEmpty
+            }
+            let activeURL =
+              needsURLCheck
+              ? await ContextCapture.captureActiveBrowserURL(
+                frontmostApp: NSWorkspace.shared.frontmostApplication)
+              : nil
+            var candidate = modeStore.resolveInitial(app: app, url: activeURL, forcedModeID: nil)
+            if let triggerMatch = modeStore.matchTriggerWord(in: original) {
+              candidate = triggerMatch.mode
+              workingOriginal = triggerMatch.stripped
+            }
+            resolvedMode = candidate
+          }
+          activeMode = resolvedMode
+        } else {
+          resolvedMode = modeStore.defaultMode
+        }
+
+        let promptLibrary = PromptLibraryModel.load()
+        let resolvedPromptItem =
+          action == .dictation && resolvedMode.llmPolishEnabled
+          ? resolvedMode.resolvedPrompt(in: promptLibrary) : nil
+        let llmPolishDisabled = action == .dictation && resolvedPromptItem == nil
+        let skipShort =
+          action == .dictation && !llmPolishDisabled
+          && !(resolvedPromptItem?.transformsExternalText ?? false)
+          && ShortDictation.shouldSkip(
+            action, text: workingOriginal, threshold: resolvedMode.shortDictationThreshold)
+        let shouldPolish = action == .dictation && !llmPolishDisabled && !skipShort
+        let modeDisplayName = resolvedMode.name.isEmpty ? "默认模式" : resolvedMode.name
+
         history.update(recordID) {
           $0.target = app.isEmpty ? nil : app
           $0.skill =
             action == .dictation
-            ? (llmPolishDisabled ? "直出（免润色）" : skill?.name)
+            ? (shouldPolish ? modeDisplayName : "\(modeDisplayName)（直出）")
             : action.title
-          $0.skipped = action == .dictation && skill == nil
+          $0.skipped = action == .dictation && !shouldPolish
         }
         if llmPolishDisabled {
-          performanceLogger.info("LLM polish disabled: outputting ASR transcript directly")
-        } else if skipPolish {
-          performanceLogger.info("Short dictation: skipped polishing")
+          performanceLogger.info("Mode LLM polish disabled (\(modeDisplayName, privacy: .public)): outputting ASR transcript directly")
+        } else if skipShort {
+          performanceLogger.info("Short dictation: skipped polishing in mode \(modeDisplayName, privacy: .public)")
         }
-        if action == .dictation && skill == nil {
-          rawOutputText = original
+        if action == .dictation && !shouldPolish {
+          rawOutputText = workingOriginal
         } else if action == .ask {
           let services = try AIServiceStore.load()
           guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
@@ -654,7 +807,11 @@ private struct RecordingWaveform {
           )
         } else {
           let services = try AIServiceStore.load()
-          guard let textService = services.activeTextService,
+          let selectedTextService: TextModelService? =
+            (action == .dictation ? resolvedMode.textServiceID : nil)
+            .flatMap { id in services.textServices.first { $0.id == id } }
+            ?? services.activeTextService
+          guard let textService = selectedTextService,
             !textService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
           else {
             throw VoxError("请先在模型服务中配置文本处理 API Key")
@@ -662,13 +819,18 @@ private struct RecordingWaveform {
           phase = .processing
           status =
             textService.name + " · "
-            + (action == .dictation ? skill?.name ?? "听写" : action.title) + "…"
+            + (action == .dictation ? modeDisplayName : action.title) + "…"
           try Task.checkCancellation()
           history.update(recordID) { $0.textModel = textService.model }
           let textProcessingStarted = Date()
           textStart = textProcessingStarted
           rawOutputText = try await action.process(
-            original, promptText: skill?.prompt, service: textService)
+            workingOriginal,
+            promptText: action == .dictation ? resolvedPromptItem?.trimmedContent : nil,
+            service: textService,
+            promptItem: action == .dictation ? resolvedPromptItem : nil,
+            promptContext: action == .dictation ? promptContext : nil
+          )
           let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
           try Task.checkCancellation()
           history.update(recordID) { $0.textTime = textProcessingElapsed }
@@ -679,9 +841,10 @@ private struct RecordingWaveform {
         let text: String
         if action == .dictation {
           let replaced = DictionaryStore.shared.applyReplacements(to: rawOutputText)
-          let spaced = CJKSpacing.formatIfEnabled(replaced)
+          let spaced = resolvedMode.cjkSpacingEnabled ? CJKSpacing.apply(replaced) : replaced
           text = TrailingPunctuationTrimmer.trimIfNeeded(
-            spaced, bundle: app, isSearchField: destination?.isSearchField == true)
+            spaced, bundle: app, isSearchField: destination?.isSearchField == true,
+            enabled: resolvedMode.trimTrailingPeriod)
           history.update(recordID) { $0.output = text }
         } else {
           text = rawOutputText
@@ -697,11 +860,14 @@ private struct RecordingWaveform {
         let readyMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
         performanceLogger.info("Result ready after stop in \(readyMS) ms")
         result = text
-        if action == .dictation && skill == nil { history.update(recordID) { $0.output = text } }
+        if action == .dictation && !shouldPolish { history.update(recordID) { $0.output = text } }
         let insertStart = Date()
         let insertion: TextInsertionOutcome =
           action == .ask ? .unavailable : await destination?.insert(text) ?? .unavailable
         guard generation == id else { return }
+        if insertion == .inserted && action == .dictation && resolvedMode.autoSend != .none {
+          await destination?.sendAutoKey(resolvedMode.autoSend)
+        }
         let elapsed = Date().timeIntervalSince(processingStarted)
         history.update(recordID) {
           $0.total = elapsed
@@ -745,7 +911,7 @@ private struct RecordingWaveform {
             status =
               insertion == .unconfirmed
               ? "未能确认内容已上屏，可先复制"
-              : (skill.map { "已应用" + $0.name } ?? "识别原文") + "，可点击复制"
+              : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文") + "，可点击复制"
           }
           show()
         }
@@ -774,20 +940,46 @@ private struct RecordingWaveform {
       }
     }
   }
+  private static let optionDigitKeyCodes: [UInt16: Int] = [
+    18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
+  ]
+
+  private func optionNumber(from event: NSEvent) -> Int? {
+    let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
+    guard flags == .option else { return nil }
+    return Self.optionDigitKeyCodes[event.keyCode]
+  }
+
   private func monitorEscape() {
     clearEscapeMonitors()
     localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard event.keyCode == 53, self?.active != nil else { return event }
-      self?.cancel()
-      return nil
+      guard let self, self.active != nil else { return event }
+      if event.keyCode == 53 {
+        self.cancel()
+        return nil
+      }
+      if let number = self.optionNumber(from: event) {
+        self.switchMode(optionNumber: number)
+        return nil
+      }
+      return event
     }
-    // HUD 是非激活面板，录音时键盘焦点仍留在目标应用，因此也需要监听其他应用的 Esc。
+    // HUD 是非激活面板，录音时键盘焦点仍留在目标应用，因此也需要监听其他应用的 Esc 与 Option + 1–9。
     globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) {
       [weak self] event in
-      guard event.keyCode == 53 else { return }
-      Task { @MainActor [weak self] in
-        guard let self, self.active != nil else { return }
-        self.cancel()
+      if event.keyCode == 53 {
+        Task { @MainActor [weak self] in
+          guard let self, self.active != nil else { return }
+          self.cancel()
+        }
+        return
+      }
+      let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
+      if flags == .option, let number = Self.optionDigitKeyCodes[event.keyCode] {
+        Task { @MainActor [weak self] in
+          guard let self, self.active == .dictation else { return }
+          self.switchMode(optionNumber: number)
+        }
       }
     }
   }
@@ -851,6 +1043,16 @@ private struct RecordingWaveform {
   }
 }
 
+@MainActor
+private final class ModeMenuHandler: NSObject {
+  static let shared = ModeMenuHandler()
+
+  @objc func selectItem(_ sender: NSMenuItem) {
+    guard let mode = sender.representedObject as? DictationMode else { return }
+    Voice.shared.selectMode(mode)
+  }
+}
+
 struct VoiceHUD: View {
   let voice: Voice
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -888,7 +1090,25 @@ struct VoiceHUD: View {
   }
 
   var body: some View {
-    ZStack {
+    VStack(spacing: 8) {
+      if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
+        HStack(spacing: 5) {
+          Image(systemName: voice.activeMode?.symbol ?? "sparkles")
+            .font(.system(size: 10, weight: .semibold))
+          Text(voice.modeSwitchToast)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.86), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      }
+
+      ZStack {
       RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         .fill(isExpanded ? Color(white: 0.08) : Color.black)
         .shadow(
@@ -964,6 +1184,7 @@ struct VoiceHUD: View {
     .frame(width: currentWidth)
     .frame(minHeight: capsuleHeight)
     .fixedSize(horizontal: true, vertical: true)
+    }
     .padding(isExpanded ? 20 : (isLivePreviewExpanded ? 12 : 6))
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     .animation(
@@ -974,6 +1195,7 @@ struct VoiceHUD: View {
       reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.84),
       value: isLivePreviewExpanded
     )
+    .animation(.easeOut(duration: 0.18), value: voice.modeSwitchToast)
     .onExitCommand { voice.cancel() }
   }
 
@@ -981,7 +1203,7 @@ struct VoiceHUD: View {
   private var compactContent: some View {
     if voice.phase == .recording {
       HStack(spacing: 0) {
-        control("xmark", label: "取消", prominent: false) { voice.cancel() }
+        stopCancelButton
         Spacer(minLength: 0)
         HStack(spacing: isLivePreviewExpanded ? 2.5 : 2) {
           ForEach(voice.levels.indices, id: \.self) { i in
@@ -998,7 +1220,7 @@ struct VoiceHUD: View {
           )
           .accessibilityLabel("正在录音")
         Spacer(minLength: 0)
-        control("checkmark", label: "完成录音", prominent: true) { voice.stop() }
+        modeIndicatorButton
       }.padding(.horizontal, isLivePreviewExpanded ? 14 : 8)
     } else {
       TimelineView(
@@ -1197,6 +1419,94 @@ struct VoiceHUD: View {
           .accessibilityHidden(true)
         }
       }
+  }
+
+  private var stopCancelButton: some View {
+    Button {
+      voice.cancel()
+    } label: {
+      ZStack {
+        Circle()
+          .fill(Color(red: 0.92, green: 0.24, blue: 0.22))
+          .frame(width: 22, height: 22)
+        RoundedRectangle(cornerRadius: 2, style: .continuous)
+          .fill(.white)
+          .frame(width: 7.5, height: 7.5)
+      }
+      .frame(width: 26, height: 26)
+      .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .help("取消录音 (Esc)")
+    .accessibilityLabel("取消录音")
+  }
+
+  @ViewBuilder
+  private var modeIndicatorButton: some View {
+    switch voice.active {
+    case .dictation:
+      let modes = ModeStoreModel.load().modes
+      let current = voice.activeMode ?? modes.first
+      let symbol = current?.symbol ?? "waveform"
+      let modeName = (current?.name.isEmpty == false ? current?.name : nil) ?? "默认模式"
+
+      Button {
+        presentModeMenu(modes: modes, currentID: current?.id)
+      } label: {
+        modeBadge(symbol: symbol)
+      }
+      .buttonStyle(.plain)
+      .help("\(modeName)（点击切换模式，或按 Option + 1–9）")
+      .accessibilityLabel("当前模式：\(modeName)")
+
+    case .ask:
+      modeBadge(symbol: "questionmark.bubble")
+        .help("快速问答")
+        .accessibilityLabel("快速问答")
+
+    case .translate:
+      modeBadge(symbol: "translate")
+        .help("翻译为英文")
+        .accessibilityLabel("翻译为英文")
+
+    case nil:
+      Color.clear.frame(width: 26, height: 26)
+    }
+  }
+
+  private func modeBadge(symbol: String) -> some View {
+    ZStack {
+      Circle()
+        .fill(Color(red: 0.18, green: 0.78, blue: 0.44))
+        .frame(width: 22, height: 22)
+      Image(systemName: symbol)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.white)
+    }
+    .frame(width: 26, height: 26)
+    .contentShape(Circle())
+  }
+
+  private func presentModeMenu(modes: [DictationMode], currentID: UUID?) {
+    let menu = NSMenu()
+    for (index, item) in modes.enumerated() {
+      let name = item.name.isEmpty ? "未命名模式" : item.name
+      let suffix = index < 9 ? "  ⌥\(index + 1)" : ""
+      let menuItem = NSMenuItem(
+        title: name + suffix,
+        action: #selector(ModeMenuHandler.selectItem(_:)),
+        keyEquivalent: ""
+      )
+      menuItem.target = ModeMenuHandler.shared
+      menuItem.representedObject = item
+      menuItem.state = item.id == currentID ? .on : .off
+      if let img = NSImage(systemSymbolName: item.symbol, accessibilityDescription: name) {
+        img.isTemplate = true
+        menuItem.image = img
+      }
+      menu.addItem(menuItem)
+    }
+    menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
   }
 
   private func control(
