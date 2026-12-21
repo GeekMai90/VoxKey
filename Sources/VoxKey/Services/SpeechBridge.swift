@@ -43,7 +43,7 @@ extension SpeechRecognitionProviderAdapter {
     context: SpeechContext,
     audio: AsyncStream<Data>,
     warmup: (any SpeechWarmupHandle)? = nil,
-    onPartialText: (@Sendable (String) -> Void)?
+    onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
   ) async throws -> String {
     try await recognize(
       config: service.toConfig(),
@@ -51,7 +51,7 @@ extension SpeechRecognitionProviderAdapter {
       context: context,
       audio: audio,
       warmup: warmup,
-      onPartialText: onPartialText
+      onPartial: onPartial
     )
   }
 
@@ -64,7 +64,7 @@ extension SpeechRecognitionProviderAdapter {
       context: SpeechContext(hotwords: words),
       audio: audio,
       warmup: nil,
-      onPartialText: nil
+      onPartial: nil
     )
   }
 }

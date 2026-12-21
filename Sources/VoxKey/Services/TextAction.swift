@@ -178,6 +178,8 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
 }
 
 protocol TextProcessingProviderAdapter: Sendable {
+  func warmUp(service: TextModelService)
+  func listModels(service: TextModelService) async throws -> [String]
   func validate(service: TextModelService) async throws -> String
   func complete(
     service: TextModelService, systemPrompt: String, userText: String,
@@ -186,6 +188,9 @@ protocol TextProcessingProviderAdapter: Sendable {
 }
 
 extension TextProcessingProviderAdapter {
+  func warmUp(service: TextModelService) {}
+  func listModels(service: TextModelService) async throws -> [String] { [] }
+
   func complete(service: TextModelService, systemPrompt: String, userText: String) async throws
     -> String
   {
@@ -194,9 +199,26 @@ extension TextProcessingProviderAdapter {
   }
 }
 
-struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
-  private static let baseURL = URL(string: "https://api.deepseek.com/")!
-  private static let session = URLSession(configuration: .ephemeral)
+typealias DeepSeekTextProviderAdapter = OpenAICompatibleTextProviderAdapter
+
+struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
+  /// 国内直连服务（DeepSeek、火山方舟、本地端点）绕过本地 HTTP 代理，减少一跳开销并提升长连接稳定性。
+  private static let directSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    return URLSession(configuration: config)
+  }()
+  /// 通用 OpenAI 兼容远端服务沿用系统代理（兼容 Groq / OpenAI / OpenRouter 等海外端点）。
+  private static let proxiedSession = URLSession(configuration: .ephemeral)
+
+  private static func session(for service: TextModelService) -> URLSession {
+    switch service.provider {
+    case .deepSeek, .doubaoArk:
+      return directSession
+    case .openAICompatible:
+      return service.isLocalEndpoint ? directSession : proxiedSession
+    }
+  }
 
   private struct Message: Encodable {
     let role: String
@@ -215,13 +237,15 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
     let model: String
     let messages: [Message]
     let stream = false
-    let thinking = Thinking()
+    let thinking: Thinking?
+    let serviceTier: String?
     let temperature: Double
     let maxTokens: Int
     let responseFormat: ResponseFormat?
 
     enum CodingKeys: String, CodingKey {
       case model, messages, stream, thinking, temperature
+      case serviceTier = "service_tier"
       case maxTokens = "max_tokens"
       case responseFormat = "response_format"
     }
@@ -238,27 +262,177 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
   }
 
   private struct ErrorResponse: Decodable {
-    struct Detail: Decodable { let message: String? }
+    struct Detail: Decodable {
+      let code: String?
+      let message: String?
+    }
     let error: Detail?
   }
 
-  /// 录音开始时提前预热 DeepSeek 的 TLS / HTTP2 连接，松手后进入润色阶段直接复用热连接。
-  static func warmUp(service: TextModelService) {
+  private static func cleanErrorDetail(_ raw: String?) -> String? {
+    guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+      return nil
+    }
+    if let range = text.range(of: "Request id:", options: .caseInsensitive) {
+      text = String(text[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if text.hasSuffix(".") {
+      text.removeLast()
+    }
+    return text.isEmpty ? nil : text
+  }
+
+  private static func friendlyHTTPError(
+    statusCode: Int,
+    providerName: String,
+    model: String?,
+    data: Data
+  ) -> VoxError {
+    let decoded = try? JSONDecoder().decode(ErrorResponse.self, from: data).error
+    let codeLower = (decoded?.code ?? "").lowercased()
+    let rawMessage = decoded?.message ?? ""
+    let msgLower = rawMessage.lowercased()
+    let cleanedDetail = cleanErrorDetail(rawMessage)
+    let modelLabel = (model?.isEmpty == false) ? "「\(model!)」" : "所选模型"
+
+    if msgLower.contains("has not activated the model")
+      || msgLower.contains("activate the model service")
+      || codeLower.contains("modelnotopen")
+    {
+      return VoxError("账号尚未开通模型\(modelLabel)，请前往\(providerName)控制台「开通管理」中开通后再试")
+    }
+
+    if msgLower.contains("insufficient") || msgLower.contains("quota")
+      || msgLower.contains("balance") || msgLower.contains("overdue") || statusCode == 402
+    {
+      return VoxError("\(providerName) 账户余额不足或额度已用完，请前往控制台检查后再试")
+    }
+
+    if statusCode == 404
+      || codeLower.contains("invalidendpointormodel")
+      || msgLower.contains("does not exist")
+      || msgLower.contains("model not found")
+    {
+      return VoxError("找不到模型\(modelLabel)或无权访问，请检查模型名称是否正确（或点「获取模型」重新选择）")
+    }
+
+    switch statusCode {
+    case 401:
+      return VoxError("\(providerName) API Key 无效或已失效，请检查密钥是否正确")
+    case 403:
+      return VoxError(
+        "\(providerName) 没有调用权限（403）" + (cleanedDetail.map { "：\($0)" } ?? "")
+      )
+    case 429:
+      return VoxError("\(providerName) 请求过于频繁或触发限流，请稍后再试")
+    default:
+      return VoxError(
+        "\(providerName) 请求失败（\(statusCode)）" + (cleanedDetail.map { "：\($0)" } ?? "")
+      )
+    }
+  }
+
+  private struct ModelsResponse: Decodable {
+    struct Item: Decodable {
+      let id: String
+      let domain: String?
+    }
+    let data: [Item]?
+  }
+
+  private static func isTextModelCandidate(id: String, domain: String?) -> Bool {
+    if let domain, !domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      let d = domain.lowercased()
+      if d.contains("image") || d.contains("video") || d.contains("3d") || d.contains("audio")
+        || d.contains("embed") || d.contains("asr") || d.contains("tts") || d.contains("rerank")
+      {
+        return false
+      }
+      return true
+    }
+    let lower = id.lowercased()
+    let excludedKeywords = [
+      "embedding", "rerank", "whisper", "tts", "asr", "dall-e", "seedream", "seedance", "wanx",
+      "vision-only", "moderation",
+    ]
+    return !excludedKeywords.contains { lower.contains($0) }
+  }
+
+  func listModels(service: TextModelService) async throws -> [String] {
+    let providerName = service.provider.title
     let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !key.isEmpty else { return }
-    var request = URLRequest(
-      url: baseURL.appending(path: "models"),
-      timeoutInterval: 10
-    )
+    if service.requiresAPIKey && key.isEmpty {
+      throw VoxError("请先填写 \(providerName) API Key")
+    }
+    let url = try Self.endpointURL(for: service, suffix: "models")
+    var request = URLRequest(url: url, timeoutInterval: 20)
+    request.httpMethod = "GET"
+    if !key.isEmpty {
+      request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    }
+    try Task.checkCancellation()
+    let (data, response) = try await Self.session(for: service).data(for: request)
+    try Task.checkCancellation()
+    guard let http = response as? HTTPURLResponse else {
+      throw VoxError("\(providerName) 返回了无效响应")
+    }
+    guard (200..<300).contains(http.statusCode) else {
+      throw Self.friendlyHTTPError(
+        statusCode: http.statusCode,
+        providerName: providerName,
+        model: nil,
+        data: data
+      )
+    }
+    let decoded = try JSONDecoder().decode(ModelsResponse.self, from: data)
+    var seen = Set<String>()
+    var models: [String] = []
+    for item in decoded.data ?? [] {
+      let trimmed = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty,
+        Self.isTextModelCandidate(id: trimmed, domain: item.domain),
+        seen.insert(trimmed).inserted
+      else { continue }
+      models.append(trimmed)
+    }
+    guard !models.isEmpty else {
+      throw VoxError("未获取到可用的文本模型，可手动填写模型 ID 或推理接入点")
+    }
+    return models
+  }
+
+  private static func endpointURL(for service: TextModelService, suffix: String) throws -> URL {
+    guard let base = service.resolvedBaseURL else {
+      throw VoxError("请填写有效的 \(service.provider.title) 接口地址（需以 http:// 或 https:// 开头）")
+    }
+    let trimmedPath = base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    if suffix == "chat/completions", trimmedPath.lowercased().hasSuffix("/chat/completions") {
+      return base
+    }
+    guard let url = URL(string: "\(trimmedPath)/\(suffix)") else {
+      throw VoxError("无法构造 \(service.provider.title) 请求地址")
+    }
+    return url
+  }
+
+  /// 录音开始时提前预热文本服务商的 TLS / HTTP2 连接，松手后进入润色阶段直接复用热连接。
+  func warmUp(service: TextModelService) {
+    guard !service.isLocalEndpoint else { return }
+    let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    if service.requiresAPIKey && key.isEmpty { return }
+    guard let url = try? Self.endpointURL(for: service, suffix: "models") else { return }
+    var request = URLRequest(url: url, timeoutInterval: 10)
     request.httpMethod = "HEAD"
-    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-    session.dataTask(with: request).resume()
+    if !key.isEmpty {
+      request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    }
+    Self.session(for: service).dataTask(with: request).resume()
   }
 
   func validate(service: TextModelService) async throws -> String {
     let result = try await complete(
       service: service, systemPrompt: "你是连接测试助手。", userText: "只回复 OK。")
-    guard !result.isEmpty else { throw VoxError("DeepSeek 没有返回测试结果") }
+    guard !result.isEmpty else { throw VoxError("\(service.provider.title) 没有返回测试结果") }
     return "连接成功 · \(service.model)"
   }
 
@@ -266,10 +440,15 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
     service: TextModelService, systemPrompt: String, userText: String,
     options: TextCompletionOptions
   ) async throws -> String {
+    let providerName = service.provider.title
     let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !key.isEmpty else { throw VoxError("请先在模型服务中保存 DeepSeek API Key") }
+    if service.requiresAPIKey && key.isEmpty {
+      throw VoxError("请先在模型服务中保存 \(providerName) API Key")
+    }
     let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !model.isEmpty else { throw VoxError("请填写 DeepSeek 模型名称") }
+    guard !model.isEmpty else { throw VoxError("请填写 \(providerName) 模型名称") }
+
+    let url = try Self.endpointURL(for: service, suffix: "chat/completions")
 
     var messages: [Message] = [Message(role: "system", content: systemPrompt)]
     for example in options.examples {
@@ -278,40 +457,63 @@ struct DeepSeekTextProviderAdapter: TextProcessingProviderAdapter {
     }
     messages.append(Message(role: "user", content: userText))
 
-    var request = URLRequest(
-      url: Self.baseURL.appending(path: "chat/completions"), timeoutInterval: 90)
-    request.httpMethod = "POST"
-    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONEncoder().encode(
-      Request(
-        model: model,
-        messages: messages,
-        temperature: options.temperature,
-        maxTokens: options.maxTokens,
-        responseFormat: options.jsonObject ? ResponseFormat(type: "json_object") : nil))
-
-    try Task.checkCancellation()
-    let (data, response) = try await Self.session.data(for: request)
-    try Task.checkCancellation()
-    guard let http = response as? HTTPURLResponse else {
-      throw VoxError("DeepSeek 返回了无效响应")
-    }
-    guard (200..<300).contains(http.statusCode) else {
-      let detail = (try? JSONDecoder().decode(ErrorResponse.self, from: data).error?.message)
-      switch http.statusCode {
-      case 401, 403: throw VoxError("DeepSeek API Key 无效或没有调用权限（\(http.statusCode)）")
-      case 402: throw VoxError("DeepSeek 账户额度不足（402）")
-      case 429: throw VoxError("DeepSeek 请求过多，请稍后重试（429）")
-      default:
-        throw VoxError("DeepSeek 请求失败（\(http.statusCode)）" + (detail.map { "：\($0)" } ?? ""))
+    func sendRequest(useJSONObject: Bool, useDisabledThinking: Bool, useFastTier: Bool) async throws
+      -> (Data, HTTPURLResponse)
+    {
+      var request = URLRequest(url: url, timeoutInterval: 90)
+      request.httpMethod = "POST"
+      if !key.isEmpty {
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
       }
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = try JSONEncoder().encode(
+        Request(
+          model: model,
+          messages: messages,
+          thinking: useDisabledThinking ? Thinking() : nil,
+          serviceTier: useFastTier ? "fast" : nil,
+          temperature: options.temperature,
+          maxTokens: options.maxTokens,
+          responseFormat: useJSONObject ? ResponseFormat(type: "json_object") : nil))
+
+      try Task.checkCancellation()
+      let (data, response) = try await Self.session(for: service).data(for: request)
+      try Task.checkCancellation()
+      guard let http = response as? HTTPURLResponse else {
+        throw VoxError("\(providerName) 返回了无效响应")
+      }
+      return (data, http)
+    }
+
+    let initialThinking = service.provider.sendsDisabledThinking
+    let initialFastTier = service.provider == .doubaoArk && service.enableFastTier
+    var (data, http) = try await sendRequest(
+      useJSONObject: options.jsonObject,
+      useDisabledThinking: initialThinking,
+      useFastTier: initialFastTier
+    )
+    // 部分模型不支持 thinking、service_tier=fast 或 response_format=json_object，遇到 400 自动降级重试。
+    if http.statusCode == 400 && (options.jsonObject || initialThinking || initialFastTier) {
+      (data, http) = try await sendRequest(
+        useJSONObject: false,
+        useDisabledThinking: false,
+        useFastTier: false
+      )
+    }
+
+    guard (200..<300).contains(http.statusCode) else {
+      throw Self.friendlyHTTPError(
+        statusCode: http.statusCode,
+        providerName: providerName,
+        model: model,
+        data: data
+      )
     }
     let decoded = try JSONDecoder().decode(Response.self, from: data)
     guard
       let result = decoded.choices.first?.message.content?.trimmingCharacters(
         in: .whitespacesAndNewlines), !result.isEmpty
-    else { throw VoxError("DeepSeek 没有返回文本") }
+    else { throw VoxError("\(providerName) 没有返回文本") }
     return result
   }
 }

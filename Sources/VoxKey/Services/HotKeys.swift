@@ -463,6 +463,10 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
 
       let isCapturingCurrentAction =
         voice.active == action && (voice.recording || voice.phase == .preparingMicrophone)
+      // 免提录音期间（如 Fn+空格 启动快速问答、Fn+Shift 启动翻译），轻按主听写键（如 Fn）也可直接结束并开始处理。
+      let canPrimaryStopHandsFree =
+        slot == .primaryDictation && voice.active != nil && isHandsFree
+        && (voice.recording || voice.phase == .preparingMicrophone)
 
       switch triggerMode {
       case .toggle:
@@ -475,7 +479,7 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
           activePressStartTime = nil
           isHandsFree = true
           voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
-        } else if isCapturingCurrentAction {
+        } else if isCapturingCurrentAction || canPrimaryStopHandsFree {
           resetGestureState()
           voice.stop()
         } else {
@@ -483,7 +487,10 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
         }
 
       case .hold:
-        if voice.active == nil {
+        if canPrimaryStopHandsFree {
+          resetGestureState()
+          voice.stop()
+        } else if voice.active == nil {
           activeSlot = slot
           activePressStartTime = now
           isHandsFree = false
@@ -493,7 +500,7 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
         }
 
       case .hybrid:
-        if isCapturingCurrentAction && isHandsFree {
+        if (isCapturingCurrentAction && isHandsFree) || canPrimaryStopHandsFree {
           resetGestureState()
           voice.stop()
         } else if voice.active == nil {
@@ -506,7 +513,7 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
         }
 
       case .doubleTap:
-        if isCapturingCurrentAction {
+        if isCapturingCurrentAction || canPrimaryStopHandsFree {
           doubleTapLastRelease.removeValue(forKey: slot)
           doubleTapSecondPressSlots.remove(slot)
           resetGestureState()
@@ -531,6 +538,9 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
 
       let isCapturingCurrentAction =
         voice.active == action && (voice.recording || voice.phase == .preparingMicrophone)
+      let canPrimaryStopHandsFree =
+        slot == .primaryDictation && voice.active != nil && isHandsFree
+        && (voice.recording || voice.phase == .preparingMicrophone)
 
       switch triggerMode {
       case .toggle:
@@ -540,7 +550,7 @@ enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
           if voice.active == nil {
             isHandsFree = true
             voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
-          } else if isCapturingCurrentAction {
+          } else if isCapturingCurrentAction || canPrimaryStopHandsFree {
             resetGestureState()
             voice.stop()
           } else {

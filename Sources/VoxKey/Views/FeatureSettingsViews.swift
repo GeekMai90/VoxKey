@@ -117,7 +117,7 @@ struct SettingsRow<Label: View, Control: View>: View {
 
 struct SettingsView: View {
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
-  @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
+  @State private var systemAudioMode = SystemMuter.mode
   @AppStorage(InsertionFallbackCopy.enabledKey) private var autoCopyOnInsertionFailure = true
   private var audioDevices: AudioDeviceManager { AudioDeviceManager.shared }
   @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
@@ -318,16 +318,24 @@ struct SettingsView: View {
           Divider().padding(.leading, 16)
           SettingsRow {
             HStack(spacing: 5) {
-              Text("录音时静音系统音频")
+              Text("录音时系统音频")
               InfoPopoverButton(
-                "开始听写时临时静音电脑外放（如音乐或视频），避免背景人声干扰识别，结束时自动恢复原状态。",
-                title: "录音时静音系统音频"
+                "开始听写时自动处理电脑外放或耳机音量，结束时恢复。\n• 压低音量：平滑降至原音量的 15%，适合听音乐、开会和佩戴蓝牙耳机；\n• 完全静音：彻底静音外放（蓝牙耳机不支持硬静音时自动降至 0），适合外放人声视频场景。",
+                title: "录音时系统音频"
               )
             }
           } control: {
-            Toggle("", isOn: $muteSystemAudio)
-              .labelsHidden()
-              .toggleStyle(.switch)
+            Picker("", selection: $systemAudioMode) {
+              ForEach(SystemAudioControlMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .onChange(of: systemAudioMode) { _, newValue in
+              SystemMuter.mode = newValue
+            }
           }
           Divider().padding(.leading, 16)
           SettingsRow {
@@ -650,9 +658,7 @@ struct AISettingsView: View {
           serviceListCard {
             ForEach(Array(settings.textServices.enumerated()), id: \.element.id) { index, service in
               let isSelected = settings.selectedTextServiceID == service.id
-              let isConfigured =
-                !service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !service.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              let isConfigured = service.isConfigured
 
               ServiceListRow(
                 iconAssetName: service.provider.iconAssetName,
@@ -682,6 +688,11 @@ struct AISettingsView: View {
                 }
                 Button("配置服务…") {
                   editingTarget = .text(service.id)
+                }
+                Button("复制服务") {
+                  if let copy = settings.duplicateTextService(id: service.id) {
+                    editingTarget = .text(copy.id)
+                  }
                 }
                 if settings.textServices.count > 1 {
                   Divider()
@@ -964,11 +975,17 @@ private struct ProviderIconBadge: View {
     ZStack {
       RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
         .fill(Color(nsColor: .textBackgroundColor))
-      Image(assetName)
-        .resizable()
-        .interpolation(.high)
-        .scaledToFit()
-        .padding(size * 0.17)
+      if assetName.hasPrefix("sf:") {
+        Image(systemName: String(assetName.dropFirst(3)))
+          .font(.system(size: size * 0.44, weight: .medium))
+          .foregroundStyle(.secondary)
+      } else {
+        Image(assetName)
+          .resizable()
+          .interpolation(.high)
+          .scaledToFit()
+          .padding(size * 0.17)
+      }
     }
     .frame(width: size, height: size)
     .overlay(
@@ -1192,11 +1209,38 @@ private struct TextServiceConfigSheet: View {
 
   @State private var isValidating = false
   @State private var validationMessage: String?
+  @State private var isFetchingModels = false
+  @State private var fetchedModels: [String] = []
+  @State private var showingModelPicker = false
+  @State private var modelFilter = ""
+  @State private var hoveredModelID: String?
 
   private var canValidate: Bool {
-    !isValidating
-      && !service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && !service.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !isValidating && service.isConfigured
+  }
+
+  private var canFetchModels: Bool {
+    !isFetchingModels
+      && service.resolvedBaseURL != nil
+      && (!service.requiresAPIKey
+        || !service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+  }
+
+  private var filteredModels: [String] {
+    let query = modelFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !query.isEmpty else { return fetchedModels }
+    return fetchedModels.filter { $0.lowercased().contains(query) }
+  }
+
+  private var footerHelpText: String {
+    switch service.provider {
+    case .deepSeek:
+      "听写技能和翻译使用这里选定的服务。模型默认为 deepseek-flash，可点击「获取模型」选择或手动填写。连接验证会发送一条简短请求并消耗少量额度。"
+    case .doubaoArk:
+      "支持火山方舟托管的所有文本大模型（豆包、DeepSeek、Kimi、GLM 等）。填写火山方舟控制台（API Key 管理）创建的密钥后，点击「获取模型」即可选择，也可手动填写模型 ID 或推理接入点（ep-…）。"
+    case .openAICompatible:
+      "支持任意 OpenAI 兼容服务（如 Ollama、LM Studio、Groq、硅基流动、通义千问等）。填写 http://127.0.0.1 或 localhost 本地地址时，API Key 可留空。"
+    }
   }
 
   var body: some View {
@@ -1206,9 +1250,12 @@ private struct TextServiceConfigSheet: View {
         VStack(alignment: .leading, spacing: 2) {
           Text(service.name.isEmpty ? service.provider.title : service.name)
             .font(.headline)
-          Text("文本润色 · \(service.provider.title)")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+          HStack(spacing: 5) {
+            Text("文本润色 · \(service.provider.title)")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+            InfoPopoverButton(footerHelpText, title: "\(service.provider.title) 配置说明")
+          }
         }
         Spacer(minLength: 0)
       }
@@ -1222,27 +1269,110 @@ private struct TextServiceConfigSheet: View {
         Section {
           TextField("服务名称", text: $service.name)
           LabeledContent("服务商", value: service.provider.title)
-          SecureField("API Key", text: $service.apiKey)
-            .textContentType(.password)
-          TextField("模型名称", text: $service.model)
-            .autocorrectionDisabled()
-        } footer: {
-          Text("听写技能和翻译使用这里选定的服务。模型默认为 deepseek-flash，可按服务商提供的模型名称修改。连接验证会发送一条简短请求并消耗少量额度。")
-        }
-
-        if let validationMessage {
-          Section {
-            Label(
-              validationMessage,
-              systemImage: validationMessage.hasPrefix("连接成功")
-                ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+          if service.provider.showsBaseURLField {
+            TextField(
+              "接口地址 (Base URL)",
+              text: $service.baseURL,
+              prompt: Text(
+                service.provider == .doubaoArk
+                  ? service.provider.defaultBaseURL
+                  : "例如 http://127.0.0.1:11434/v1"
+              )
             )
-            .foregroundStyle(validationMessage.hasPrefix("连接成功") ? .green : .orange)
-            .font(.callout)
+            .autocorrectionDisabled()
+          }
+          SecureField(
+            service.requiresAPIKey ? "API Key" : "API Key（本地可留空）",
+            text: $service.apiKey
+          )
+          .textContentType(.password)
+          HStack(spacing: 8) {
+            TextField(
+              "模型名称",
+              text: $service.model,
+              prompt: Text(
+                service.provider == .openAICompatible
+                  ? "例如 qwen2.5:7b"
+                  : service.provider.defaultModel
+              )
+            )
+            .autocorrectionDisabled()
+
+            Button {
+              if fetchedModels.isEmpty {
+                Task { await fetchModels(openPopoverOnSuccess: true) }
+              } else {
+                showingModelPicker.toggle()
+              }
+            } label: {
+              if isFetchingModels {
+                ProgressView().controlSize(.small)
+              } else if fetchedModels.isEmpty {
+                Text("获取模型")
+              } else {
+                HStack(spacing: 4) {
+                  Text("选择")
+                  Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                }
+              }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!canFetchModels)
+            .popover(isPresented: $showingModelPicker, arrowEdge: .bottom) {
+              modelPickerPopover
+            }
+          }
+          if service.provider == .doubaoArk {
+            Toggle(isOn: $service.enableFastTier) {
+              HStack(spacing: 5) {
+                Text("低延迟模式")
+                InfoPopoverButton(
+                  "请求时附加 service_tier=fast，可明显加快长句润色出字速率。按量单价约为常规模式的 2 倍；不支持该模式的模型或触发限流时会自动降级为常规模式。",
+                  title: "低延迟模式（service_tier=fast）"
+                )
+              }
+            }
           }
         }
       }
       .formStyle(.grouped)
+
+      if let validationMessage {
+        let isSuccess = validationMessage.hasPrefix("连接成功")
+        VStack(alignment: .leading, spacing: 6) {
+          Label(
+            validationMessage,
+            systemImage: isSuccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+          )
+          .foregroundStyle(isSuccess ? .green : .orange)
+          .font(.callout)
+          .fixedSize(horizontal: false, vertical: true)
+
+          if service.provider == .doubaoArk, validationMessage.contains("尚未开通模型"),
+            let url = URL(
+              string: "https://console.volcengine.com/ark/region:ark+cn-beijing/openManagement")
+          {
+            Button {
+              NSWorkspace.shared.open(url)
+            } label: {
+              Label("前往火山方舟「开通管理」开通模型", systemImage: "arrow.up.right.square")
+                .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.link)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+          (isSuccess ? Color.green : Color.orange).opacity(0.10),
+          in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .padding(.horizontal, 20)
+        .padding(.bottom, 12)
+      }
 
       Divider()
 
@@ -1277,7 +1407,141 @@ private struct TextServiceConfigSheet: View {
       .padding(.horizontal, 20)
       .padding(.vertical, 14)
     }
-    .frame(width: 480, height: 380)
+    .frame(
+      width: 520,
+      height: (service.provider == .doubaoArk ? 420 : (service.provider.showsBaseURLField ? 380 : 340))
+        + (validationMessage == nil ? 0 : 48)
+    )
+  }
+
+  private var modelPickerPopover: some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 8) {
+        Image(systemName: "magnifyingglass")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+        TextField("搜索模型（如 lite / glm / kimi）", text: $modelFilter)
+          .textFieldStyle(.plain)
+          .font(.system(size: 13))
+          .autocorrectionDisabled()
+        if !modelFilter.isEmpty {
+          Button {
+            modelFilter = ""
+          } label: {
+            Image(systemName: "xmark.circle.fill")
+              .font(.system(size: 12))
+              .foregroundStyle(.tertiary)
+          }
+          .buttonStyle(.plain)
+        }
+        Button {
+          Task { await fetchModels(openPopoverOnSuccess: true) }
+        } label: {
+          if isFetchingModels {
+            ProgressView().controlSize(.mini)
+          } else {
+            Image(systemName: "arrow.clockwise")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+          }
+        }
+        .buttonStyle(.plain)
+        .disabled(!canFetchModels)
+        .help("重新拉取模型列表")
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 10)
+
+      Divider()
+
+      if filteredModels.isEmpty {
+        VStack(spacing: 6) {
+          Text("没有匹配的模型")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, minHeight: 120)
+      } else {
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 2) {
+            ForEach(filteredModels, id: \.self) { modelID in
+              let isSelected =
+                service.model.trimmingCharacters(in: .whitespacesAndNewlines) == modelID
+              let isHovered = hoveredModelID == modelID
+              Button {
+                service.model = modelID
+                showingModelPicker = false
+              } label: {
+                HStack(spacing: 8) {
+                  Text(modelID)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                  Spacer(minLength: 0)
+                  if isSelected {
+                    Image(systemName: "checkmark")
+                      .font(.system(size: 11, weight: .semibold))
+                      .foregroundStyle(Color.accentColor)
+                  }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                  isSelected
+                    ? Color.accentColor.opacity(0.14)
+                    : (isHovered ? Color.primary.opacity(0.06) : Color.clear),
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .onHover { hovering in
+                if hovering {
+                  hoveredModelID = modelID
+                } else if hoveredModelID == modelID {
+                  hoveredModelID = nil
+                }
+              }
+            }
+          }
+          .padding(6)
+        }
+        .frame(height: 240)
+      }
+
+      Divider()
+
+      HStack {
+        Text("共 \(fetchedModels.count) 个可用文本模型")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        Spacer(minLength: 0)
+        Text("点选自动填入")
+          .font(.caption)
+          .foregroundStyle(.tertiary)
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 7)
+    }
+    .frame(width: 340)
+  }
+
+  @MainActor
+  private func fetchModels(openPopoverOnSuccess: Bool) async {
+    isFetchingModels = true
+    validationMessage = nil
+    defer { isFetchingModels = false }
+    do {
+      fetchedModels = try await service.provider.makeAdapter().listModels(service: service)
+      modelFilter = ""
+      if openPopoverOnSuccess {
+        showingModelPicker = true
+      }
+    } catch {
+      showingModelPicker = false
+      validationMessage = error.localizedDescription
+    }
   }
 
   @MainActor
@@ -1397,6 +1661,21 @@ private struct QuickAskServiceConfigSheet: View {
 
           if service.provider == .chatGPT {
             chatGPTModelRow
+            Picker("思考强度", selection: $service.reasoningEffort) {
+              ForEach(ChatGPTReasoningEffort.allCases) { effort in
+                Text(effort.title).tag(effort)
+              }
+            }
+            .pickerStyle(.menu)
+            Toggle(isOn: $service.enableFastMode) {
+              HStack(spacing: 5) {
+                Text("快速模式（Fast）")
+                InfoPopoverButton(
+                  "对应 OpenAI Codex 的 Fast 模式（service_tier=priority），可明显加快生成速度而不降低回答质量，但会按更高倍率消耗订阅额度；不支持的模型会自动降级。",
+                  title: "快速模式（Fast）"
+                )
+              }
+            }
             Toggle("启用联网搜索", isOn: $service.enableWebSearch)
             if let description = selectedModelDescription, !description.isEmpty {
               Text(description)
