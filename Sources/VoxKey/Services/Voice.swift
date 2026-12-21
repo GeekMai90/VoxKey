@@ -318,6 +318,7 @@ private struct RecordingWaveform {
   private var localEscapeMonitor: Any?
   private var globalEscapeMonitor: Any?
   @ObservationIgnored private var audio = Data()
+  @ObservationIgnored private var latestPartialTranscript = ""
   private var generation = UUID()
   private var demoMode = false
   private var historyID = UUID()
@@ -416,6 +417,7 @@ private struct RecordingWaveform {
     destination = nil
     demoMode = false
     liveTranscript = ""
+    latestPartialTranscript = ""
     result = ""
     original = ""
     audio = Data()
@@ -498,6 +500,7 @@ private struct RecordingWaveform {
     isAskResult = false
     hudExpanded = false
     liveTranscript = ""
+    latestPartialTranscript = ""
     muteTask?.cancel()
     muteTask = nil
     tailStopTask?.cancel()
@@ -570,6 +573,13 @@ private struct RecordingWaveform {
             }
           }
           let words = prefs.stringArray(forKey: "words") ?? []
+          let initialAccuracyOverride =
+            action == .dictation ? activeMode?.speechLanguage.usesNonStreamMultilingual : nil
+          let preconnected: PreconnectedSpeechSession? =
+            (!replay && speechService.provider == .doubao)
+            ? DoubaoSpeechProviderAdapter.preconnect(
+              service: speechService, accuracyFirstOverride: initialAccuracyOverride)
+            : nil
           let shouldCaptureWindowContext = !replay && !demoMode && ContextCapture.isEnabled
           async let capturedContext = ContextCapture.capture(
             frontmostApp: initialFrontApp,
@@ -584,6 +594,7 @@ private struct RecordingWaveform {
           var forward: Task<Void, Never>?
           var keepAlive: Task<Void, Never>?
           defer {
+            preconnected?.cancelIfUnused()
             keepAlive?.cancel()
             forward?.cancel()
             pipe.continuation.finish()
@@ -671,31 +682,37 @@ private struct RecordingWaveform {
           }
           let recognitionStarted = Date()
           var speechContext = await capturedContext
-          let selectedText = await capturedSelectedText
           if action == .dictation {
             speechContext.accuracyFirstOverride = activeMode?.speechLanguage.usesNonStreamMultilingual
-            promptContext.selectedText = selectedText
             promptContext.screenText = speechContext.texts.joined(separator: "\n")
           }
           let allowLivePreview =
             !replay && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
           let onPartial: @Sendable (String) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
-              guard let self, self.generation == id, self.recording else { return }
+              guard let self, self.generation == id else { return }
+              let replaced = DictionaryStore.shared.applyReplacements(to: partial)
+              let useCJKSpacing = self.activeMode?.cjkSpacingEnabled ?? true
+              let formatted = useCJKSpacing ? CJKSpacing.apply(replaced) : replaced
+              if !formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.latestPartialTranscript = formatted
+              }
+              guard self.recording else { return }
               if action == .dictation, let mode = self.activeMode, !mode.effectiveLivePreview {
                 self.liveTranscript = ""
                 return
               }
-              let replaced = DictionaryStore.shared.applyReplacements(to: partial)
-              let useCJKSpacing = self.activeMode?.cjkSpacingEnabled ?? true
-              self.liveTranscript = useCJKSpacing ? CJKSpacing.apply(replaced) : replaced
+              if allowLivePreview {
+                self.liveTranscript = formatted
+              }
             }
           }
           let text: String
           do {
             text = try await speechService.provider.makeAdapter().recognize(
               service: speechService, words: words, context: speechContext, audio: pipe.stream,
-              onPartialText: allowLivePreview ? onPartial : nil)
+              preconnected: preconnected,
+              onPartialText: !replay ? onPartial : nil)
           } catch {
             try Task.checkCancellation()
             // 网络提前断开或触发 45000081 时，继续接收完整本地音频直到松键。
@@ -714,6 +731,7 @@ private struct RecordingWaveform {
               }
               text = try await speechService.provider.makeAdapter().recognize(
                 service: speechService, words: words, context: speechContext, audio: fallbackStream,
+                preconnected: nil,
                 onPartialText: nil)
             } else {
               let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
@@ -734,6 +752,9 @@ private struct RecordingWaveform {
             throw VoxError("没有识别到语音，请重试", retryable: false)
           }
           original = text
+          if action == .dictation {
+            promptContext.selectedText = await capturedSelectedText
+          }
           history.update(recordID) {
             $0.original = text
             $0.speechTime = asrWaitAfterStop
@@ -958,8 +979,17 @@ private struct RecordingWaveform {
         phase = .idle
         clearEscapeMonitors()
         isError = true
-        status = error.localizedDescription
-        result = original
+        let partialFallback =
+          original.isEmpty
+          ? latestPartialTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+          : ""
+        if !partialFallback.isEmpty {
+          status = "\(error.localizedDescription)（已保底保留已识别字幕，可复制或重试）"
+          result = partialFallback
+        } else {
+          status = error.localizedDescription
+          result = original
+        }
         if (error as? VoxError)?.retryable != false && (!audio.isEmpty || !original.isEmpty) {
           retry = action
         }

@@ -1,7 +1,33 @@
 import AVFoundation
 import Foundation
 import OSLog
+import Synchronization
 import zlib
+
+final class PreconnectedSpeechSession: @unchecked Sendable {
+  let socket: URLSessionWebSocketTask
+  let endpoint: String
+  private let consumed = Atomic(false)
+
+  init(socket: URLSessionWebSocketTask, endpoint: String) {
+    self.socket = socket
+    self.endpoint = endpoint
+  }
+
+  func take(matchingEndpoint expectedEndpoint: String) -> URLSessionWebSocketTask? {
+    guard !consumed.exchange(true, ordering: .relaxed) else { return nil }
+    guard endpoint == expectedEndpoint else {
+      socket.cancel(with: .normalClosure, reason: nil)
+      return nil
+    }
+    return socket
+  }
+
+  func cancelIfUnused() {
+    guard !consumed.exchange(true, ordering: .relaxed) else { return }
+    socket.cancel(with: .normalClosure, reason: nil)
+  }
+}
 
 struct VoxError: LocalizedError {
   let message: String
@@ -20,11 +46,29 @@ protocol SpeechRecognitionProviderAdapter: Sendable {
     words: [String],
     context: SpeechContext,
     audio: AsyncStream<Data>,
+    preconnected: PreconnectedSpeechSession?,
     onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String
 }
 
 extension SpeechRecognitionProviderAdapter {
+  func recognize(
+    service: SpeechService,
+    words: [String],
+    context: SpeechContext,
+    audio: AsyncStream<Data>,
+    onPartialText: (@Sendable (String) -> Void)?
+  ) async throws -> String {
+    try await recognize(
+      service: service,
+      words: words,
+      context: context,
+      audio: audio,
+      preconnected: nil,
+      onPartialText: onPartialText
+    )
+  }
+
   func recognize(service: SpeechService, words: [String], audio: AsyncStream<Data>) async throws
     -> String
   {
@@ -33,6 +77,7 @@ extension SpeechRecognitionProviderAdapter {
       words: words,
       context: SpeechContext(hotwords: words),
       audio: audio,
+      preconnected: nil,
       onPartialText: nil
     )
   }
@@ -63,11 +108,46 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     return URLSession(configuration: config)
   }()
 
+  private static func makeWebSocketRequest(
+    key: String, resource: String, pathPrefix: String, endpoint: String
+  ) -> URLRequest {
+    var request = URLRequest(
+      url: URL(string: "wss://openspeech.bytedance.com/api/v3/\(pathPrefix)/\(endpoint)")!,
+      timeoutInterval: 15)
+    request.setValue(key, forHTTPHeaderField: "X-Api-Key")
+    request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
+    for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
+      request.setValue(UUID().uuidString, forHTTPHeaderField: name)
+    }
+    request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
+    return request
+  }
+
+  /// 按下快捷键瞬间并行发起 DNS/TCP/TLS/WebSocket 握手，只等发送首帧配置时再消费该连接。
+  static func preconnect(
+    service: SpeechService, accuracyFirstOverride: Bool? = nil
+  ) -> PreconnectedSpeechSession? {
+    let trimmedKey = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedResource = service.resourceID.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmedKey.isEmpty, !trimmedResource.isEmpty else { return nil }
+    let isAgentPlan = trimmedKey.lowercased().hasPrefix("ark-")
+    let accuracyFirst =
+      accuracyFirstOverride ?? UserDefaults.standard.bool(forKey: accuracyKey)
+    let endpoint = accuracyFirst ? "bigmodel_nostream" : "bigmodel_async"
+    let pathPrefix = isAgentPlan ? "plan/sauc" : "sauc"
+    let request = makeWebSocketRequest(
+      key: trimmedKey, resource: trimmedResource, pathPrefix: pathPrefix, endpoint: endpoint)
+    let socket = sharedSession.webSocketTask(with: request)
+    socket.resume()
+    return PreconnectedSpeechSession(socket: socket, endpoint: endpoint)
+  }
+
   func recognize(
     service: SpeechService,
     words: [String],
     context: SpeechContext,
     audio: AsyncStream<Data>,
+    preconnected: PreconnectedSpeechSession? = nil,
     onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
     let effectiveContext =
@@ -79,7 +159,9 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       service.apiKey, service.resourceID,
       boostingTableID: service.boostingTableID,
       correctTableID: service.correctTableID,
-      effectiveContext, audio, onPartialText: onPartialText)
+      effectiveContext, audio,
+      preconnected: preconnected,
+      onPartialText: onPartialText)
   }
 
   static func sample() throws -> Data {
@@ -108,8 +190,10 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     boostingTableID: String = "",
     correctTableID: String = "",
     _ context: SpeechContext, _ audio: AsyncStream<Data>,
+    preconnected: PreconnectedSpeechSession? = nil,
     onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
+    defer { preconnected?.cancelIfUnused() }
     var iterator = audio.makeAsyncIterator()
     guard let firstChunk = await iterator.next() else {
       throw VoxError("未检测到语音", retryable: false)
@@ -126,6 +210,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         return try await recognizeSingleSession(
           key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
           context, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true,
+          preconnected: preconnected,
           onPartialText: onPartialText)
       }
       let segments = splitAtSilence(fullAudio, maxSegmentBytes: maxBatchSegmentBytes)
@@ -198,6 +283,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         return try await recognizeSingleSession(
           key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
           context, firstChunk: first, iterator: &segIt, pacedBatch: false,
+          preconnected: index == 0 ? preconnected : nil,
           onPartialText: segmentCallback)
       }
       return (pipe.continuation, task)
@@ -330,6 +416,7 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     _ context: SpeechContext,
     firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator,
     pacedBatch: Bool,
+    preconnected: PreconnectedSpeechSession? = nil,
     onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
     let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,18 +482,16 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
 
     func ensureConnected() async throws -> URLSessionWebSocketTask {
       if let socket { return socket }
-      var request = URLRequest(
-        url: URL(string: "wss://openspeech.bytedance.com/api/v3/\(pathPrefix)/\(endpoint)")!,
-        timeoutInterval: 15)
-      request.setValue(trimmedKey, forHTTPHeaderField: "X-Api-Key")
-      request.setValue(resource, forHTTPHeaderField: "X-Api-Resource-Id")
-      for name in ["X-Api-Request-Id", "X-Api-Connect-Id"] {
-        request.setValue(UUID().uuidString, forHTTPHeaderField: name)
+      let connection: URLSessionWebSocketTask
+      if let reused = preconnected?.take(matchingEndpoint: endpoint) {
+        connection = reused
+      } else {
+        let request = makeWebSocketRequest(
+          key: trimmedKey, resource: resource, pathPrefix: pathPrefix, endpoint: endpoint)
+        connection = sharedSession.webSocketTask(with: request)
+        connection.resume()
       }
-      request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
-      let connection = sharedSession.webSocketTask(with: request)
       socket = connection
-      connection.resume()
       try await connection.send(.data(try frame(0x10, config)))
       receiver = Task { try await receiveTranscript(from: connection, onPartialText: onPartialText) }
       return connection
