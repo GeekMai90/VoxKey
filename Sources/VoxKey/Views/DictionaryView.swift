@@ -793,7 +793,7 @@ private struct ReplacementRuleSheet: View {
 
 private struct CloudHotwordSettingsView: View {
   private static let volcengineConsoleURL = URL(
-    string: "https://console.volcengine.com/speech/service/8")!
+    string: "https://console.volcengine.com/speech/new/hot-word?projectName=default")!
 
   @State private var settings = AIServiceSettings.defaults
   @State private var selectedServiceID: UUID?
