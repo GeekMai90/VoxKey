@@ -5,16 +5,6 @@ import OSLog
 
 private let contextLogger = Logger(subsystem: "com.geekmai.VoxKey", category: "context-capture")
 
-struct SpeechContext: Sendable, Equatable {
-  var hotwords: [String] = []
-  var texts: [String] = []
-  var accuracyFirstOverride: Bool? = nil
-
-  var isEmpty: Bool {
-    hotwords.isEmpty && texts.isEmpty
-  }
-}
-
 struct PromptContextSnapshot: Sendable, Equatable {
   var selectedText: String = ""
   var clipboardText: String = ""

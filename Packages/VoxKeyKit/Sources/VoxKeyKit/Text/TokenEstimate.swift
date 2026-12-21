@@ -1,12 +1,12 @@
 import Foundation
 
-/// 豆包流式 ASR 热词与上下文的粗略 token 估算。
+/// 流式 ASR 热词与上下文的粗略 token 估算。
 /// 保守估算：宽字符（中日韩等）约 1 token/字，ASCII 约 4 字符/token。
-enum TokenEstimate {
+public enum TokenEstimate {
   /// 豆包双向流式接口内联 hotwords 的有效上限约为 100 tokens。
-  static let hotwordBudget = 100
+  public static let hotwordBudget = 100
 
-  static func count(_ text: String) -> Int {
+  public static func count(_ text: String) -> Int {
     var wide = 0
     var narrow = 0
     for scalar in text.unicodeScalars {
@@ -19,8 +19,8 @@ enum TokenEstimate {
     return wide + (narrow + 3) / 4
   }
 
-  /// 按顺序保留词条直到达到预算上限（DictionaryStore 新添加的词在前面，天然优先保留最新词条）。
-  static func fitHotwords(_ words: [String], budget: Int = hotwordBudget) -> (
+  /// 按顺序保留词条直到达到预算上限（新添加的词在前面，天然优先保留最新词条）。
+  public static func fitHotwords(_ words: [String], budget: Int = hotwordBudget) -> (
     kept: [String], tokens: Int, dropped: Int
   ) {
     var kept: [String] = []

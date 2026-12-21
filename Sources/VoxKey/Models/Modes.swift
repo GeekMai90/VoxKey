@@ -4,6 +4,7 @@ enum TriggerMode: String, CaseIterable, Identifiable, Codable, Sendable {
   case hybrid
   case hold
   case toggle
+  case doubleTap
 
   var id: String { rawValue }
 
@@ -12,14 +13,16 @@ enum TriggerMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case .hybrid: "混合"
     case .hold: "按住"
     case .toggle: "切换"
+    case .doubleTap: "双击"
     }
   }
 
   var summary: String {
     switch self {
     case .hybrid: "短按一次开始、再按一次结束；按住说话、松手即结束"
-    case .hold: "按住快捷键开始录音，松开快捷键立即结束"
+    case .hold: "按住快捷键开始录音，松开快捷键立即结束（短于 200ms 视为误触）"
     case .toggle: "按一次开始录音，说完后再按一次结束"
+    case .doubleTap: "快速连按两次开始录音，说完后再按一次结束"
     }
   }
 }

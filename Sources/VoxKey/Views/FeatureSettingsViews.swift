@@ -118,7 +118,8 @@ struct SettingsRow<Label: View, Control: View>: View {
 struct SettingsView: View {
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
   @AppStorage(SystemMuter.enabledKey) private var muteSystemAudio = false
-  @AppStorage("mic") private var selectedMicrophone = ""
+  @AppStorage(InsertionFallbackCopy.enabledKey) private var autoCopyOnInsertionFailure = true
+  private var audioDevices: AudioDeviceManager { AudioDeviceManager.shared }
   @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
     SoundFeedback.defaultStartSound.rawValue
   @AppStorage(SoundFeedback.stopSoundKey) private var stopSoundRaw =
@@ -281,9 +282,20 @@ struct SettingsView: View {
           }
         } content: {
           SettingsRow("麦克风") {
-            Picker("", selection: $selectedMicrophone) {
-              Text("系统默认").tag("")
-              ForEach(Capture.devices, id: \.uniqueID) { Text($0.localizedName).tag($0.uniqueID) }
+            Picker(
+              "",
+              selection: Binding(
+                get: { audioDevices.selectedUID },
+                set: { audioDevices.select(uid: $0) }
+              )
+            ) {
+              Text(audioDevices.defaultOptionTitle).tag("")
+              ForEach(audioDevices.devices, id: \.uid) { device in
+                Text(device.name).tag(device.uid)
+              }
+              if let disconnected = audioDevices.disconnectedSelection {
+                Text("\(disconnected.name)（未连接）").tag(disconnected.uid)
+              }
             }
             .labelsHidden()
             .pickerStyle(.menu)
@@ -314,6 +326,20 @@ struct SettingsView: View {
             }
           } control: {
             Toggle("", isOn: $muteSystemAudio)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("无法上屏时自动复制到剪贴板")
+              InfoPopoverButton(
+                "当焦点切走、处于密码框或未授予辅助功能权限导致无法直接上屏时，自动将结果写入剪贴板（保留结果浮窗），切回窗口直接 ⌘V 即可粘贴。",
+                title: "无法上屏时自动复制到剪贴板"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $autoCopyOnInsertionFailure)
               .labelsHidden()
               .toggleStyle(.switch)
           }

@@ -13,3 +13,6 @@ xcrun swiftc -swift-version 5 \
     -o "$TMP_DIR/UpdaterTests"
 codesign --force --sign - "$TMP_DIR/UpdaterTests"
 "$TMP_DIR/UpdaterTests"
+
+echo "==> 2. Running VoxKeyKit Swift Package unit tests"
+swift test --package-path "$REPO_ROOT/Packages/VoxKeyKit"

@@ -1,9 +1,194 @@
 import AVFoundation
 import AudioToolbox
 import CoreAudio
+import Observation
 import OSLog
 import QuartzCore
 import Synchronization
+
+struct AudioInputDevice: Identifiable, Equatable, Sendable {
+  let id: AudioDeviceID
+  let uid: String
+  let name: String
+}
+
+/// 基于 CoreAudio 的麦克风设备管理器：
+/// - 过滤隐藏的私有/聚合音频设备（`kAudioDevicePropertyIsHidden`）；
+/// - 实时监听设备热拔插与系统默认输入变化；
+/// - 同时保存 `mic`（UID）与 `micName`，外接麦拔出时保留偏好并标注「未连接」，期间自动回退系统默认麦，插回后无缝恢复。
+@MainActor @Observable final class AudioDeviceManager {
+  static let shared = AudioDeviceManager()
+  static let uidStorageKey = "mic"
+  static let nameStorageKey = "micName"
+
+  var devices: [AudioInputDevice] = []
+  var defaultDeviceName: String?
+  var selectedUID: String = ""
+  var selectedName: String = ""
+
+  private var isObserving = false
+
+  private init() {
+    selectedUID = UserDefaults.standard.string(forKey: Self.uidStorageKey) ?? ""
+    selectedName = UserDefaults.standard.string(forKey: Self.nameStorageKey) ?? ""
+    refresh()
+    startObserving()
+  }
+
+  var defaultOptionTitle: String {
+    if let defaultDeviceName, !defaultDeviceName.isEmpty {
+      return "系统默认（\(defaultDeviceName)）"
+    }
+    return "系统默认"
+  }
+
+  var disconnectedSelection: (uid: String, name: String)? {
+    guard !selectedUID.isEmpty, !devices.contains(where: { $0.uid == selectedUID }) else {
+      return nil
+    }
+    let display = selectedName.isEmpty ? "已选麦克风" : selectedName
+    return (selectedUID, display)
+  }
+
+  func select(uid: String) {
+    selectedUID = uid
+    UserDefaults.standard.set(uid, forKey: Self.uidStorageKey)
+    if uid.isEmpty {
+      selectedName = ""
+      UserDefaults.standard.removeObject(forKey: Self.nameStorageKey)
+    } else if let matched = devices.first(where: { $0.uid == uid }) {
+      selectedName = matched.name
+      UserDefaults.standard.set(matched.name, forKey: Self.nameStorageKey)
+    }
+  }
+
+  func refresh() {
+    let list = Self.queryInputDevices()
+    let defaultName = Self.queryDefaultInputName()
+    devices = list
+    defaultDeviceName = defaultName
+    if !selectedUID.isEmpty,
+      let matched = list.first(where: { $0.uid == selectedUID }),
+      selectedName != matched.name
+    {
+      selectedName = matched.name
+      UserDefaults.standard.set(matched.name, forKey: Self.nameStorageKey)
+    }
+  }
+
+  private func startObserving() {
+    guard !isObserving else { return }
+    isObserving = true
+    for selector in [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice] {
+      var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+      )
+      AudioObjectAddPropertyListenerBlock(
+        AudioObjectID(kAudioObjectSystemObject), &address, .main
+      ) { _, _ in
+        MainActor.assumeIsolated {
+          AudioDeviceManager.shared.refresh()
+        }
+      }
+    }
+  }
+
+  nonisolated static func queryInputDevices() -> [AudioInputDevice] {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDevices,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard
+      AudioObjectGetPropertyDataSize(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr,
+      size > 0
+    else { return [] }
+
+    let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+    var ids = [AudioDeviceID](repeating: 0, count: count)
+    guard
+      AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr
+    else { return [] }
+
+    return ids.compactMap { id in
+      guard !isHidden(id), inputChannelCount(id) > 0,
+        let uid = stringProperty(id, kAudioDevicePropertyDeviceUID),
+        let name = stringProperty(id, kAudioObjectPropertyName)
+      else { return nil }
+      return AudioInputDevice(id: id, uid: uid, name: name)
+    }
+  }
+
+  nonisolated static func queryDefaultInputName() -> String? {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioHardwarePropertyDefaultInputDevice,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var id = AudioDeviceID(0)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    guard
+      AudioObjectGetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
+      id != 0
+    else { return nil }
+    return stringProperty(id, kAudioObjectPropertyName)
+  }
+
+  private nonisolated static func isHidden(_ id: AudioDeviceID) -> Bool {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioDevicePropertyIsHidden,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var hidden: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &hidden) == noErr else {
+      return false
+    }
+    return hidden != 0
+  }
+
+  private nonisolated static func inputChannelCount(_ id: AudioDeviceID) -> Int {
+    var address = AudioObjectPropertyAddress(
+      mSelector: kAudioDevicePropertyStreamConfiguration,
+      mScope: kAudioDevicePropertyScopeInput,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else {
+      return 0
+    }
+    let raw = UnsafeMutableRawPointer.allocate(
+      byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+    defer { raw.deallocate() }
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, raw) == noErr else { return 0 }
+    let list = UnsafeMutableAudioBufferListPointer(
+      raw.assumingMemoryBound(to: AudioBufferList.self))
+    return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+  }
+
+  private nonisolated static func stringProperty(
+    _ id: AudioObjectID, _ selector: AudioObjectPropertySelector
+  ) -> String? {
+    var address = AudioObjectPropertyAddress(
+      mSelector: selector,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain
+    )
+    var value: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr,
+      let value
+    else { return nil }
+    return value.takeRetainedValue() as String
+  }
+}
 
 /// 基于 `AVAudioEngine` 的低延迟麦克风采集器：
 /// - 相比 `AVCaptureSession` 冷启动更轻更快；
@@ -12,17 +197,12 @@ import Synchronization
 /// - 监听 `AVAudioEngineConfigurationChange` 与外接麦断开通知，热拔插外接麦时自动平滑回退到系统默认麦而不静音。
 final class Capture: NSObject, @unchecked Sendable {
   private static let logger = Logger(subsystem: "com.geekmai.VoxKey", category: "voice-performance")
-  private static let targetFormat = AVAudioFormat(
-    commonFormat: .pcmFormatInt16,
-    sampleRate: 16_000,
-    channels: 1,
-    interleaved: true
-  )!
 
   // 采集引擎与重连逻辑全部在同一串行队列执行。
   private let queue = DispatchQueue(label: "VoxKey.audio", qos: .userInitiated)
   private var engine: AVAudioEngine?
   private var preferredDeviceUID = ""
+  private var targetSampleRate: Double = SpeechAudio.defaultSampleRate
   private var configObserver: NSObjectProtocol?
   private var disconnectObserver: NSObjectProtocol?
   private var isRecovering = false
@@ -47,7 +227,7 @@ final class Capture: NSObject, @unchecked Sendable {
     ).devices
   }
 
-  func start(_ device: String) async throws {
+  func start(_ device: String, sampleRate: Double = SpeechAudio.defaultSampleRate) async throws {
     if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
       _ = await AVCaptureDevice.requestAccess(for: .audio)
     }
@@ -60,7 +240,9 @@ final class Capture: NSObject, @unchecked Sendable {
         do {
           guard !stopped.load(ordering: .relaxed) else { throw CancellationError() }
           preferredDeviceUID = device
-          try startEngineLocked(deviceUID: device, allowDefaultFallback: true)
+          targetSampleRate = sampleRate
+          try startEngineLocked(
+            deviceUID: device, sampleRate: sampleRate, allowDefaultFallback: true)
           installDisconnectObserverLocked()
           continuation.resume()
         } catch {
@@ -84,7 +266,9 @@ final class Capture: NSObject, @unchecked Sendable {
 
   // MARK: - Engine Lifecycle (runs on `queue`)
 
-  private func startEngineLocked(deviceUID: String, allowDefaultFallback: Bool) throws {
+  private func startEngineLocked(
+    deviceUID: String, sampleRate: Double, allowDefaultFallback: Bool
+  ) throws {
     teardownEngineLocked()
 
     let newEngine = AVAudioEngine()
@@ -115,12 +299,12 @@ final class Capture: NSObject, @unchecked Sendable {
       throw VoxError("没有可用的麦克风输入设备")
     }
 
-    guard let converter = AVAudioConverter(from: hardwareFormat, to: Self.targetFormat) else {
+    let targetFormat = SpeechAudio.pcmFormat(sampleRate: sampleRate)
+    guard let converter = AVAudioConverter(from: hardwareFormat, to: targetFormat) else {
       throw VoxError("无法初始化音频采样转换器")
     }
     converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
 
-    let targetFormat = Self.targetFormat
     let continuation = channel.continuation
 
     // 1024 帧（48kHz 下约 21ms）兼顾低延迟、平滑波形与低 CPU 占用。
@@ -218,14 +402,22 @@ final class Capture: NSObject, @unchecked Sendable {
       defer { self.isRecovering = false }
       Self.logger.info("Recovering audio engine (\(reason, privacy: .public))")
       do {
-        try self.startEngineLocked(deviceUID: self.preferredDeviceUID, allowDefaultFallback: true)
+        try self.startEngineLocked(
+          deviceUID: self.preferredDeviceUID,
+          sampleRate: self.targetSampleRate,
+          allowDefaultFallback: true
+        )
         Self.logger.info("Audio engine recovered cleanly")
       } catch {
         Self.logger.error(
           "Audio engine recovery with preferred mic failed: \(error.localizedDescription, privacy: .public); retrying system default"
         )
         do {
-          try self.startEngineLocked(deviceUID: "", allowDefaultFallback: true)
+          try self.startEngineLocked(
+            deviceUID: "",
+            sampleRate: self.targetSampleRate,
+            allowDefaultFallback: true
+          )
           Self.logger.info("Audio engine recovered on system default mic")
         } catch {
           Self.logger.error(

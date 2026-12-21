@@ -8,21 +8,21 @@ import Foundation
 /// - 紧跟字母/数字的 `+`、`#`、`%` 视为西文词尾（`C++语言` → `C++ 语言`，`100%的` → `100% 的`，`#话题#很好` 保持原样）；
 /// - 跳过韩文与全角字母数字；
 /// - 正确处理组合附加符号与变体选择符（如 `Cafe\u{0301}很好` → `Cafe\u{0301} 很好`）。
-enum CJKSpacing {
-  static let enabledKey = "dictation.cjkSpacing"
+public enum CJKSpacing {
+  public static let enabledKey = "dictation.cjkSpacing"
 
-  static var isEnabled: Bool {
+  public static var isEnabled: Bool {
     if UserDefaults.standard.object(forKey: enabledKey) == nil {
       return true
     }
     return UserDefaults.standard.bool(forKey: enabledKey)
   }
 
-  static func formatIfEnabled(_ text: String) -> String {
+  public static func formatIfEnabled(_ text: String) -> String {
     isEnabled ? apply(text) : text
   }
 
-  static func apply(_ text: String) -> String {
+  public static func apply(_ text: String) -> String {
     let s = Array(text.unicodeScalars)
     guard s.count > 1, s.contains(where: isCJK) else { return text }
 
@@ -63,7 +63,7 @@ enum CJKSpacing {
     c == "+" || c == "#" || c == "%"
   }
 
-  static func isWestern(_ c: Unicode.Scalar) -> Bool {
+  public static func isWestern(_ c: Unicode.Scalar) -> Bool {
     switch c.value {
     case 0x30...0x39, 0x41...0x5A, 0x61...0x7A:
       return true
@@ -78,7 +78,7 @@ enum CJKSpacing {
     }
   }
 
-  static func isCJK(_ c: Unicode.Scalar) -> Bool {
+  public static func isCJK(_ c: Unicode.Scalar) -> Bool {
     switch c.value {
     case 0x2E80...0x2EFF,
       0x2F00...0x2FDF,
@@ -113,10 +113,10 @@ enum CJKSpacing {
 
 /// 在聊天软件、快速启动器或任意应用的搜索框中，自动去掉单句末尾多余的中文句号 `。`。
 /// 多句段落、问号、感叹号及英文句点不受影响。
-enum TrailingPunctuationTrimmer {
-  static let enabledKey = "dictation.trimTrailingPeriod"
+public enum TrailingPunctuationTrimmer {
+  public static let enabledKey = "dictation.trimTrailingPeriod"
 
-  static var isEnabled: Bool {
+  public static var isEnabled: Bool {
     if UserDefaults.standard.object(forKey: enabledKey) == nil {
       return true
     }
@@ -140,7 +140,7 @@ enum TrailingPunctuationTrimmer {
     "com.runningwithcrayons.Alfred",
   ]
 
-  static func trimIfNeeded(
+  public static func trimIfNeeded(
     _ text: String, bundle: String, isSearchField: Bool, enabled: Bool? = nil
   ) -> String {
     guard (enabled ?? isEnabled), isSearchField || chatAndLauncherBundles.contains(bundle) else {
@@ -149,7 +149,7 @@ enum TrailingPunctuationTrimmer {
     return trimSingleSentencePeriod(text)
   }
 
-  static func trimSingleSentencePeriod(_ text: String) -> String {
+  public static func trimSingleSentencePeriod(_ text: String) -> String {
     guard text.hasSuffix("。"), !text.contains("\n") else { return text }
     let body = text.dropLast()
     guard !body.isEmpty else { return text }

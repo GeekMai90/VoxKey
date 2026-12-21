@@ -13,6 +13,27 @@ enum TextInsertionOutcome: Equatable {
   case unconfirmed
 }
 
+enum InsertionFallbackCopy {
+  static let enabledKey = "dictation.autoCopyOnInsertionFailure"
+
+  static var isEnabled: Bool {
+    if UserDefaults.standard.object(forKey: enabledKey) == nil {
+      return true
+    }
+    return UserDefaults.standard.bool(forKey: enabledKey)
+  }
+
+  /// 上屏失败或未确认时，直接写入系统剪贴板（不标记 transient、不自动还原），方便切回窗口直接 ⌘V。
+  @MainActor
+  @discardableResult
+  static func copyToPasteboard(_ text: String) -> Bool {
+    guard !text.isEmpty else { return false }
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    return pb.setString(text, forType: .string)
+  }
+}
+
 enum VoicePhase: Equatable {
   case idle
   case preparingMicrophone
@@ -233,6 +254,7 @@ private enum InsertionVerification {
 
 private struct RecordingWaveform {
   static let silence = Array(repeating: 0.0, count: 15)
+  private let windowSamples: Int
   private var levels = silence
   private var history = Array(repeating: 0.0, count: 5)
   private var gains = Array(repeating: 1.0, count: silence.count)
@@ -240,7 +262,11 @@ private struct RecordingWaveform {
   private var energy = 0.0
   private var count = 0
 
-  // 16 kHz 单声道，每 20 ms 更新一次，避免动画节奏受录音分包影响。
+  init(sampleRate: Double = SpeechAudio.defaultSampleRate) {
+    self.windowSamples = max(1, Int((sampleRate * 0.02).rounded()))
+  }
+
+  // 按引擎采样率每 20 ms 更新一次，避免动画节奏受录音分包或采样率差异影响。
   mutating func consume(_ data: Data) -> [Double]? {
     var updated = false
     data.withUnsafeBytes { bytes in
@@ -248,7 +274,7 @@ private struct RecordingWaveform {
         let value = Double(sample) / 32768
         energy += value * value
         count += 1
-        if count == 320 {
+        if count == windowSamples {
           let rms = sqrt(energy / Double(count))
           advance(min(1, pow(max(0, rms - 0.002) * 13, 0.62)))
           energy = 0
@@ -303,9 +329,12 @@ private struct RecordingWaveform {
   var hudExpanded = false
   var activeMode: DictationMode?
   var modeSwitchToast = ""
+  var escapeConfirmToast = false
   private var forcedModeID: UUID?
   private var modeManuallyLocked = false
   private var modeSwitchToastTask: Task<Void, Never>?
+  private var escapeConfirmTask: Task<Void, Never>?
+  private static let escapeConfirmWindowMilliseconds = 700
   private static let tailCaptureMilliseconds = 220
   private var held = false
   private var mic: Capture?
@@ -332,7 +361,10 @@ private struct RecordingWaveform {
     demoMode = true
     historyID = UUID()
     do {
-      audio = try DoubaoSpeechProviderAdapter.sample()
+      let targetRate =
+        (try? AIServiceStore.load().activeSpeechService?.capabilities.sampleRate)
+        ?? SpeechAudio.defaultSampleRate
+      audio = try SpeechAudio.loadProbePCM(sampleRate: targetRate)
       start(.dictation, replay: true)
     } catch {
       isError = true
@@ -396,6 +428,29 @@ private struct RecordingWaveform {
       SoundFeedback.shared.playStop()
     }
   }
+  /// 仅在仍在录音或麦克风启动阶段静默丢弃（用于按住模式 < 200ms 误触或单修饰键组合键误触），
+  /// 绝不误杀已松手进入识别/润色阶段的会话。
+  func discardIfListening() {
+    guard active != nil, recording || phase == .preparingMicrophone else { return }
+    cancel()
+  }
+  func handleEscapePress() {
+    guard active != nil else { return }
+    if escapeConfirmToast {
+      cancel()
+      return
+    }
+    escapeConfirmTask?.cancel()
+    escapeConfirmToast = true
+    if panel?.isVisible != true { show() }
+    let currentGeneration = generation
+    escapeConfirmTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(Self.escapeConfirmWindowMilliseconds))
+      guard let self, !Task.isCancelled, self.generation == currentGeneration else { return }
+      self.escapeConfirmToast = false
+      self.escapeConfirmTask = nil
+    }
+  }
   func cancel() {
     generation = UUID()
     job?.cancel()
@@ -431,10 +486,13 @@ private struct RecordingWaveform {
     hudExpanded = false
     activeMode = nil
     modeSwitchToast = ""
+    escapeConfirmToast = false
     forcedModeID = nil
     modeManuallyLocked = false
     modeSwitchToastTask?.cancel()
     modeSwitchToastTask = nil
+    escapeConfirmTask?.cancel()
+    escapeConfirmTask = nil
   }
   private func showModeToast(_ name: String) {
     modeSwitchToastTask?.cancel()
@@ -560,9 +618,14 @@ private struct RecordingWaveform {
             (action == .dictation ? activeMode?.speechServiceID : nil)
             .flatMap { id in services.speechServices.first { $0.id == id } }
             ?? services.activeSpeechService
-          guard let speechService = selectedSpeechService,
-            !speechService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-          else {
+          guard let speechService = selectedSpeechService else {
+            throw VoxError("请先在模型服务中配置语音转写服务")
+          }
+          let speechAdapter = speechService.provider.makeAdapter()
+          let speechCapabilities = speechAdapter.capabilities(for: speechService)
+          if speechCapabilities.requiresAPIKey,
+            speechService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          {
             throw VoxError("请先在模型服务中配置语音转写 API Key")
           }
           let prefs = UserDefaults.standard
@@ -570,20 +633,27 @@ private struct RecordingWaveform {
           if replay {
             if history.entry(recordID) == nil {
               history.begin(
-                HistoryEntry(id: recordID, action: action, speechModel: speechName), pcm: audio)
+                HistoryEntry(id: recordID, action: action, speechModel: speechName),
+                pcm: audio,
+                sampleRate: speechCapabilities.sampleRate
+              )
             } else {
               history.update(recordID) { $0.speechModel = speechName }
             }
           }
-          let words = prefs.stringArray(forKey: "words") ?? []
+          let words =
+            speechCapabilities.supportsHotwords ? (prefs.stringArray(forKey: "words") ?? []) : []
           let initialAccuracyOverride =
             action == .dictation ? activeMode?.speechLanguage.usesNonStreamMultilingual : nil
-          let preconnected: PreconnectedSpeechSession? =
-            (!replay && speechService.provider == .doubao)
-            ? DoubaoSpeechProviderAdapter.preconnect(
-              service: speechService, accuracyFirstOverride: initialAccuracyOverride)
-            : nil
-          let shouldCaptureWindowContext = !replay && !demoMode && ContextCapture.isEnabled
+          let warmupContext = SpeechContext(
+            hotwords: words,
+            accuracyFirstOverride: initialAccuracyOverride
+          )
+          let warmupHandle: (any SpeechWarmupHandle)? =
+            !replay ? speechAdapter.warmUp(service: speechService, context: warmupContext) : nil
+          let shouldCaptureWindowContext =
+            !replay && !demoMode && speechCapabilities.supportsWindowContext
+            && ContextCapture.isEnabled
           async let capturedContext = ContextCapture.capture(
             frontmostApp: initialFrontApp,
             hotwords: words,
@@ -597,7 +667,7 @@ private struct RecordingWaveform {
           var forward: Task<Void, Never>?
           var keepAlive: Task<Void, Never>?
           defer {
-            preconnected?.cancelIfUnused()
+            warmupHandle?.cancelIfUnused()
             keepAlive?.cancel()
             forward?.cancel()
             pipe.continuation.finish()
@@ -607,7 +677,10 @@ private struct RecordingWaveform {
             pipe.continuation.finish()
           } else {
             let captureStart = CACurrentMediaTime()
-            try await capture.start(prefs.string(forKey: "mic") ?? "")
+            try await capture.start(
+              prefs.string(forKey: "mic") ?? "",
+              sampleRate: speechCapabilities.sampleRate
+            )
             try Task.checkCancellation()
             let captureReady = CACurrentMediaTime()
             recording = true
@@ -649,20 +722,22 @@ private struct RecordingWaveform {
               if !Task.isCancelled && generation == id { stop() }
             }
             var lastChunkAt = ContinuousClock.now
-            // 录音期间若麦克风短暂断流超过 3.5 秒，发送 200ms 静音帧保活，防止豆包服务端 8 秒超时（45000081）。
-            keepAlive = Task {
-              let silencePacket = Data(count: 6_400)
-              while !Task.isCancelled && generation == id && recording {
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled, generation == id, recording else { break }
-                if ContinuousClock.now - lastChunkAt >= .milliseconds(3500) {
-                  pipe.continuation.yield(silencePacket)
-                  lastChunkAt = ContinuousClock.now
+            // 按引擎能力声明决定是否启用静音帧保活（例如豆包需防止 8 秒无包超时）。
+            if let keepAliveInterval = speechCapabilities.keepAliveInterval {
+              let silencePacket = Data(count: speechCapabilities.frame200msBytes)
+              keepAlive = Task {
+                while !Task.isCancelled && generation == id && recording {
+                  try? await Task.sleep(for: .seconds(3))
+                  guard !Task.isCancelled, generation == id, recording else { break }
+                  if ContinuousClock.now - lastChunkAt >= keepAliveInterval {
+                    pipe.continuation.yield(silencePacket)
+                    lastChunkAt = ContinuousClock.now
+                  }
                 }
               }
             }
             forward = Task {
-              var waveform = RecordingWaveform()
+              var waveform = RecordingWaveform(sampleRate: speechCapabilities.sampleRate)
               for await data in capture.stream {
                 guard generation == id && !Task.isCancelled else { break }
                 lastChunkAt = ContinuousClock.now
@@ -677,7 +752,10 @@ private struct RecordingWaveform {
               guard generation == id, !Task.isCancelled, phase == .processing else { return }
               if !audio.isEmpty {
                 history.begin(
-                  HistoryEntry(id: recordID, action: action, speechModel: speechName), pcm: audio)
+                  HistoryEntry(id: recordID, action: action, speechModel: speechName),
+                  pcm: audio,
+                  sampleRate: speechCapabilities.sampleRate
+                )
               }
               let drainMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
               performanceLogger.info("Capture drained after stop in \(drainMS) ms")
@@ -690,7 +768,8 @@ private struct RecordingWaveform {
             promptContext.screenText = speechContext.texts.joined(separator: "\n")
           }
           let allowLivePreview =
-            !replay && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
+            !replay && speechCapabilities.supportsStreamingPreview
+            && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
           let onPartial: @Sendable (String) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id else { return }
@@ -712,17 +791,17 @@ private struct RecordingWaveform {
           }
           let text: String
           do {
-            text = try await speechService.provider.makeAdapter().recognize(
+            text = try await speechAdapter.recognize(
               service: speechService, words: words, context: speechContext, audio: pipe.stream,
-              preconnected: preconnected,
+              warmup: warmupHandle,
               onPartialText: !replay ? onPartial : nil)
           } catch {
             try Task.checkCancellation()
-            // 网络提前断开或触发 45000081 时，继续接收完整本地音频直到松键。
+            // 网络提前断开或触发服务端超时时，继续接收完整本地音频直到松键。
             await forward?.value
             try Task.checkCancellation()
             let canAutoRecover =
-              !replay && self.audio.count >= 3_200
+              !replay && self.audio.count >= speechCapabilities.minimumAudioBytes
               && ((error as? VoxError)?.retryable != false)
             if canAutoRecover {
               performanceLogger.info(
@@ -732,9 +811,9 @@ private struct RecordingWaveform {
                 continuation.yield(self.audio)
                 continuation.finish()
               }
-              text = try await speechService.provider.makeAdapter().recognize(
+              text = try await speechAdapter.recognize(
                 service: speechService, words: words, context: speechContext, audio: fallbackStream,
-                preconnected: nil,
+                warmup: nil,
                 onPartialText: nil)
             } else {
               let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
@@ -745,7 +824,8 @@ private struct RecordingWaveform {
             }
           }
           let asrWaitAfterStop = Date().timeIntervalSince(self.processingStarted)
-          let capturedAudioDuration = Double(self.audio.count) / 32_000
+          let capturedAudioDuration =
+            Double(self.audio.count) / Double(speechCapabilities.bytesPerSecond)
           let recognizerElapsed = Date().timeIntervalSince(recognitionStarted)
           performanceLogger.info(
             "ASR ready after stop in \(asrWaitAfterStop, format: .fixed(precision: 2), privacy: .public)s; audio duration \(capturedAudioDuration, format: .fixed(precision: 2), privacy: .public)s; recognizer elapsed \(recognizerElapsed, format: .fixed(precision: 2), privacy: .public)s"
@@ -913,15 +993,21 @@ private struct RecordingWaveform {
         if insertion == .inserted && action == .dictation && resolvedMode.autoSend != .none {
           await destination?.sendAutoKey(resolvedMode.autoSend)
         }
+        let autoCopied =
+          insertion != .inserted && action != .ask && !demoMode && InsertionFallbackCopy.isEnabled
+          && InsertionFallbackCopy.copyToPasteboard(text)
         let elapsed = Date().timeIntervalSince(processingStarted)
         history.update(recordID) {
           $0.total = elapsed
           if action != .ask && !demoMode {
             $0.insertTime = Date().timeIntervalSince(insertStart)
-            $0.insertion =
-              insertion == .inserted
-              ? (destination?.insertionMethod ?? "已上屏")
-              : (insertion == .unconfirmed ? "未能确认" : "未上屏")
+            if insertion == .inserted {
+              $0.insertion = destination?.insertionMethod ?? "已上屏"
+            } else if autoCopied {
+              $0.insertion = insertion == .unconfirmed ? "未能确认（已复制）" : "未上屏（已复制）"
+            } else {
+              $0.insertion = insertion == .unconfirmed ? "未能确认" : "未上屏"
+            }
           }
         }
         let finishMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
@@ -946,17 +1032,32 @@ private struct RecordingWaveform {
           case .translate:
             isError = insertion == .unconfirmed
             isAskResult = false
-            status =
-              insertion == .unconfirmed
-              ? "未能确认内容已上屏，可先复制"
-              : "翻译完成，结果保留在此"
+            if autoCopied {
+              status =
+                insertion == .unconfirmed
+                ? "未能确认上屏，已自动复制到剪贴板，可直接 ⌘V"
+                : "翻译完成，已自动复制到剪贴板，可直接 ⌘V"
+            } else {
+              status =
+                insertion == .unconfirmed
+                ? "未能确认内容已上屏，可先复制"
+                : "翻译完成，结果保留在此"
+            }
           case .dictation:
             isError = insertion == .unconfirmed
             isAskResult = false
-            status =
-              insertion == .unconfirmed
-              ? "未能确认内容已上屏，可先复制"
-              : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文") + "，可点击复制"
+            if autoCopied {
+              status =
+                insertion == .unconfirmed
+                ? "未能确认上屏，已自动复制到剪贴板，可直接 ⌘V"
+                : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文")
+                  + "，已自动复制，可直接 ⌘V"
+            } else {
+              status =
+                insertion == .unconfirmed
+                ? "未能确认内容已上屏，可先复制"
+                : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文") + "，可点击复制"
+            }
           }
           show()
         }
@@ -1009,10 +1110,14 @@ private struct RecordingWaveform {
 
   private func monitorEscape() {
     clearEscapeMonitors()
+    // 通过临时 Carbon HotKey 真正吞掉 Esc，避免双击取消时误关前台应用的弹窗或退出编辑器模式。
+    HotKeys.shared.setEscapeInterceptActive(true) { [weak self] in
+      self?.handleEscapePress()
+    }
     localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self, self.active != nil else { return event }
       if event.keyCode == 53 {
-        self.cancel()
+        self.handleEscapePress()
         return nil
       }
       if let number = self.optionNumber(from: event) {
@@ -1021,16 +1126,9 @@ private struct RecordingWaveform {
       }
       return event
     }
-    // HUD 是非激活面板，录音时键盘焦点仍留在目标应用，因此也需要监听其他应用的 Esc 与 Option + 1–9。
+    // HUD 是非激活面板，录音时键盘焦点仍留在目标应用，因此也需要监听其他应用的 Option + 1–9 切模式。
     globalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) {
       [weak self] event in
-      if event.keyCode == 53 {
-        Task { @MainActor [weak self] in
-          guard let self, self.active != nil else { return }
-          self.cancel()
-        }
-        return
-      }
       let flags = event.modifierFlags.intersection([.option, .command, .control, .shift])
       if flags == .option, let number = Self.optionDigitKeyCodes[event.keyCode] {
         Task { @MainActor [weak self] in
@@ -1041,6 +1139,10 @@ private struct RecordingWaveform {
     }
   }
   private func clearEscapeMonitors() {
+    HotKeys.shared.setEscapeInterceptActive(false)
+    escapeConfirmTask?.cancel()
+    escapeConfirmTask = nil
+    escapeConfirmToast = false
     if let localEscapeMonitor { NSEvent.removeMonitor(localEscapeMonitor) }
     if let globalEscapeMonitor { NSEvent.removeMonitor(globalEscapeMonitor) }
     localEscapeMonitor = nil
@@ -1166,7 +1268,22 @@ struct VoiceHUD: View {
 
   var body: some View {
     VStack(spacing: 8) {
-      if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
+      if !isExpanded, voice.active != nil, voice.escapeConfirmToast {
+        HStack(spacing: 5) {
+          Image(systemName: "escape")
+            .font(.system(size: 10, weight: .semibold))
+          Text("再按一次 Esc 取消")
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.95))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.88), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      } else if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
         HStack(spacing: 5) {
           Image(systemName: voice.activeMode?.symbol ?? "sparkles")
             .font(.system(size: 10, weight: .semibold))
@@ -1271,7 +1388,14 @@ struct VoiceHUD: View {
       value: isLivePreviewExpanded
     )
     .animation(.easeOut(duration: 0.18), value: voice.modeSwitchToast)
-    .onExitCommand { voice.cancel() }
+    .animation(.easeOut(duration: 0.16), value: voice.escapeConfirmToast)
+    .onExitCommand {
+      if voice.active != nil {
+        voice.handleEscapePress()
+      } else {
+        voice.cancel()
+      }
+    }
   }
 
   @ViewBuilder

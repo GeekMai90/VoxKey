@@ -43,45 +43,26 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
 
 extension SpeechService {
   var historyName: String {
-    let mode =
-      UserDefaults.standard.bool(forKey: DoubaoSpeechProviderAdapter.accuracyKey) ? "准确率优先" : "速度优先"
-    return
-      "\(name) · \(resourceID == provider.defaultResourceID ? "Seed ASR 2.0" : resourceID) · \(mode)"
+    provider.makeAdapter().historyDisplayName(for: self)
   }
 }
 
 enum RecordingFile {
-  static func save(_ pcm: Data, to url: URL) throws {
+  static func save(
+    _ pcm: Data, sampleRate: Double = SpeechAudio.defaultSampleRate, to url: URL
+  ) throws {
     try FileManager.default.createDirectory(
       at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
-    var data = Data("RIFF".utf8)
-    func append<T: FixedWidthInteger>(_ number: T) {
-      withUnsafeBytes(of: number.littleEndian) { data.append(contentsOf: $0) }
-    }
-    append(UInt32(36 + pcm.count))
-    data.append(contentsOf: "WAVEfmt ".utf8)
-    append(UInt32(16))
-    append(UInt16(1))
-    append(UInt16(1))
-    append(UInt32(16000))
-    append(UInt32(32000))
-    append(UInt16(2))
-    append(UInt16(16))
-    data.append(contentsOf: "data".utf8)
-    append(UInt32(pcm.count))
-    data.append(pcm)
-    try data.write(to: url, options: .atomic)
+    let wav = SpeechAudio.encodeWAV(pcm: pcm, sampleRate: sampleRate)
+    try wav.write(to: url, options: .atomic)
   }
 
-  static func read(_ url: URL) async throws -> Data {
+  static func read(
+    _ url: URL, targetSampleRate: Double = SpeechAudio.defaultSampleRate
+  ) async throws -> Data {
     try await Task.detached {
-      let data = try Data(contentsOf: url)
-      guard data.count > 44, data.starts(with: "RIFF".utf8),
-        data[8..<16].elementsEqual("WAVEfmt ".utf8), data[36..<40].elementsEqual("data".utf8),
-        data.count.isMultiple(of: 2), data.count <= 6_000_000
-      else { throw VoxError("录音文件无效") }
-      return Data(data.dropFirst(44))
+      try SpeechAudio.readWAV(url, targetSampleRate: targetSampleRate)
     }.value
   }
 }
@@ -118,15 +99,16 @@ enum RecordingFile {
 
   func entry(_ id: UUID) -> HistoryEntry? { entries.first { $0.id == id } }
 
-  func begin(_ entry: HistoryEntry, pcm: Data) {
+  func begin(_ entry: HistoryEntry, pcm: Data, sampleRate: Double = SpeechAudio.defaultSampleRate) {
     var item = entry
-    item.duration = Double(pcm.count) / 32000
+    let bytesPerSecond = max(2.0, sampleRate * 2.0)
+    item.duration = Double(pcm.count) / bytesPerSecond
     item.audioSaved =
       canSave && (UserDefaults.standard.object(forKey: "saveRecordings") as? Bool ?? true)
     if item.audioSaved == true {
       let file = item.audioURL
       writer.async {
-        do { try RecordingFile.save(pcm, to: file) } catch {
+        do { try RecordingFile.save(pcm, sampleRate: sampleRate, to: file) } catch {
           DispatchQueue.main.async {
             self.warning = "录音保存失败：" + error.localizedDescription
             self.update(entry.id) { $0.audioSaved = false }
@@ -202,11 +184,19 @@ extension HistoryStore {
     do {
       switch choice {
       case .speech(let service):
-        guard !service.apiKey.isEmpty else { throw VoxError("请先配置语音服务密钥") }
-        let data = try await RecordingFile.read(entry.audioURL)
-        let words = UserDefaults.standard.stringArray(forKey: "words") ?? []
+        let adapter = service.provider.makeAdapter()
+        let capabilities = adapter.capabilities(for: service)
+        if capabilities.requiresAPIKey,
+          service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          throw VoxError("请先配置语音服务密钥")
+        }
+        let data = try await RecordingFile.read(
+          entry.audioURL, targetSampleRate: capabilities.sampleRate)
+        let words =
+          capabilities.supportsHotwords ? (UserDefaults.standard.stringArray(forKey: "words") ?? []) : []
         let name = service.historyName
-        let text = try await service.provider.makeAdapter().recognize(
+        let text = try await adapter.recognize(
           service: service, words: words,
           audio: AsyncStream {
             $0.yield(data)

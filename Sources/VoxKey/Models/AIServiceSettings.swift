@@ -24,17 +24,23 @@ struct SpeechService: Codable, Equatable, Identifiable, Sendable {
   var name: String
   var provider: SpeechServiceProvider
   var apiKey: String
+  var model: String
   var resourceID: String
   var boostingTableID: String
   var correctTableID: String
 
   enum CodingKeys: String, CodingKey {
-    case id, name, provider, apiKey, resourceID, boostingTableID, correctTableID
+    case id, name, provider, apiKey, model, resourceID, boostingTableID, correctTableID
+  }
+
+  var capabilities: SpeechProviderCapabilities {
+    provider.makeAdapter().capabilities(for: self)
   }
 
   init(
     id: UUID = UUID(), name: String = SpeechServiceProvider.doubao.title,
     provider: SpeechServiceProvider = .doubao, apiKey: String = "",
+    model: String = "",
     resourceID: String = SpeechServiceProvider.doubao.defaultResourceID,
     boostingTableID: String = "",
     correctTableID: String = ""
@@ -43,6 +49,7 @@ struct SpeechService: Codable, Equatable, Identifiable, Sendable {
     self.name = name
     self.provider = provider
     self.apiKey = apiKey
+    self.model = model
     self.resourceID = resourceID
     self.boostingTableID = boostingTableID
     self.correctTableID = correctTableID
@@ -54,6 +61,7 @@ struct SpeechService: Codable, Equatable, Identifiable, Sendable {
     provider = try container.decodeIfPresent(SpeechServiceProvider.self, forKey: .provider) ?? .doubao
     name = try container.decodeIfPresent(String.self, forKey: .name) ?? provider.title
     apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+    model = try container.decodeIfPresent(String.self, forKey: .model) ?? ""
     resourceID = try container.decodeIfPresent(String.self, forKey: .resourceID) ?? provider.defaultResourceID
     boostingTableID = try container.decodeIfPresent(String.self, forKey: .boostingTableID) ?? ""
     correctTableID = try container.decodeIfPresent(String.self, forKey: .correctTableID) ?? ""

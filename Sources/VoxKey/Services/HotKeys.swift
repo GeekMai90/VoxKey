@@ -32,6 +32,83 @@ enum ShortcutSlot: Hashable, Sendable {
   }
 }
 
+/// 支持单独作为语音输入快捷键的修饰键（精确区分左右侧）。
+enum SingleModifierKey: String, CaseIterable, Hashable, Sendable {
+  case fn = "Fn"
+  case leftOption = "左⌥"
+  case rightOption = "右⌥"
+  case leftCommand = "左⌘"
+  case rightCommand = "右⌘"
+  case leftControl = "左⌃"
+  case rightControl = "右⌃"
+  case leftShift = "左⇧"
+  case rightShift = "右⇧"
+
+  var displayName: String { rawValue }
+
+  var keyCode: Int64 {
+    switch self {
+    case .fn: Int64(kVK_Function)
+    case .leftOption: Int64(kVK_Option)
+    case .rightOption: Int64(kVK_RightOption)
+    case .leftCommand: Int64(kVK_Command)
+    case .rightCommand: Int64(kVK_RightCommand)
+    case .leftControl: Int64(kVK_Control)
+    case .rightControl: Int64(kVK_RightControl)
+    case .leftShift: Int64(kVK_Shift)
+    case .rightShift: Int64(kVK_RightShift)
+    }
+  }
+
+  init?(keyCode: Int64) {
+    switch Int(keyCode) {
+    case kVK_Function, 179: self = .fn
+    case kVK_Option: self = .leftOption
+    case kVK_RightOption: self = .rightOption
+    case kVK_Command: self = .leftCommand
+    case kVK_RightCommand: self = .rightCommand
+    case kVK_Control: self = .leftControl
+    case kVK_RightControl: self = .rightControl
+    case kVK_Shift: self = .leftShift
+    case kVK_RightShift: self = .rightShift
+    default: return nil
+    }
+  }
+
+  /// 使用 IOKit 设备相关掩码（NX_DEVICE*KEYMASK）精确区分左右修饰键；
+  /// 若外接键盘未上报设备位，则回退到通用修饰键标志。
+  func isDown(rawFlags: UInt64) -> Bool {
+    guard rawFlags & genericMask != 0 else { return false }
+    guard let (own, other) = deviceMasks else { return true }
+    if rawFlags & (own | other) == 0 { return true }
+    return rawFlags & own != 0
+  }
+
+  private var genericMask: UInt64 {
+    switch self {
+    case .fn: CGEventFlags.maskSecondaryFn.rawValue
+    case .leftOption, .rightOption: CGEventFlags.maskAlternate.rawValue
+    case .leftCommand, .rightCommand: CGEventFlags.maskCommand.rawValue
+    case .leftControl, .rightControl: CGEventFlags.maskControl.rawValue
+    case .leftShift, .rightShift: CGEventFlags.maskShift.rawValue
+    }
+  }
+
+  private var deviceMasks: (own: UInt64, other: UInt64)? {
+    switch self {
+    case .leftControl: (0x0000_0001, 0x0000_2000)
+    case .rightControl: (0x0000_2000, 0x0000_0001)
+    case .leftShift: (0x0000_0002, 0x0000_0004)
+    case .rightShift: (0x0000_0004, 0x0000_0002)
+    case .leftCommand: (0x0000_0008, 0x0000_0010)
+    case .rightCommand: (0x0000_0010, 0x0000_0008)
+    case .leftOption: (0x0000_0020, 0x0000_0040)
+    case .rightOption: (0x0000_0040, 0x0000_0020)
+    case .fn: nil
+    }
+  }
+}
+
 @MainActor @Observable final class HotKeys {
   static let shared = HotKeys()
   var keys: [VoiceAction: String] = [:]
@@ -43,24 +120,53 @@ enum ShortcutSlot: Hashable, Sendable {
   var editing: ShortcutSlot?
   var warning = ""
 
-  private struct FnBinding: Equatable {
-    /// `nil` 表示单独按下 Fn 键；非 `nil` 表示 Fn + 指定按键组合。
+  private struct FnComboBinding: Equatable {
+    /// `nil` 表示 Fn + 修饰键组合（如 Fn⇧）；非 `nil` 表示 Fn + 指定按键组合。
     let keyCode: Int64?
     let extraModifiers: CGEventFlags
   }
+
+  private enum TapMode: Equatable {
+    case listenOnlyModifiers
+    case activeFnCombo
+  }
+
+  private static let signature: OSType = 0x564f_584b
+  private static let escapeHotKeyID: UInt32 = UInt32.max
+  private static let globeKeyCode: Int64 = 179
+  private static let holdMinDuration: TimeInterval = 0.20
+  private static let doubleTapWindow: TimeInterval = 0.35
+  private static let doubleTapMaxHold: TimeInterval = 0.40
 
   private var refs: [ShortcutSlot: EventHotKeyRef] = [:]
   private var hotKeyIDBySlot: [ShortcutSlot: UInt32] = [:]
   private var slotByHotKeyID: [UInt32: ShortcutSlot] = [:]
   private var nextHotKeyID: UInt32 = 1
 
-  private var fnBindings: [ShortcutSlot: FnBinding] = [:]
-  private var activeFnSlots: Set<ShortcutSlot> = []
-  private var fnEventTap: CFMachPort?
-  private var fnRunLoopSource: CFRunLoopSource?
-  private var fnTapWatchdog: Timer?
+  private var escapeHotKeyRef: EventHotKeyRef?
+  private var escapeHandler: (() -> Void)?
+
+  private var singleModifierBindings: [ShortcutSlot: SingleModifierKey] = [:]
+  private var fnComboBindings: [ShortcutSlot: FnComboBinding] = [:]
+  private var activeFnComboSlots: Set<ShortcutSlot> = []
+  private var pressedSingleModifiers: Set<SingleModifierKey> = []
+  private var chordedSingleModifiers: Set<SingleModifierKey> = []
+
+  private var eventTap: CFMachPort?
+  private var eventTapMode: TapMode?
+  private var tapRunLoopSource: CFRunLoopSource?
+  private var tapWatchdog: Timer?
+  private var tapFailures = 0
+  private var tapRetryAfter: Date?
+  private var fallbackGlobalMonitor: Any?
+  private var fallbackLocalMonitor: Any?
+  private var fallbackPollTimer: Timer?
+  private var chordGlobalMonitor: Any?
+  private var chordLocalMonitor: Any?
+
   private var isFnPhysicallyDown = false
-  private var fnRecordPendingSolo = false
+  private var recordPendingModifier: SingleModifierKey?
+  private var recordModifierChorded = false
   private var fnRecordPendingMods: CGEventFlags = []
   private var pendingSoloFnSlot: ShortcutSlot?
   private var pendingSoloFnTask: Task<Void, Never>?
@@ -71,6 +177,8 @@ enum ShortcutSlot: Hashable, Sendable {
   private var activePressStartTime: TimeInterval?
   private var isHandsFree = false
   private let hybridPressThreshold: TimeInterval = 0.5
+  private var doubleTapLastRelease: [ShortcutSlot: TimeInterval] = [:]
+  private var doubleTapSecondPressSlots: Set<ShortcutSlot> = []
 
   private var monitor: Any?
   private var handler: EventHandlerRef?
@@ -114,11 +222,17 @@ enum ShortcutSlot: Hashable, Sendable {
           GetEventParameter(
             event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
             MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
-          id.signature == 0x564f_584b
+          id.signature == HotKeys.signature
         else { return OSStatus(eventNotHandledErr) }
         let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
         let hotKeyID = id.id
         MainActor.assumeIsolated {
+          if hotKeyID == HotKeys.escapeHotKeyID {
+            if pressed {
+              HotKeys.shared.escapeHandler?()
+            }
+            return
+          }
           if let slot = HotKeys.shared.slotByHotKeyID[hotKeyID] {
             HotKeys.shared.handle(slot, pressed)
           }
@@ -168,7 +282,30 @@ enum ShortcutSlot: Hashable, Sendable {
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
     ) { _ in
       MainActor.assumeIsolated {
-        HotKeys.shared.ensureFnEventTapIfNeeded()
+        HotKeys.shared.ensureModifierMonitoringIfNeeded()
+      }
+    }
+  }
+
+  /// 会话期间临时用 Carbon 注册 Esc，真正吞掉按键不穿透给前台应用；结束后立刻注销。
+  func setEscapeInterceptActive(_ active: Bool, onEscape: (() -> Void)? = nil) {
+    if active {
+      escapeHandler = onEscape
+      guard escapeHotKeyRef == nil else { return }
+      let id = EventHotKeyID(signature: Self.signature, id: Self.escapeHotKeyID)
+      RegisterEventHotKey(
+        UInt32(kVK_Escape),
+        0,
+        id,
+        GetApplicationEventTarget(),
+        0,
+        &escapeHotKeyRef
+      )
+    } else {
+      escapeHandler = nil
+      if let ref = escapeHotKeyRef {
+        UnregisterEventHotKey(ref)
+        escapeHotKeyRef = nil
       }
     }
   }
@@ -302,6 +439,10 @@ enum ShortcutSlot: Hashable, Sendable {
     isHandsFree = false
   }
 
+  private func isSingleModifierSlot(_ slot: ShortcutSlot) -> Bool {
+    singleModifierBindings[slot] != nil
+  }
+
   private func handle(_ slot: ShortcutSlot, _ pressed: Bool) {
     let voice = Voice.shared
     let action = slot.voiceAction
@@ -325,7 +466,11 @@ enum ShortcutSlot: Hashable, Sendable {
 
       switch triggerMode {
       case .toggle:
-        if voice.active == nil {
+        // 单修饰键在切换模式下改由松开时触发，避免按 ⌥A 组合键时误启录音。
+        if isSingleModifierSlot(slot) {
+          activeSlot = slot
+          activePressStartTime = now
+        } else if voice.active == nil {
           activeSlot = slot
           activePressStartTime = nil
           isHandsFree = true
@@ -359,6 +504,26 @@ enum ShortcutSlot: Hashable, Sendable {
         } else if voice.active != action {
           NSSound.beep()
         }
+
+      case .doubleTap:
+        if isCapturingCurrentAction {
+          doubleTapLastRelease.removeValue(forKey: slot)
+          doubleTapSecondPressSlots.remove(slot)
+          resetGestureState()
+          voice.stop()
+        } else if voice.active == nil {
+          activeSlot = slot
+          activePressStartTime = now
+          if let lastRelease = doubleTapLastRelease[slot],
+            now - lastRelease <= Self.doubleTapWindow
+          {
+            doubleTapSecondPressSlots.insert(slot)
+          } else {
+            doubleTapSecondPressSlots.remove(slot)
+          }
+        } else {
+          NSSound.beep()
+        }
       }
     } else {
       downSlots.remove(slot)
@@ -370,11 +535,29 @@ enum ShortcutSlot: Hashable, Sendable {
       switch triggerMode {
       case .toggle:
         activeSlot = nil
+        activePressStartTime = nil
+        if isSingleModifierSlot(slot) {
+          if voice.active == nil {
+            isHandsFree = true
+            voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
+          } else if isCapturingCurrentAction {
+            resetGestureState()
+            voice.stop()
+          } else {
+            NSSound.beep()
+          }
+        }
 
       case .hold:
+        let held = activePressStartTime.map { now - $0 } ?? Self.holdMinDuration
         resetGestureState()
         if isCapturingCurrentAction {
-          voice.stop()
+          if held < Self.holdMinDuration {
+            // 按住模式短于 200ms 视为误触，仅丢弃仍在录音的会话。
+            voice.discardIfListening()
+          } else {
+            voice.stop()
+          }
         }
 
       case .hybrid:
@@ -396,6 +579,25 @@ enum ShortcutSlot: Hashable, Sendable {
         } else {
           isHandsFree = false
         }
+
+      case .doubleTap:
+        let held = activePressStartTime.map { now - $0 } ?? 0
+        activePressStartTime = nil
+        activeSlot = nil
+        guard voice.active == nil else {
+          doubleTapSecondPressSlots.remove(slot)
+          return
+        }
+        let isSecond = doubleTapSecondPressSlots.remove(slot) != nil
+        if isSecond && held <= Self.doubleTapMaxHold {
+          doubleTapLastRelease.removeValue(forKey: slot)
+          isHandsFree = true
+          voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
+        } else if held <= Self.doubleTapMaxHold {
+          doubleTapLastRelease[slot] = now
+        } else {
+          doubleTapLastRelease.removeValue(forKey: slot)
+        }
       }
     }
   }
@@ -407,9 +609,15 @@ enum ShortcutSlot: Hashable, Sendable {
     registerHotKey(for: slot, key: key, updateStorage: true)
   }
 
-  private func parseKeyString(_ key: String) -> (hasFn: Bool, carbonMask: UInt32, cgExtraMods: CGEventFlags, code: Int?, suffix: String)? {
-    if key == "Fn" {
-      return (true, 0, [], nil, "")
+  private enum ParsedShortcut {
+    case singleModifier(SingleModifierKey)
+    case fnCombo(keyCode: Int64?, extraModifiers: CGEventFlags)
+    case carbonCombo(keyCode: Int, carbonMask: UInt32, suffix: String)
+  }
+
+  private func parseKeyString(_ key: String) -> ParsedShortcut? {
+    if let single = SingleModifierKey(rawValue: key) {
+      return .singleModifier(single)
     }
     var suffix = key
     var hasFn = false
@@ -427,18 +635,23 @@ enum ShortcutSlot: Hashable, Sendable {
       if nsFlag == .command { cgMods.insert(.maskCommand) }
       suffix.removeFirst()
     }
-    if hasFn && suffix.isEmpty {
-      return (true, mask, cgMods, nil, "")
+    if hasFn {
+      if suffix.isEmpty {
+        return cgMods.isEmpty ? .singleModifier(.fn) : .fnCombo(keyCode: nil, extraModifiers: cgMods)
+      }
+      guard let code = names.first(where: { $0.value == suffix })?.key else { return nil }
+      return .fnCombo(keyCode: Int64(code), extraModifiers: cgMods)
     }
     guard let code = names.first(where: { $0.value == suffix })?.key else { return nil }
-    return (hasFn, mask, cgMods, code, suffix)
+    return .carbonCombo(keyCode: code, carbonMask: mask, suffix: suffix)
   }
 
   @discardableResult
   private func registerHotKey(for slot: ShortcutSlot, key: String, updateStorage: Bool) -> Bool {
     var ref: EventHotKeyRef?
     var assignedID: UInt32?
-    var newFnBinding: FnBinding?
+    var newSingleModifier: SingleModifierKey?
+    var newFnCombo: FnComboBinding?
 
     if !key.isEmpty {
       if let conflictingSlot = existingSlot(using: key, excluding: slot) {
@@ -451,43 +664,47 @@ enum ShortcutSlot: Hashable, Sendable {
         return false
       }
 
-      if parsed.hasFn {
-        newFnBinding = FnBinding(
-          keyCode: parsed.code.map(Int64.init), extraModifiers: parsed.cgExtraMods)
-      } else if let code = parsed.code {
+      switch parsed {
+      case .singleModifier(let modifier):
+        newSingleModifier = modifier
+      case .fnCombo(let keyCode, let extraModifiers):
+        newFnCombo = FnComboBinding(keyCode: keyCode, extraModifiers: extraModifiers)
+      case .carbonCombo(let code, let carbonMask, let suffix):
         let hotKeyID = hotKeyIDBySlot[slot] ?? {
           let id = nextHotKeyID
           nextHotKeyID += 1
           return id
         }()
         guard
-          parsed.carbonMask & UInt32(controlKey | optionKey | cmdKey) != 0
-            || (parsed.suffix.hasPrefix("F") && parsed.suffix.count > 1),
+          carbonMask & UInt32(controlKey | optionKey | cmdKey) != 0
+            || (suffix.hasPrefix("F") && suffix.count > 1),
           RegisterEventHotKey(
-            UInt32(code), parsed.carbonMask,
-            EventHotKeyID(signature: 0x564f_584b, id: hotKeyID),
+            UInt32(code), carbonMask,
+            EventHotKeyID(signature: Self.signature, id: hotKeyID),
             GetApplicationEventTarget(), 0, &ref) == noErr
         else {
           warning = title(for: slot) + "的快捷键不可用或已被占用，请换一个组合"
           return false
         }
         assignedID = hotKeyID
-      } else {
-        warning = title(for: slot) + "的快捷键不可用或已被占用，请换一个组合"
-        return false
       }
     }
 
     unregisterHotKey(for: slot)
-    if let newFnBinding {
-      fnBindings[slot] = newFnBinding
-      ensureFnEventTapIfNeeded()
+    if let newSingleModifier {
+      singleModifierBindings[slot] = newSingleModifier
+      ensureModifierMonitoringIfNeeded()
+    } else if let newFnCombo {
+      fnComboBindings[slot] = newFnCombo
+      ensureModifierMonitoringIfNeeded()
     } else if let ref, let assignedID {
       refs[slot] = ref
       hotKeyIDBySlot[slot] = assignedID
       slotByHotKeyID[assignedID] = slot
     }
     downSlots.remove(slot)
+    doubleTapLastRelease.removeValue(forKey: slot)
+    doubleTapSecondPressSlots.remove(slot)
     if activeSlot == slot { resetGestureState() }
 
     if updateStorage {
@@ -522,106 +739,308 @@ enum ShortcutSlot: Hashable, Sendable {
     if let oldID = hotKeyIDBySlot.removeValue(forKey: slot) {
       slotByHotKeyID.removeValue(forKey: oldID)
     }
-    fnBindings.removeValue(forKey: slot)
-    activeFnSlots.remove(slot)
-    if fnBindings.isEmpty {
-      stopFnEventTap()
-    }
+    singleModifierBindings.removeValue(forKey: slot)
+    fnComboBindings.removeValue(forKey: slot)
+    activeFnComboSlots.remove(slot)
+    ensureModifierMonitoringIfNeeded()
   }
 
-  private func ensureFnEventTapIfNeeded() {
-    guard !fnBindings.isEmpty || editing != nil else {
-      stopFnEventTap()
+  // MARK: - Modifier & Fn Monitoring (CGEventTap + NSEvent Fallback)
+
+  private var needsModifierMonitoring: Bool {
+    !singleModifierBindings.isEmpty || !fnComboBindings.isEmpty || editing != nil
+  }
+
+  private var desiredTapMode: TapMode {
+    (!fnComboBindings.isEmpty || editing != nil) ? .activeFnCombo : .listenOnlyModifiers
+  }
+
+  private func ensureModifierMonitoringIfNeeded() {
+    guard needsModifierMonitoring else {
+      stopAllModifierMonitoring()
       return
     }
-    if let tap = fnEventTap {
-      CGEvent.tapEnable(tap: tap, enable: true)
-      return
+
+    let wantedMode = desiredTapMode
+    if let tap = eventTap {
+      if eventTapMode == wantedMode {
+        CGEvent.tapEnable(tap: tap, enable: true)
+        return
+      }
+      destroyEventTap()
+      stopChordMonitors()
     }
-    let mask =
-      (1 << CGEventType.keyDown.rawValue)
-      | (1 << CGEventType.keyUp.rawValue)
-      | (1 << CGEventType.flagsChanged.rawValue)
+
+    // 仅在辅助功能已授权且未处于 Tap 失败退避期时创建 CGEventTap；
+    // macOS 26 在未授权时可能返回非空但永远收不到事件的 listenOnly Tap，因此必须先判断权限。
+    if AXIsProcessTrusted(), tapRetryAfter.map({ Date() >= $0 }) ?? true {
+      if startEventTap(mode: wantedMode) {
+        stopFallbackMonitors()
+        if wantedMode == .listenOnlyModifiers {
+          startChordMonitors()
+        } else {
+          stopChordMonitors()
+        }
+        return
+      }
+    }
+
+    // 降级到 NSEvent 全局/本地监听（仅需辅助功能，不与 Tap 同时运行避免乱序重复）。
+    destroyEventTap()
+    stopChordMonitors()
+    startFallbackMonitors()
+  }
+
+  private func stopAllModifierMonitoring() {
+    destroyEventTap()
+    stopChordMonitors()
+    stopFallbackMonitors()
+    activeFnComboSlots.removeAll()
+    pressedSingleModifiers.removeAll()
+    chordedSingleModifiers.removeAll()
+    cancelPendingSoloFn()
+    isFnPhysicallyDown = false
+    tapFailures = 0
+    tapRetryAfter = nil
+  }
+
+  @discardableResult
+  private func startEventTap(mode: TapMode) -> Bool {
+    let mask: CGEventMask
+    let options: CGEventTapOptions
+    let location: CGEventTapLocation
+    switch mode {
+    case .listenOnlyModifiers:
+      mask = 1 << CGEventType.flagsChanged.rawValue
+      options = .listenOnly
+      location = .cgSessionEventTap
+    case .activeFnCombo:
+      mask =
+        (1 << CGEventType.keyDown.rawValue)
+        | (1 << CGEventType.keyUp.rawValue)
+        | (1 << CGEventType.flagsChanged.rawValue)
+      options = .defaultTap
+      location = .cghidEventTap
+    }
+
     let callback: CGEventTapCallBack = { _, type, event, _ in
       if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
         MainActor.assumeIsolated {
-          if let tap = HotKeys.shared.fnEventTap {
-            CGEvent.tapEnable(tap: tap, enable: true)
-          }
+          HotKeys.shared.handleTapDisabled()
         }
         return Unmanaged.passUnretained(event)
       }
       let handled = MainActor.assumeIsolated {
-        HotKeys.shared.handleFnEvent(type: type, event: event)
+        HotKeys.shared.handleTapEvent(type: type, event: event)
       }
       return handled ? nil : Unmanaged.passUnretained(event)
     }
-    let tap =
+
+    let createdTap =
       CGEvent.tapCreate(
-        tap: .cghidEventTap,
+        tap: location,
         place: .headInsertEventTap,
-        options: .defaultTap,
-        eventsOfInterest: CGEventMask(mask),
+        options: options,
+        eventsOfInterest: mask,
         callback: callback,
         userInfo: nil
       )
-      ?? CGEvent.tapCreate(
-        tap: .cgSessionEventTap,
-        place: .headInsertEventTap,
-        options: .defaultTap,
-        eventsOfInterest: CGEventMask(mask),
-        callback: callback,
-        userInfo: nil
-      )
-    guard let tap else {
-      if !fnBindings.isEmpty {
-        warning = "使用 Fn 组合快捷键需要在系统设置中允许 VoxKey 辅助功能权限"
+      ?? (location == .cghidEventTap
+        ? CGEvent.tapCreate(
+          tap: .cgSessionEventTap,
+          place: .headInsertEventTap,
+          options: options,
+          eventsOfInterest: mask,
+          callback: callback,
+          userInfo: nil
+        )
+        : nil)
+
+    guard let tap = createdTap else {
+      if !fnComboBindings.isEmpty || !singleModifierBindings.isEmpty {
+        warning = "使用单修饰键或 Fn 组合快捷键需要在系统设置中允许 VoxKey 辅助功能权限"
       }
-      return
+      return false
     }
+
     let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     CGEvent.tapEnable(tap: tap, enable: true)
-    fnEventTap = tap
-    fnRunLoopSource = source
-    startFnTapWatchdog()
+    eventTap = tap
+    eventTapMode = mode
+    tapRunLoopSource = source
+    startTapWatchdog()
+    return true
   }
 
-  private func startFnTapWatchdog() {
-    fnTapWatchdog?.invalidate()
-    fnTapWatchdog = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+  private func handleTapDisabled() {
+    pressedSingleModifiers.removeAll()
+    chordedSingleModifiers.removeAll()
+    isFnPhysicallyDown = false
+    if let tap = eventTap {
+      CGEvent.tapEnable(tap: tap, enable: true)
+    }
+  }
+
+  private func destroyEventTap() {
+    tapWatchdog?.invalidate()
+    tapWatchdog = nil
+    if let tap = eventTap {
+      CGEvent.tapEnable(tap: tap, enable: false)
+      CFMachPortInvalidate(tap)
+    }
+    if let source = tapRunLoopSource {
+      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+      tapRunLoopSource = nil
+    }
+    eventTap = nil
+    eventTapMode = nil
+  }
+
+  private func startTapWatchdog() {
+    tapWatchdog?.invalidate()
+    tapWatchdog = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
       MainActor.assumeIsolated {
-        guard let self, let tap = self.fnEventTap else { return }
-        // macOS 在安全输入（密码框 / 终端安全键盘输入）期间会静默禁用键盘 Tap，离开后不会主动通知恢复。
-        guard !IsSecureEventInputEnabled() else { return }
-        if !CGEvent.tapIsEnabled(tap: tap) {
-          CGEvent.tapEnable(tap: tap, enable: true)
-          if !CGEvent.tapIsEnabled(tap: tap) {
-            self.stopFnEventTap()
-            self.ensureFnEventTapIfNeeded()
+        self?.checkTapHealth()
+      }
+    }
+  }
+
+  private func checkTapHealth() {
+    guard let tap = eventTap else { return }
+    if CGEvent.tapIsEnabled(tap: tap) {
+      tapFailures = 0
+      return
+    }
+    // macOS 在安全输入（密码框 / 终端安全键盘输入）期间会静默禁用键盘 Tap，离开后不会主动通知恢复。
+    guard !IsSecureEventInputEnabled() else { return }
+    pressedSingleModifiers.removeAll()
+    chordedSingleModifiers.removeAll()
+    isFnPhysicallyDown = false
+
+    CGEvent.tapEnable(tap: tap, enable: true)
+    if CGEvent.tapIsEnabled(tap: tap) {
+      tapFailures = 0
+      return
+    }
+
+    tapFailures += 1
+    let currentMode = eventTapMode ?? desiredTapMode
+    if tapFailures < 3 {
+      destroyEventTap()
+      _ = startEventTap(mode: currentMode)
+      return
+    }
+
+    // 连续 3 次拉起失败（常见于旧签名残留的 Input Monitoring 冲突），降级到 NSEvent 监听并在 60 秒后重试。
+    tapFailures = 0
+    tapRetryAfter = Date().addingTimeInterval(60)
+    destroyEventTap()
+    stopChordMonitors()
+    startFallbackMonitors()
+  }
+
+  private func startChordMonitors() {
+    stopChordMonitors()
+    chordGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      MainActor.assumeIsolated {
+        self?.handleChordKeyDown(keyCode: Int64(event.keyCode))
+      }
+    }
+    chordLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+      MainActor.assumeIsolated {
+        self?.handleChordKeyDown(keyCode: Int64(event.keyCode))
+      }
+      return event
+    }
+  }
+
+  private func stopChordMonitors() {
+    if let g = chordGlobalMonitor {
+      NSEvent.removeMonitor(g)
+      chordGlobalMonitor = nil
+    }
+    if let l = chordLocalMonitor {
+      NSEvent.removeMonitor(l)
+      chordLocalMonitor = nil
+    }
+  }
+
+  private func startFallbackMonitors() {
+    if fallbackGlobalMonitor == nil && fallbackLocalMonitor == nil {
+      let mask: NSEvent.EventTypeMask = [.flagsChanged, .keyDown]
+      fallbackGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) {
+        [weak self] event in
+        MainActor.assumeIsolated {
+          self?.handleFallbackNSEvent(event)
+        }
+      }
+      fallbackLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) {
+        [weak self] event in
+        MainActor.assumeIsolated {
+          self?.handleFallbackNSEvent(event)
+        }
+        return event
+      }
+    }
+    if fallbackPollTimer == nil {
+      fallbackPollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) {
+        [weak self] _ in
+        MainActor.assumeIsolated {
+          guard let self, self.needsModifierMonitoring else {
+            self?.stopFallbackMonitors()
+            return
           }
+          guard AXIsProcessTrusted() else { return }
+          if let until = self.tapRetryAfter, Date() < until { return }
+          self.ensureModifierMonitoringIfNeeded()
         }
       }
     }
   }
 
-  private func stopFnEventTap() {
-    fnTapWatchdog?.invalidate()
-    fnTapWatchdog = nil
-    if let tap = fnEventTap {
-      CGEvent.tapEnable(tap: tap, enable: false)
-      CFMachPortInvalidate(tap)
+  private func stopFallbackMonitors() {
+    fallbackPollTimer?.invalidate()
+    fallbackPollTimer = nil
+    if let g = fallbackGlobalMonitor {
+      NSEvent.removeMonitor(g)
+      fallbackGlobalMonitor = nil
     }
-    if let source = fnRunLoopSource {
-      CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+    if let l = fallbackLocalMonitor {
+      NSEvent.removeMonitor(l)
+      fallbackLocalMonitor = nil
     }
-    fnEventTap = nil
-    fnRunLoopSource = nil
-    activeFnSlots.removeAll()
-    pendingSoloFnTask?.cancel()
-    pendingSoloFnTask = nil
-    pendingSoloFnSlot = nil
-    isFnPhysicallyDown = false
+  }
+
+  private func handleFallbackNSEvent(_ event: NSEvent) {
+    guard editing == nil else { return }
+    if event.type == .keyDown {
+      handleChordKeyDown(keyCode: Int64(event.keyCode))
+      return
+    }
+    guard event.type == .flagsChanged else { return }
+    let keyCode = Int64(event.keyCode)
+    let rawFlags = UInt64(event.modifierFlags.rawValue)
+    let cgFlags = nsModifierFlagsToCG(event.modifierFlags)
+    handleModifierFlagsChanged(keyCode: keyCode, rawFlags: rawFlags, cgFlags: cgFlags)
+  }
+
+  private func handleChordKeyDown(keyCode: Int64) {
+    guard keyCode != Self.globeKeyCode else { return }
+    cancelPendingSoloFn()
+    let nonMatchingPressed = pressedSingleModifiers.filter { $0.keyCode != keyCode }
+    guard !nonMatchingPressed.isEmpty else { return }
+    for modifier in nonMatchingPressed {
+      chordedSingleModifiers.insert(modifier)
+      if let slot = singleModifierBindings.first(where: { $0.value == modifier })?.key {
+        downSlots.remove(slot)
+        doubleTapSecondPressSlots.remove(slot)
+        if activeSlot == slot {
+          resetGestureState()
+          Voice.shared.discardIfListening()
+        }
+      }
+    }
   }
 
   private func cancelPendingSoloFn() {
@@ -645,54 +1064,185 @@ enum ShortcutSlot: Hashable, Sendable {
     if flags.contains(.option) { result.insert(.maskAlternate) }
     if flags.contains(.shift) { result.insert(.maskShift) }
     if flags.contains(.command) { result.insert(.maskCommand) }
+    if flags.contains(.function) { result.insert(.maskSecondaryFn) }
     return result
   }
 
-  private func handleFnEvent(type: CGEventType, event: CGEvent) -> Bool {
+  private func handleRecordFlagsChanged(
+    editingSlot: ShortcutSlot, keyCode: Int64, rawFlags: UInt64, cgFlags: CGEventFlags
+  ) {
     let relevantMods: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
-    let flags = event.flags
+    let extra = cgFlags.intersection(relevantMods)
+    let mod = SingleModifierKey(keyCode: keyCode)
+    let isDown = mod?.isDown(rawFlags: rawFlags) ?? false
+
+    if keyCode == 63 || keyCode == 179 {
+      isFnPhysicallyDown = cgFlags.contains(.maskSecondaryFn)
+    } else if !cgFlags.contains(.maskSecondaryFn) {
+      isFnPhysicallyDown = false
+    }
+
+    // 1. Fn 组合录制（如 Fn⇧）
+    if isFnPhysicallyDown {
+      if !extra.isEmpty {
+        recordPendingModifier = nil
+        recordModifierChorded = true
+        fnRecordPendingMods.formUnion(extra)
+        return
+      } else if !fnRecordPendingMods.isEmpty {
+        let committed = fnRecordPendingMods
+        fnRecordPendingMods = []
+        recordPendingModifier = nil
+        set(editingSlot, "Fn" + cgModifierPrefix(committed))
+        return
+      }
+    } else if !fnRecordPendingMods.isEmpty {
+      let committed = fnRecordPendingMods
+      fnRecordPendingMods = []
+      recordPendingModifier = nil
+      set(editingSlot, "Fn" + cgModifierPrefix(committed))
+      return
+    }
+
+    // 2. 单修饰键录制（按下作为候选，若未按其他键并直接松开则提交）
+    guard let mod else { return }
+    if isDown {
+      let anyOtherDown = SingleModifierKey.allCases.contains {
+        $0 != mod && $0.isDown(rawFlags: rawFlags)
+      }
+      if anyOtherDown {
+        recordPendingModifier = nil
+        recordModifierChorded = true
+      } else {
+        recordPendingModifier = mod
+        recordModifierChorded = false
+      }
+    } else {
+      if recordPendingModifier == mod && !recordModifierChorded {
+        recordPendingModifier = nil
+        set(editingSlot, mod.displayName)
+      } else if extra.isEmpty && !isFnPhysicallyDown {
+        recordPendingModifier = nil
+        recordModifierChorded = false
+      }
+    }
+  }
+
+  private func handleModifierFlagsChanged(keyCode: Int64, rawFlags: UInt64, cgFlags: CGEventFlags) {
+    let relevantMods: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
+    let extra = cgFlags.intersection(relevantMods)
     let wasFnDown = isFnPhysicallyDown
 
-    if type == .flagsChanged {
-      let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-      if keyCode == 63 || keyCode == 179 {
-        isFnPhysicallyDown = flags.contains(.maskSecondaryFn)
-      } else if !flags.contains(.maskSecondaryFn) {
-        isFnPhysicallyDown = false
+    if keyCode == 63 || keyCode == 179 {
+      isFnPhysicallyDown = cgFlags.contains(.maskSecondaryFn)
+    } else if !cgFlags.contains(.maskSecondaryFn) {
+      isFnPhysicallyDown = false
+    }
+
+    // 1. Fn + 纯修饰键组合（如 Fn⇧）
+    if !extra.isEmpty {
+      cancelPendingSoloFn()
+      if isFnPhysicallyDown,
+        let modSlot = fnComboBindings.first(where: {
+          $0.value.keyCode == nil && $0.value.extraModifiers == extra
+        })?.key,
+        !activeFnComboSlots.contains(modSlot)
+      {
+        activeFnComboSlots.insert(modSlot)
+        handle(modSlot, true)
       }
     }
 
-    // 录制模式：直接从最底层 CGEvent 捕获单独 Fn、Fn + 修饰键（如 Fn⇧）或 Fn + 任意键
-    if let editingSlot = editing {
-      if type == .flagsChanged {
-        let extra = flags.intersection(relevantMods)
-        if isFnPhysicallyDown {
-          if extra.isEmpty {
-            if !fnRecordPendingMods.isEmpty {
-              // 按住 Fn 期间按过修饰键后松开了修饰键，提交 Fn + 修饰键组合
-              let committed = fnRecordPendingMods
-              fnRecordPendingMods = []
-              fnRecordPendingSolo = false
-              set(editingSlot, "Fn" + cgModifierPrefix(committed))
-            } else {
-              fnRecordPendingSolo = true
-            }
-          } else {
-            fnRecordPendingSolo = false
-            fnRecordPendingMods.formUnion(extra)
-          }
-        } else {
-          if !fnRecordPendingMods.isEmpty {
-            // 先松开了 Fn，提交 Fn + 修饰键组合
-            let committed = fnRecordPendingMods
-            fnRecordPendingMods = []
-            fnRecordPendingSolo = false
-            set(editingSlot, "Fn" + cgModifierPrefix(committed))
-          } else if fnRecordPendingSolo {
-            fnRecordPendingSolo = false
-            set(editingSlot, "Fn")
+    if !cgFlags.contains(.maskSecondaryFn) {
+      if let pending = pendingSoloFnSlot {
+        cancelPendingSoloFn()
+        handle(pending, true)
+        handle(pending, false)
+      }
+      if !activeFnComboSlots.isEmpty {
+        let released = activeFnComboSlots
+        activeFnComboSlots.removeAll()
+        for slot in released {
+          handle(slot, false)
+        }
+      }
+    } else {
+      let releasedModSlots = activeFnComboSlots.filter { slot in
+        guard let binding = fnComboBindings[slot],
+          binding.keyCode == nil, !binding.extraModifiers.isEmpty
+        else { return false }
+        return !cgFlags.contains(binding.extraModifiers)
+      }
+      for slot in releasedModSlots {
+        activeFnComboSlots.remove(slot)
+        handle(slot, false)
+      }
+    }
+
+    // 2. 单修饰键精确左右判定 + 修饰键间 Chord 防误触
+    guard let changedMod = SingleModifierKey(keyCode: keyCode) else { return }
+    let down = changedMod.isDown(rawFlags: rawFlags)
+
+    if down {
+      // 按住某个单修饰键期间又按了另一个修饰键（如 ⌘ + ⇧），视为组合键误触。
+      let otherPressed = pressedSingleModifiers.filter { $0 != changedMod }
+      for other in otherPressed {
+        chordedSingleModifiers.insert(other)
+        if let otherSlot = singleModifierBindings.first(where: { $0.value == other })?.key {
+          downSlots.remove(otherSlot)
+          doubleTapSecondPressSlots.remove(otherSlot)
+          if activeSlot == otherSlot {
+            resetGestureState()
+            Voice.shared.discardIfListening()
           }
         }
+      }
+
+      guard let slot = singleModifierBindings.first(where: { $0.value == changedMod })?.key else {
+        return
+      }
+      // 已经有其他修饰键按着，说明当前是在按组合键，不触发单修饰键。
+      let anyOtherModDown = SingleModifierKey.allCases.contains {
+        $0 != changedMod && $0.isDown(rawFlags: rawFlags)
+      }
+      guard !anyOtherModDown else { return }
+      guard pressedSingleModifiers.insert(changedMod).inserted else { return }
+      chordedSingleModifiers.remove(changedMod)
+
+      if changedMod == .fn && !wasFnDown && !fnComboBindings.isEmpty {
+        // 同时绑定了单键 Fn 与 Fn+组合键时，等待 160ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
+        cancelPendingSoloFn()
+        pendingSoloFnSlot = slot
+        pendingSoloFnTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .milliseconds(160))
+          guard let self, !Task.isCancelled, self.pendingSoloFnSlot == slot else { return }
+          self.pendingSoloFnSlot = nil
+          self.pendingSoloFnTask = nil
+          self.handle(slot, true)
+        }
+      } else {
+        handle(slot, true)
+      }
+    } else {
+      let wasPressed = pressedSingleModifiers.remove(changedMod) != nil
+      let wasChorded = chordedSingleModifiers.remove(changedMod) != nil
+      guard wasPressed, !wasChorded,
+        let slot = singleModifierBindings.first(where: { $0.value == changedMod })?.key
+      else { return }
+      handle(slot, false)
+    }
+  }
+
+  private func handleTapEvent(type: CGEventType, event: CGEvent) -> Bool {
+    let relevantMods: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
+    let flags = event.flags
+
+    // 录制模式：直接从最底层 CGEvent 捕获任意单修饰键、Fn + 修饰键或 Fn + 任意键
+    if let editingSlot = editing {
+      if type == .flagsChanged {
+        let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+        handleRecordFlagsChanged(
+          editingSlot: editingSlot, keyCode: keyCode, rawFlags: flags.rawValue, cgFlags: flags)
         return false
       }
       guard type == .keyDown else { return false }
@@ -700,10 +1250,10 @@ enum ShortcutSlot: Hashable, Sendable {
       if isRepeat { return true }
       let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
       if code == 63 || code == 179 {
-        // 某些键盘/驱动会为 Fn 额外发一次 keyDown，忽略它交由 flagsChanged 处理
         return true
       }
-      fnRecordPendingSolo = false
+      recordPendingModifier = nil
+      recordModifierChorded = true
       fnRecordPendingMods = []
       if code == 53 {
         cancel()
@@ -718,18 +1268,14 @@ enum ShortcutSlot: Hashable, Sendable {
       let hasFn =
         (flags.contains(.maskSecondaryFn) || isFnPhysicallyDown)
         && !isFunctionKey && !isNavigationKey
-      var modPrefix = ""
-      if flags.contains(.maskControl) { modPrefix += "⌃" }
-      if flags.contains(.maskAlternate) { modPrefix += "⌥" }
-      if flags.contains(.maskShift) { modPrefix += "⇧" }
-      if flags.contains(.maskCommand) { modPrefix += "⌘" }
+      let modPrefix = cgModifierPrefix(flags)
       let prefix = (hasFn ? "Fn" : "") + modPrefix
       guard
         hasFn
           || !flags.intersection([.maskControl, .maskAlternate, .maskCommand]).isEmpty
           || isFunctionKey
       else {
-        warning = "请同时按下 ⌘、⌥、⌃ 或 Fn，也可单独按 Fn 或功能键"
+        warning = "请按单个修饰键（如右⌥、右⌘、Fn），或 ⌘/⌥/⌃/Fn 组合键"
         return true
       }
       set(editingSlot, prefix + name)
@@ -740,105 +1286,34 @@ enum ShortcutSlot: Hashable, Sendable {
     case .keyDown:
       let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
       if keyCode == 63 || keyCode == 179 { return false }
-      // 只要在按住 Fn 期间按了任意其他键，就取消尚未触发的单键 Fn 候选
-      cancelPendingSoloFn()
+      handleChordKeyDown(keyCode: keyCode)
       let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
       guard flags.contains(.maskSecondaryFn) || isFnPhysicallyDown else { return false }
       let extra = flags.intersection(relevantMods)
       guard
-        let match = fnBindings.first(where: {
+        let match = fnComboBindings.first(where: {
           $0.value.keyCode == keyCode && $0.value.extraModifiers == extra
         })
       else { return false }
       if !isRepeat {
-        activeFnSlots.insert(match.key)
+        activeFnComboSlots.insert(match.key)
         handle(match.key, true)
       }
       return true
 
     case .keyUp:
       let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-      let matchingActive = activeFnSlots.filter { fnBindings[$0]?.keyCode == keyCode }
+      let matchingActive = activeFnComboSlots.filter { fnComboBindings[$0]?.keyCode == keyCode }
       guard !matchingActive.isEmpty else { return false }
       for slot in matchingActive {
-        activeFnSlots.remove(slot)
+        activeFnComboSlots.remove(slot)
         handle(slot, false)
       }
       return true
 
     case .flagsChanged:
       let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-      let extra = flags.intersection(relevantMods)
-
-      // 1. 单独 Fn 按下
-      if (keyCode == 63 || keyCode == 179), !wasFnDown, isFnPhysicallyDown, extra.isEmpty,
-        let soloSlot = fnBindings.first(where: {
-          $0.value.keyCode == nil && $0.value.extraModifiers.isEmpty
-        })?.key
-      {
-        let hasComboFn = fnBindings.values.contains {
-          $0.keyCode != nil || !$0.extraModifiers.isEmpty
-        }
-        if !hasComboFn {
-          activeFnSlots.insert(soloSlot)
-          handle(soloSlot, true)
-        } else {
-          // 同时绑定了单键 Fn 与 Fn+组合键时，等待 160ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
-          cancelPendingSoloFn()
-          pendingSoloFnSlot = soloSlot
-          pendingSoloFnTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(160))
-            guard let self, !Task.isCancelled, self.pendingSoloFnSlot == soloSlot else { return }
-            self.pendingSoloFnSlot = nil
-            self.pendingSoloFnTask = nil
-            self.activeFnSlots.insert(soloSlot)
-            self.handle(soloSlot, true)
-          }
-        }
-        return false
-      }
-
-      // 2. 按住 Fn 期间又按下了其他修饰键：取消单键 Fn 候选，并匹配 Fn + 纯修饰键组合（如 Fn⇧）
-      if !extra.isEmpty {
-        cancelPendingSoloFn()
-        if isFnPhysicallyDown,
-          let modSlot = fnBindings.first(where: {
-            $0.value.keyCode == nil && $0.value.extraModifiers == extra
-          })?.key,
-          !activeFnSlots.contains(modSlot)
-        {
-          activeFnSlots.insert(modSlot)
-          handle(modSlot, true)
-        }
-      }
-
-      // 3. 松开 Fn 或松开 Fn+修饰键中的任意修饰键
-      if !flags.contains(.maskSecondaryFn) {
-        if let pending = pendingSoloFnSlot {
-          // 在 160ms 消歧窗口内快速点按并松开了单键 Fn，补发一次完整短按
-          cancelPendingSoloFn()
-          handle(pending, true)
-          handle(pending, false)
-        }
-        if !activeFnSlots.isEmpty {
-          let released = activeFnSlots
-          activeFnSlots.removeAll()
-          for slot in released {
-            handle(slot, false)
-          }
-        }
-      } else {
-        let releasedModSlots = activeFnSlots.filter { slot in
-          guard let binding = fnBindings[slot],
-            binding.keyCode == nil, !binding.extraModifiers.isEmpty
-          else { return false }
-          return !flags.contains(binding.extraModifiers)
-        }
-        for slot in releasedModSlots {
-          activeFnSlots.remove(slot)
-          handle(slot, false)
-        }
-      }
+      handleModifierFlagsChanged(keyCode: keyCode, rawFlags: flags.rawValue, cgFlags: flags)
       return false
 
     default:
@@ -872,46 +1347,23 @@ enum ShortcutSlot: Hashable, Sendable {
     warning = ""
     editing = slot
     isFnPhysicallyDown = NSEvent.modifierFlags.contains(.function)
-    fnRecordPendingSolo = false
+    recordPendingModifier = nil
+    recordModifierChorded = false
     fnRecordPendingMods = []
-    ensureFnEventTapIfNeeded()
+    ensureModifierMonitoringIfNeeded()
 
     localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
       [weak self] event in
       guard let self, let editingSlot = self.editing else { return event }
-      // 当底层 CGEventTap 已启用时，flagsChanged 已由 handleFnEvent 处理，避免重复触发
-      if self.fnEventTap != nil { return event }
-      let extra = self.nsModifierFlagsToCG(event.modifierFlags)
-      if event.keyCode == 63 || event.keyCode == 179 {
-        self.isFnPhysicallyDown = event.modifierFlags.contains(.function)
-      } else if !event.modifierFlags.contains(.function) {
-        self.isFnPhysicallyDown = false
-      }
-      if self.isFnPhysicallyDown {
-        if extra.isEmpty {
-          if !self.fnRecordPendingMods.isEmpty {
-            let committed = self.fnRecordPendingMods
-            self.fnRecordPendingMods = []
-            self.fnRecordPendingSolo = false
-            self.set(editingSlot, "Fn" + self.cgModifierPrefix(committed))
-          } else {
-            self.fnRecordPendingSolo = true
-          }
-        } else {
-          self.fnRecordPendingSolo = false
-          self.fnRecordPendingMods.formUnion(extra)
-        }
-      } else {
-        if !self.fnRecordPendingMods.isEmpty {
-          let committed = self.fnRecordPendingMods
-          self.fnRecordPendingMods = []
-          self.fnRecordPendingSolo = false
-          self.set(editingSlot, "Fn" + self.cgModifierPrefix(committed))
-        } else if self.fnRecordPendingSolo {
-          self.fnRecordPendingSolo = false
-          self.set(editingSlot, "Fn")
-        }
-      }
+      // 当底层 activeFnCombo CGEventTap 已启用时，flagsChanged 已由 handleTapEvent 处理，避免重复触发
+      if self.eventTap != nil && self.eventTapMode == .activeFnCombo { return event }
+      let cgFlags = self.nsModifierFlagsToCG(event.modifierFlags)
+      self.handleRecordFlagsChanged(
+        editingSlot: editingSlot,
+        keyCode: Int64(event.keyCode),
+        rawFlags: UInt64(event.modifierFlags.rawValue),
+        cgFlags: cgFlags
+      )
       return event
     }
 
@@ -919,7 +1371,8 @@ enum ShortcutSlot: Hashable, Sendable {
       guard let self, !event.isARepeat else { return nil }
       let code = Int(event.keyCode)
       if code == 63 || code == 179 { return nil }
-      self.fnRecordPendingSolo = false
+      self.recordPendingModifier = nil
+      self.recordModifierChorded = true
       self.fnRecordPendingMods = []
       if code == 53 {
         cancel()
@@ -942,7 +1395,7 @@ enum ShortcutSlot: Hashable, Sendable {
           || event.modifierFlags.intersection([.control, .option, .command]) != []
           || isFunctionKey
       else {
-        warning = "请同时按下 ⌘、⌥、⌃ 或 Fn，也可单独按 Fn 或功能键"
+        warning = "请按单个修饰键（如右⌥、右⌘、Fn），或 ⌘/⌥/⌃/Fn 组合键"
         return nil
       }
       set(slot, prefix + name)
@@ -956,11 +1409,10 @@ enum ShortcutSlot: Hashable, Sendable {
     monitor = nil
     localFlagsMonitor = nil
     editing = nil
-    fnRecordPendingSolo = false
+    recordPendingModifier = nil
+    recordModifierChorded = false
     fnRecordPendingMods = []
-    if fnBindings.isEmpty {
-      stopFnEventTap()
-    }
+    ensureModifierMonitoringIfNeeded()
   }
 }
 

@@ -19,12 +19,17 @@ settings:
     INFOPLIST_KEY_NSMicrophoneUsageDescription: "VoxKey 在你开始听写时录音，并交给所选语音识别服务转写。"
     CODE_SIGN_ENTITLEMENTS: Sources/VoxKey/VoxKey.entitlements
     ENABLE_APP_SANDBOX: NO
+packages:
+  VoxKeyKit:
+    path: Packages/VoxKeyKit
 targets:
   VoxKey:
     type: application
     platform: macOS
     sources:
       - path: Sources/VoxKey
+    dependencies:
+      - package: VoxKeyKit
     settings:
       base:
         PRODUCT_NAME: VoxKey
