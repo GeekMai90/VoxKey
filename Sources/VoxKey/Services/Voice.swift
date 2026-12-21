@@ -1469,20 +1469,35 @@ struct VoiceHUD: View {
   }
 
   private func processingTitle(elapsed: Double, animated: Bool) -> some View {
-    let title = Text("正在处理").font(.system(size: 12, weight: .semibold)).tracking(0.5)
-    // 光带完全离开文字后再循环，短请求也能立即看到第一道光。
-    let x = elapsed.truncatingRemainder(dividingBy: 1.2) * 1.5 - 0.2
-    return title.foregroundStyle(Color(white: animated ? 0.74 : 1))
+    let title = Text("正在处理")
+      .font(.system(size: 12.5, weight: .medium))
+      .tracking(0.8)
+    // 采用缓入缓出扫光曲线与柔和五段高光，模拟 Apple 风格细腻金属扫光，避免生硬色块与模糊外发光。
+    let cycle = 1.45
+    let phase = elapsed.truncatingRemainder(dividingBy: cycle) / cycle
+    let eased = 0.5 - 0.5 * cos(phase * .pi)
+    let center = -0.35 + eased * 1.70
+    let beamHalfWidth = 0.42
+    return title
+      .foregroundStyle(Color.white.opacity(animated ? 0.42 : 0.92))
       .overlay {
         if animated {
-          title.foregroundStyle(
-            LinearGradient(
-              colors: [.clear, .white, .white, .clear],
-              startPoint: UnitPoint(x: x - 0.32, y: 0.35),
-              endPoint: UnitPoint(x: x + 0.32, y: 0.65))
-          )
-          .shadow(color: Color(red: 0.62, green: 0.8, blue: 1), radius: 2.5)
-          .accessibilityHidden(true)
+          title
+            .foregroundStyle(
+              LinearGradient(
+                stops: [
+                  .init(color: .clear, location: 0.0),
+                  .init(color: .white.opacity(0.28), location: 0.25),
+                  .init(color: .white, location: 0.5),
+                  .init(color: .white.opacity(0.28), location: 0.75),
+                  .init(color: .clear, location: 1.0),
+                ],
+                startPoint: UnitPoint(x: center - beamHalfWidth, y: 0.2),
+                endPoint: UnitPoint(x: center + beamHalfWidth, y: 0.8)
+              )
+            )
+            .blendMode(.plusLighter)
+            .accessibilityHidden(true)
         }
       }
   }
