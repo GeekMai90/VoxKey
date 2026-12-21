@@ -76,7 +76,10 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         hotwords: words, texts: context.texts, accuracyFirstOverride: context.accuracyFirstOverride)
       : context
     return try await Self.recognize(
-      service.apiKey, service.resourceID, effectiveContext, audio, onPartialText: onPartialText)
+      service.apiKey, service.resourceID,
+      boostingTableID: service.boostingTableID,
+      correctTableID: service.correctTableID,
+      effectiveContext, audio, onPartialText: onPartialText)
   }
 
   static func sample() throws -> Data {
@@ -101,7 +104,10 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   private static let rollSilenceBytes = bytesPerSecond / 2
 
   private static func recognize(
-    _ key: String, _ resource: String, _ context: SpeechContext, _ audio: AsyncStream<Data>,
+    _ key: String, _ resource: String,
+    boostingTableID: String = "",
+    correctTableID: String = "",
+    _ context: SpeechContext, _ audio: AsyncStream<Data>,
     onPartialText: (@Sendable (String) -> Void)?
   ) async throws -> String {
     var iterator = audio.makeAsyncIterator()
@@ -118,7 +124,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       if fullAudio.count <= maxBatchSegmentBytes {
         var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
         return try await recognizeSingleSession(
-          key, resource, context, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true,
+          key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
+          context, firstChunk: fullAudio, iterator: &emptyIt, pacedBatch: true,
           onPartialText: onPartialText)
       }
       let segments = splitAtSilence(fullAudio, maxSegmentBytes: maxBatchSegmentBytes)
@@ -131,7 +138,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
             do {
               var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
               let text = try await recognizeSingleSession(
-                key, resource, context, firstChunk: segment, iterator: &emptyIt, pacedBatch: true,
+                key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
+                context, firstChunk: segment, iterator: &emptyIt, pacedBatch: true,
                 onPartialText: nil)
               return (index, text.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch let error as VoxError where !error.retryable {
@@ -188,7 +196,8 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
           throw VoxError("未检测到语音", retryable: false)
         }
         return try await recognizeSingleSession(
-          key, resource, context, firstChunk: first, iterator: &segIt, pacedBatch: false,
+          key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
+          context, firstChunk: first, iterator: &segIt, pacedBatch: false,
           onPartialText: segmentCallback)
       }
       return (pipe.continuation, task)
@@ -315,7 +324,10 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   }
 
   private static func recognizeSingleSession(
-    _ key: String, _ resource: String, _ context: SpeechContext,
+    _ key: String, _ resource: String,
+    boostingTableID: String,
+    correctTableID: String,
+    _ context: SpeechContext,
     firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator,
     pacedBatch: Bool,
     onPartialText: (@Sendable (String) -> Void)?
@@ -349,9 +361,21 @@ struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       corpusContext["context_type"] = "dialog_ctx"
       corpusContext["context_data"] = context.texts.map { ["text": $0] }
     }
+    var corpus: [String: Any] = [:]
     if !corpusContext.isEmpty {
       let corpusData = try JSONSerialization.data(withJSONObject: corpusContext)
-      settings["corpus"] = ["context": String(decoding: corpusData, as: UTF8.self)]
+      corpus["context"] = String(decoding: corpusData, as: UTF8.self)
+    }
+    let trimmedBoostingID = boostingTableID.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedBoostingID.isEmpty {
+      corpus["boosting_table_id"] = trimmedBoostingID
+    }
+    let trimmedCorrectID = correctTableID.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmedCorrectID.isEmpty {
+      corpus["correct_table_id"] = trimmedCorrectID
+    }
+    if !corpus.isEmpty {
+      settings["corpus"] = corpus
     }
 
     let config = try JSONSerialization.data(withJSONObject: [

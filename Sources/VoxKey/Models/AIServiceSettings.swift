@@ -25,17 +25,38 @@ struct SpeechService: Codable, Equatable, Identifiable, Sendable {
   var provider: SpeechServiceProvider
   var apiKey: String
   var resourceID: String
+  var boostingTableID: String
+  var correctTableID: String
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, provider, apiKey, resourceID, boostingTableID, correctTableID
+  }
 
   init(
     id: UUID = UUID(), name: String = SpeechServiceProvider.doubao.title,
     provider: SpeechServiceProvider = .doubao, apiKey: String = "",
-    resourceID: String = SpeechServiceProvider.doubao.defaultResourceID
+    resourceID: String = SpeechServiceProvider.doubao.defaultResourceID,
+    boostingTableID: String = "",
+    correctTableID: String = ""
   ) {
     self.id = id
     self.name = name
     self.provider = provider
     self.apiKey = apiKey
     self.resourceID = resourceID
+    self.boostingTableID = boostingTableID
+    self.correctTableID = correctTableID
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    provider = try container.decodeIfPresent(SpeechServiceProvider.self, forKey: .provider) ?? .doubao
+    name = try container.decodeIfPresent(String.self, forKey: .name) ?? provider.title
+    apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+    resourceID = try container.decodeIfPresent(String.self, forKey: .resourceID) ?? provider.defaultResourceID
+    boostingTableID = try container.decodeIfPresent(String.self, forKey: .boostingTableID) ?? ""
+    correctTableID = try container.decodeIfPresent(String.self, forKey: .correctTableID) ?? ""
   }
 }
 
