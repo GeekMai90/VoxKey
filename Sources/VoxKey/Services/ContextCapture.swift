@@ -234,10 +234,31 @@ enum ContextCapture {
 
     if !appName.isEmpty || !windowTitle.isEmpty {
       let header = [appName, windowTitle].filter { !$0.isEmpty }.joined(separator: " — ")
-      items.append(header)
+      items.insert(header, at: 0)
     }
 
-    return trimToTokenBudget(items, budget: maxTokenBudget)
+    let deduplicated = deduplicateLines(items)
+    return trimToTokenBudget(deduplicated, budget: maxTokenBudget)
+  }
+
+  /// 对上下文条目执行保序行级去重，去除重复的界面标签与冗余文本，节省 800-token 预算。
+  static func deduplicateLines(_ items: [String]) -> [String] {
+    var seen = Set<String>()
+    var result: [String] = []
+    for item in items {
+      var keptLines: [String] = []
+      for rawLine in item.components(separatedBy: .newlines) {
+        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !line.isEmpty else { continue }
+        if seen.insert(line).inserted {
+          keptLines.append(line)
+        }
+      }
+      if !keptLines.isEmpty {
+        result.append(keptLines.joined(separator: "\n"))
+      }
+    }
+    return result
   }
 
   private static func isSecureField(_ element: AXUIElement) -> Bool {
