@@ -6,13 +6,45 @@ struct MarkdownContentView: View {
   var lineSpacing: CGFloat = 4.5
   var isDarkHUD: Bool = false
 
+  private enum ColumnAlignment {
+    case leading
+    case center
+    case trailing
+
+    var horizontalAlignment: HorizontalAlignment {
+      switch self {
+      case .leading: .leading
+      case .center: .center
+      case .trailing: .trailing
+      }
+    }
+
+    var textAlignment: TextAlignment {
+      switch self {
+      case .leading: .leading
+      case .center: .center
+      case .trailing: .trailing
+      }
+    }
+
+    var frameAlignment: Alignment {
+      switch self {
+      case .leading: .leading
+      case .center: .center
+      case .trailing: .trailing
+      }
+    }
+  }
+
   private enum Block: Identifiable {
     case heading(id: Int, level: Int, text: String)
     case paragraph(id: Int, text: String)
     case bulletItem(id: Int, indent: Int, text: String)
+    case taskItem(id: Int, indent: Int, checked: Bool, text: String)
     case orderedItem(id: Int, indent: Int, number: String, text: String)
     case quote(id: Int, text: String)
     case codeBlock(id: Int, language: String?, code: String)
+    case table(id: Int, headers: [String], alignments: [ColumnAlignment], rows: [[String]])
     case divider(id: Int)
 
     var id: Int {
@@ -20,9 +52,11 @@ struct MarkdownContentView: View {
       case .heading(let id, _, _),
         .paragraph(let id, _),
         .bulletItem(let id, _, _),
+        .taskItem(let id, _, _, _),
         .orderedItem(let id, _, _, _),
         .quote(let id, _),
         .codeBlock(let id, _, _),
+        .table(let id, _, _, _),
         .divider(let id):
         id
       }
@@ -84,6 +118,24 @@ struct MarkdownContentView: View {
       }
       .padding(.leading, CGFloat(indent) * 14)
 
+    case .taskItem(_, let indent, let checked, let text):
+      HStack(alignment: .firstTextBaseline, spacing: 7) {
+        Image(systemName: checked ? "checkmark.square.fill" : "square")
+          .font(.system(size: max(12, fontSize - 1)))
+          .foregroundStyle(
+            checked
+              ? (isDarkHUD ? Color(red: 0.36, green: 0.88, blue: 0.56) : Color.accentColor)
+              : secondaryTextColor
+          )
+        inlineText(text)
+          .font(.system(size: fontSize))
+          .foregroundStyle(checked ? secondaryTextColor : primaryTextColor)
+          .strikethrough(checked)
+          .lineSpacing(lineSpacing)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .padding(.leading, CGFloat(indent) * 14)
+
     case .orderedItem(_, let indent, let number, let text):
       HStack(alignment: .firstTextBaseline, spacing: 6) {
         Text(number + ".")
@@ -130,11 +182,75 @@ struct MarkdownContentView: View {
       .padding(.vertical, 9)
       .background(codeBackgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
+    case .table(_, let headers, let alignments, let rows):
+      tableView(headers: headers, alignments: alignments, rows: rows)
+
     case .divider:
       Divider()
         .overlay(isDarkHUD ? Color.white.opacity(0.14) : Color.primary.opacity(0.12))
         .padding(.vertical, 2)
     }
+  }
+
+  private func tableView(
+    headers: [String],
+    alignments: [ColumnAlignment],
+    rows: [[String]]
+  ) -> some View {
+    let borderColor = isDarkHUD ? Color.white.opacity(0.12) : Color.primary.opacity(0.12)
+    let headerBackground = isDarkHUD ? Color.white.opacity(0.08) : Color.primary.opacity(0.06)
+    let zebraBackground = isDarkHUD ? Color.white.opacity(0.025) : Color.primary.opacity(0.02)
+    let cellFontSize = max(12, fontSize - 1)
+    let colCount = headers.count
+
+    return ScrollView(.horizontal, showsIndicators: colCount > 4) {
+      Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+        GridRow {
+          ForEach(0..<colCount, id: \.self) { col in
+            let align = col < alignments.count ? alignments[col] : .leading
+            inlineText(headers[col])
+              .font(.system(size: cellFontSize, weight: .semibold))
+              .foregroundStyle(primaryTextColor)
+              .multilineTextAlignment(align.textAlignment)
+              .lineSpacing(3)
+              .frame(maxWidth: .infinity, alignment: align.frameAlignment)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 8)
+              .background(headerBackground)
+          }
+        }
+
+        ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+          Rectangle()
+            .fill(borderColor)
+            .frame(height: 0.75)
+            .gridCellUnsizedAxes(.horizontal)
+
+          GridRow {
+            ForEach(0..<colCount, id: \.self) { col in
+              let align = col < alignments.count ? alignments[col] : .leading
+              let value = col < row.count ? row[col] : ""
+              inlineText(value)
+                .font(.system(size: cellFontSize))
+                .foregroundStyle(primaryTextColor)
+                .multilineTextAlignment(align.textAlignment)
+                .lineSpacing(3)
+                .frame(maxWidth: .infinity, alignment: align.frameAlignment)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(rowIndex.isMultiple(of: 2) ? Color.clear : zebraBackground)
+            }
+          }
+        }
+      }
+      .frame(minWidth: colCount <= 4 ? 460 : CGFloat(colCount) * 130, alignment: .leading)
+      .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .strokeBorder(borderColor, lineWidth: 0.75)
+      )
+    }
+    .padding(.vertical, 2)
   }
 
   private func headingSize(for level: Int) -> CGFloat {
@@ -178,13 +294,14 @@ struct MarkdownContentView: View {
         continue
       }
 
-      // 围栏代码块
-      if trimmed.hasPrefix("```") {
+      // 围栏代码块（支持 ``` 与 ~~~）
+      if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+        let fence = trimmed.hasPrefix("```") ? "```" : "~~~"
         let language = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
         index += 1
         var codeLines: [String] = []
         while index < lines.count {
-          if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+          if lines[index].trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
             index += 1
             break
           }
@@ -196,6 +313,18 @@ struct MarkdownContentView: View {
             id: makeID(),
             language: language.isEmpty ? nil : language,
             code: codeLines.joined(separator: "\n")))
+        continue
+      }
+
+      // GFM 表格（表头行 + 分隔对齐行 + 数据行）
+      if let table = parseTable(startingAt: index, in: lines) {
+        blocks.append(
+          .table(
+            id: makeID(),
+            headers: table.headers,
+            alignments: table.alignments,
+            rows: table.rows))
+        index = table.nextIndex
         continue
       }
 
@@ -228,6 +357,13 @@ struct MarkdownContentView: View {
         continue
       }
 
+      // 任务列表项（- [ ] / - [x]）
+      if let (indent, checked, itemText) = parseTaskItem(rawLine) {
+        blocks.append(.taskItem(id: makeID(), indent: indent, checked: checked, text: itemText))
+        index += 1
+        continue
+      }
+
       // 无序列表项
       if let (indent, itemText) = parseBulletItem(rawLine) {
         blocks.append(.bulletItem(id: makeID(), indent: indent, text: itemText))
@@ -250,11 +386,14 @@ struct MarkdownContentView: View {
         let nextTrimmed = nextRaw.trimmingCharacters(in: .whitespaces)
         if nextTrimmed.isEmpty
           || nextTrimmed.hasPrefix("```")
+          || nextTrimmed.hasPrefix("~~~")
           || nextTrimmed.hasPrefix(">")
           || isHorizontalRule(nextTrimmed)
           || parseHeading(nextTrimmed) != nil
+          || parseTaskItem(nextRaw) != nil
           || parseBulletItem(nextRaw) != nil
           || parseOrderedItem(nextRaw) != nil
+          || isTableStart(at: index, in: lines)
         {
           break
         }
@@ -290,6 +429,90 @@ struct MarkdownContentView: View {
       total + (ch == "\t" ? 2 : 1)
     }
     return min(3, spaces / 2)
+  }
+
+  private static func parseTaskItem(_ line: String) -> (Int, Bool, String)? {
+    let indent = leadingIndentLevel(line)
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    for bullet in ["- ", "* ", "+ "] {
+      guard trimmed.hasPrefix(bullet) else { continue }
+      let rest = trimmed.dropFirst(bullet.count)
+      if rest.hasPrefix("[ ] ") {
+        return (indent, false, String(rest.dropFirst(4)))
+      }
+      if rest.hasPrefix("[x] ") || rest.hasPrefix("[X] ") {
+        return (indent, true, String(rest.dropFirst(4)))
+      }
+    }
+    return nil
+  }
+
+  private static func splitTableCells(_ line: String) -> [String]? {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    guard trimmed.contains("|") else { return nil }
+    var inner = trimmed
+    if inner.hasPrefix("|") { inner.removeFirst() }
+    if inner.hasSuffix("|") { inner.removeLast() }
+    let cells = inner.split(separator: "|", omittingEmptySubsequences: false).map {
+      $0.trimmingCharacters(in: .whitespaces)
+    }
+    return cells.count >= 2 ? cells : nil
+  }
+
+  private static func parseTableSeparator(_ line: String) -> [ColumnAlignment]? {
+    guard let cells = splitTableCells(line) else { return nil }
+    var alignments: [ColumnAlignment] = []
+    for cell in cells {
+      guard !cell.isEmpty else { return nil }
+      let startsColon = cell.hasPrefix(":")
+      let endsColon = cell.hasSuffix(":")
+      let core = cell.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+      guard core.count >= 3, core.allSatisfy({ $0 == "-" }) else { return nil }
+      if startsColon && endsColon {
+        alignments.append(.center)
+      } else if endsColon {
+        alignments.append(.trailing)
+      } else {
+        alignments.append(.leading)
+      }
+    }
+    return alignments
+  }
+
+  private static func isTableStart(at index: Int, in lines: [String]) -> Bool {
+    guard index + 1 < lines.count,
+      let headers = splitTableCells(lines[index]),
+      let alignments = parseTableSeparator(lines[index + 1])
+    else { return false }
+    return headers.count == alignments.count
+  }
+
+  private static func parseTable(
+    startingAt startIndex: Int,
+    in lines: [String]
+  ) -> (headers: [String], alignments: [ColumnAlignment], rows: [[String]], nextIndex: Int)? {
+    guard startIndex + 1 < lines.count,
+      let headers = splitTableCells(lines[startIndex]),
+      let alignments = parseTableSeparator(lines[startIndex + 1]),
+      headers.count == alignments.count
+    else { return nil }
+
+    var rows: [[String]] = []
+    var cursor = startIndex + 2
+    while cursor < lines.count {
+      let trimmed = lines[cursor].trimmingCharacters(in: .whitespaces)
+      if trimmed.isEmpty { break }
+      guard let cells = splitTableCells(trimmed) else { break }
+      var normalized = cells
+      if normalized.count < headers.count {
+        normalized.append(contentsOf: Array(repeating: "", count: headers.count - normalized.count))
+      } else if normalized.count > headers.count {
+        normalized = Array(normalized.prefix(headers.count))
+      }
+      rows.append(normalized)
+      cursor += 1
+    }
+    return (headers, alignments, rows, cursor)
   }
 
   private static func parseBulletItem(_ line: String) -> (Int, String)? {

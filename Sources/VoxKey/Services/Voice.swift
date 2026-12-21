@@ -349,6 +349,8 @@ private struct RecordingWaveform {
   private var limit: Task<Void, Never>?
   private var localEscapeMonitor: Any?
   private var globalEscapeMonitor: Any?
+  private var askLocalEscapeMonitor: Any?
+  private var askGlobalEscapeMonitor: Any?
   @ObservationIgnored private var audio = Data()
   @ObservationIgnored private var latestPartialTranscript = ""
   private var generation = UUID()
@@ -437,14 +439,14 @@ private struct RecordingWaveform {
     cancel()
   }
   func handleEscapePress() {
-    guard active != nil else { return }
+    guard active != nil || isAskResult else { return }
     if escapeConfirmToast {
       cancel()
       return
     }
     escapeConfirmTask?.cancel()
     escapeConfirmToast = true
-    if panel?.isVisible != true { show() }
+    if active != nil && panel?.isVisible != true { show() }
     let currentGeneration = generation
     escapeConfirmTask = Task { @MainActor [weak self] in
       try? await Task.sleep(for: .milliseconds(Self.escapeConfirmWindowMilliseconds))
@@ -708,7 +710,11 @@ private struct RecordingWaveform {
               (action == .dictation ? activeMode?.textServiceID : nil)
               .flatMap { id in services.textServices.first { $0.id == id } }
               ?? services.activeTextService
-            if (action == .translate
+            if action == .ask, let quickAskService = services.activeQuickAskService,
+              quickAskService.isConfigured
+            {
+              quickAskService.provider.makeAdapter().warmUp(service: quickAskService)
+            } else if (action == .translate
               || (action == .dictation && (activeMode?.effectivePolishActive ?? true))),
               let textService = warmTextService
             {
@@ -1047,6 +1053,8 @@ private struct RecordingWaveform {
             isError = false
             isAskResult = true
             status = "快速问答"
+            SoundFeedback.shared.playStop()
+            monitorAskEscape()
           case .translate:
             isError = insertion == .unconfirmed
             isAskResult = false
@@ -1156,7 +1164,34 @@ private struct RecordingWaveform {
       }
     }
   }
+  private func monitorAskEscape() {
+    clearAskEscapeMonitors()
+    // 问答结果浮窗展示时监听全局/本地双击 Esc（不吞掉其他应用的单次 Esc）。
+    askLocalEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) {
+      [weak self] event in
+      guard let self, self.isAskResult, self.active == nil, event.keyCode == 53 else {
+        return event
+      }
+      self.handleEscapePress()
+      return nil
+    }
+    askGlobalEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) {
+      [weak self] event in
+      guard event.keyCode == 53 else { return }
+      Task { @MainActor [weak self] in
+        guard let self, self.isAskResult, self.active == nil else { return }
+        self.handleEscapePress()
+      }
+    }
+  }
+  private func clearAskEscapeMonitors() {
+    if let askLocalEscapeMonitor { NSEvent.removeMonitor(askLocalEscapeMonitor) }
+    if let askGlobalEscapeMonitor { NSEvent.removeMonitor(askGlobalEscapeMonitor) }
+    askLocalEscapeMonitor = nil
+    askGlobalEscapeMonitor = nil
+  }
   private func clearEscapeMonitors() {
+    clearAskEscapeMonitors()
     HotKeys.shared.setEscapeInterceptActive(false)
     escapeConfirmTask?.cancel()
     escapeConfirmTask = nil
@@ -1211,21 +1246,23 @@ private struct RecordingWaveform {
         ), display: true)
       panel.orderFrontRegardless()
     } else {
-      // 先保持胶囊收起态并对齐底部锚点，再在下一帧由小胶囊原地平滑展开成矩形浮窗。
+      // 先保持胶囊收起态并对齐底部锚点，待一帧提交后再由小胶囊原地丝滑撑开成大卡片。
+      // 问答浮窗四周预留 36pt 阴影缓冲，避免阴影在白色背景下被 NSPanel 矩形边界裁出灰框。
       hudExpanded = false
-      let width: CGFloat = isAskResult ? 564 : 432
-      let height: CGFloat = isAskResult ? 500 : (result.isEmpty ? 132 : 292)
+      let width: CGFloat = isAskResult ? 652 : 456
+      let height: CGFloat = isAskResult ? 672 : (result.isEmpty ? 156 : 316)
+      let yOffset: CGFloat = isAskResult ? max(24, bottomMargin - 16) : bottomMargin
       panel.setFrame(
         NSRect(
-          x: screen.midX - width / 2, y: screen.minY + bottomMargin, width: width, height: height
+          x: screen.midX - width / 2, y: screen.minY + yOffset, width: width, height: height
         ), display: true)
       panel.orderFrontRegardless()
       let currentGeneration = generation
       let shouldAutoDismiss = isError && result.isEmpty && retry == nil
       Task { @MainActor in
-        await Task.yield()
+        try? await Task.sleep(for: .milliseconds(16))
         guard self.generation == currentGeneration, self.active == nil else { return }
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.82)) {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
           self.hudExpanded = true
         }
         if shouldAutoDismiss {
@@ -1251,12 +1288,16 @@ private final class ModeMenuHandler: NSObject {
 struct VoiceHUD: View {
   let voice: Voice
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var askCopied = false
+  @State private var copyHover = false
+  @State private var closeHover = false
+  @State private var copyResetTask: Task<Void, Never>?
   private let capsuleWidth: CGFloat = 144
   private let capsuleHeight: CGFloat = 36
   private let previewWidth: CGFloat = 380
 
   private var expandedWidth: CGFloat {
-    voice.isAskResult ? 520 : 388
+    voice.isAskResult ? 580 : 388
   }
 
   private var isExpanded: Bool {
@@ -1275,9 +1316,13 @@ struct VoiceHUD: View {
   }
 
   private var cornerRadius: CGFloat {
-    if isExpanded { return 20 }
+    if isExpanded { return voice.isAskResult ? 22 : 20 }
     if isLivePreviewExpanded { return 18 }
     return capsuleHeight / 2
+  }
+
+  private var usesRainbowRim: Bool {
+    !isExpanded || voice.isAskResult
   }
 
   private var liveTranscriptAttributed: AttributedString {
@@ -1301,11 +1346,11 @@ struct VoiceHUD: View {
 
   var body: some View {
     VStack(spacing: 8) {
-      if !isExpanded, voice.active != nil, voice.escapeConfirmToast {
+      if (voice.active != nil || (isExpanded && voice.isAskResult)), voice.escapeConfirmToast {
         HStack(spacing: 5) {
           Image(systemName: "escape")
             .font(.system(size: 10, weight: .semibold))
-          Text("再按一次 Esc 取消")
+          Text(voice.active != nil ? "再按一次 Esc 取消" : "再按一次 Esc 关闭")
             .font(.system(size: 11, weight: .semibold))
             .lineLimit(1)
         }
@@ -1335,16 +1380,22 @@ struct VoiceHUD: View {
 
       ZStack {
       RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        .fill(isExpanded ? Color(white: 0.08) : Color.black)
+        .fill(isExpanded && !voice.isAskResult ? Color(white: 0.08) : Color.black)
         .shadow(
-          color: .black.opacity(isExpanded ? 0.36 : (isLivePreviewExpanded ? 0.28 : 0.18)),
-          radius: isExpanded ? 18 : (isLivePreviewExpanded ? 14 : 6),
-          y: isExpanded ? 8 : (isLivePreviewExpanded ? 6 : 2)
+          color: .black.opacity(isExpanded ? 0.28 : (isLivePreviewExpanded ? 0.24 : 0.18)),
+          radius: isExpanded ? 14 : (isLivePreviewExpanded ? 12 : 6),
+          y: isExpanded ? 6 : (isLivePreviewExpanded ? 5 : 2)
         )
 
       if isExpanded {
-        expandedContent
-          .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+        Group {
+          if voice.isAskResult {
+            askExpandedContent
+          } else {
+            expandedContent
+          }
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
       } else if voice.active != nil {
         VStack(spacing: 0) {
           if isLivePreviewExpanded {
@@ -1387,15 +1438,16 @@ struct VoiceHUD: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
       } else {
-        // 展开前首帧的深色胶囊占位，与胶囊态尺寸一致以实现无缝灵动岛展开
-        Color.clear
+        // 展开前首帧保持「正在处理」胶囊态，实现无缝灵动岛原地撑开
+        processingTitle(elapsed: 0, animated: false)
           .frame(width: capsuleWidth, height: capsuleHeight)
       }
 
-      if !isExpanded {
+      if usesRainbowRim {
         TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
-          rim(angle: .degrees(reduceMotion ? 0 : elapsed * 30))
+          let speed = (isExpanded && voice.isAskResult) ? 8.0 : 30.0
+          rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
         }
         .allowsHitTesting(false)
       } else {
@@ -1409,7 +1461,7 @@ struct VoiceHUD: View {
     .frame(minHeight: capsuleHeight)
     .fixedSize(horizontal: true, vertical: true)
     }
-    .padding(isExpanded ? 20 : (isLivePreviewExpanded ? 12 : 6))
+    .padding(isExpanded ? (voice.isAskResult ? 36 : 28) : (isLivePreviewExpanded ? 12 : 6))
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     .animation(
       reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.82),
@@ -1422,7 +1474,7 @@ struct VoiceHUD: View {
     .animation(.easeOut(duration: 0.18), value: voice.modeSwitchToast)
     .animation(.easeOut(duration: 0.16), value: voice.escapeConfirmToast)
     .onExitCommand {
-      if voice.active != nil {
+      if voice.active != nil || voice.isAskResult {
         voice.handleEscapePress()
       } else {
         voice.cancel()
@@ -1461,6 +1513,171 @@ struct VoiceHUD: View {
         processingTitle(
           elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
       }
+    }
+  }
+
+  private var askCloseButton: some View {
+    Button {
+      voice.cancel()
+    } label: {
+      Image(systemName: "xmark")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(closeHover ? 0.96 : 0.72))
+        .frame(width: 26, height: 26)
+        .background(
+          Color.white.opacity(closeHover ? 0.16 : 0.08),
+          in: Circle()
+        )
+        .overlay(
+          Circle()
+            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+        )
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .onHover { closeHover = $0 }
+    .help("关闭（或双击 Esc）")
+    .accessibilityLabel("关闭")
+  }
+
+  private var askExpandedContent: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if !voice.original.isEmpty {
+        VStack(alignment: .leading, spacing: 7) {
+          HStack(spacing: 6) {
+            Image(systemName: "bubble.left.fill")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(Color.white.opacity(0.52))
+            Text("问题")
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.56))
+            Spacer(minLength: 0)
+            askCloseButton
+          }
+
+          ScrollView {
+            Text(voice.original)
+              .font(.system(size: 13.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.92))
+              .lineSpacing(4)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .frame(maxHeight: 72)
+          .fixedSize(horizontal: false, vertical: voice.original.count < 85)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 11)
+        .padding(.bottom, 12)
+        .background(
+          Color.white.opacity(0.055),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+        )
+      }
+
+      if !voice.result.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
+            Text("回答")
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.56))
+            Spacer(minLength: 0)
+
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(voice.result, forType: .string)
+              copyResetTask?.cancel()
+              withAnimation(.easeOut(duration: 0.18)) {
+                askCopied = true
+              }
+              copyResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                  askCopied = false
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: askCopied ? "checkmark" : "doc.on.doc")
+                  .font(.system(size: 11.5, weight: .semibold))
+                if askCopied {
+                  Text("已复制")
+                    .font(.system(size: 11, weight: .medium))
+                }
+              }
+              .foregroundStyle(
+                askCopied
+                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
+                  : Color.white.opacity(copyHover ? 0.96 : 0.72)
+              )
+              .frame(minWidth: 26, minHeight: 26)
+              .padding(.horizontal, askCopied ? 10 : 0)
+              .background(
+                askCopied
+                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+                  : Color.white.opacity(copyHover ? 0.16 : 0.08),
+                in: Capsule()
+              )
+              .overlay(
+                Capsule()
+                  .strokeBorder(
+                    askCopied
+                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+                      : Color.white.opacity(0.10),
+                    lineWidth: 0.75
+                  )
+              )
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { copyHover = $0 }
+            .help("复制回答")
+            .accessibilityLabel("复制回答")
+
+            if voice.original.isEmpty {
+              askCloseButton
+            }
+          }
+
+          ScrollView {
+            MarkdownContentView(
+              markdown: voice.result,
+              fontSize: 14,
+              lineSpacing: 5,
+              isDarkHUD: true
+            )
+          }
+          .frame(maxHeight: 380)
+          .fixedSize(horizontal: false, vertical: voice.result.count < 360)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+        .background(
+          Color.white.opacity(0.075),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
+      }
+    }
+    .padding(16)
+    .onDisappear {
+      copyResetTask?.cancel()
+      copyResetTask = nil
+      askCopied = false
+      copyHover = false
+      closeHover = false
     }
   }
 
@@ -1614,13 +1831,16 @@ struct VoiceHUD: View {
         .init(color: ice, location: 1),
       ], center: .center, angle: angle)
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let strokeWidth: CGFloat = isExpanded ? 1.25 : (isLivePreviewExpanded ? 1.0 : 1.5)
+    let glowWidth: CGFloat = isExpanded ? 2.5 : (isLivePreviewExpanded ? 2.0 : 3.0)
+    let glowOpacity: Double = isExpanded ? 0.30 : (isLivePreviewExpanded ? 0.28 : 0.42)
     return shape
-      .strokeBorder(gradient, lineWidth: isLivePreviewExpanded ? 1.0 : 1.5)
+      .strokeBorder(gradient, lineWidth: strokeWidth)
       .background(
         shape
-          .strokeBorder(gradient, lineWidth: isLivePreviewExpanded ? 2.0 : 3.0)
-          .blur(radius: 2)
-          .opacity(isLivePreviewExpanded ? 0.28 : 0.42)
+          .strokeBorder(gradient, lineWidth: glowWidth)
+          .blur(radius: isExpanded ? 2.5 : 2)
+          .opacity(glowOpacity)
       )
   }
 

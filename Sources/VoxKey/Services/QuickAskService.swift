@@ -1,8 +1,13 @@
 import Foundation
 
 protocol QuickAskProviderAdapter: Sendable {
+  func warmUp(service: QuickAskService)
   func validate(service: QuickAskService) async throws -> String
   func ask(service: QuickAskService, question: String) async throws -> String
+}
+
+extension QuickAskProviderAdapter {
+  func warmUp(service: QuickAskService) {}
 }
 
 enum QuickAskPrompts {
@@ -167,12 +172,31 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       }
     }
 
+    struct Reasoning: Encodable {
+      let effort: String
+    }
+
     let model: String
     let instructions: String
     let input: [InputMessage]
     let tools: [WebSearchTool]?
+    let reasoning: Reasoning?
+    let serviceTier: String?
     let store = false
     let stream = true
+
+    enum CodingKeys: String, CodingKey {
+      case model, instructions, input, tools, reasoning, store, stream
+      case serviceTier = "service_tier"
+    }
+  }
+
+  func warmUp(service: QuickAskService) {
+    guard let auth = service.chatGPTAuth, auth.isValid else { return }
+    var request = URLRequest(url: Self.modelsEndpoint, timeoutInterval: 10)
+    request.httpMethod = "HEAD"
+    request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+    Self.session.dataTask(with: request).resume()
   }
 
   func validate(service: QuickAskService) async throws -> String {
@@ -180,7 +204,8 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       service: service,
       instructions: "你是连接测试助手。",
       userText: "只回复 OK。",
-      useWebSearch: false)
+      useWebSearch: false,
+      reasoningEffort: service.reasoningEffort)
     guard !result.isEmpty else { throw VoxError("ChatGPT 没有返回测试结果") }
     let suffix = service.enableWebSearch ? "（已开启联网搜索）" : ""
     return "连接成功 · \(service.model)\(suffix)"
@@ -191,14 +216,16 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       service: service,
       instructions: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
       userText: QuickAskPrompts.userPrompt(for: question),
-      useWebSearch: service.enableWebSearch)
+      useWebSearch: service.enableWebSearch,
+      reasoningEffort: service.reasoningEffort)
   }
 
   private func send(
     service: QuickAskService,
     instructions: String,
     userText: String,
-    useWebSearch: Bool
+    useWebSearch: Bool,
+    reasoningEffort: ChatGPTReasoningEffort
   ) async throws -> String {
     let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else { throw VoxError("请填写 ChatGPT 模型名称") }
@@ -212,7 +239,8 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     do {
       return try await executeRequest(
         auth: auth, model: model, instructions: instructions, userText: userText,
-        useWebSearch: useWebSearch)
+        useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
+        enableFastMode: service.enableFastMode)
     } catch let error as ChatGPTHTTPUnauthorized {
       guard !auth.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         throw VoxError(error.message)
@@ -220,7 +248,8 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       auth = try await ChatGPTAuthService.refresh(session: auth, serviceID: service.id)
       return try await executeRequest(
         auth: auth, model: model, instructions: instructions, userText: userText,
-        useWebSearch: useWebSearch)
+        useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
+        enableFastMode: service.enableFastMode)
     }
   }
 
@@ -233,35 +262,57 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     model: String,
     instructions: String,
     userText: String,
-    useWebSearch: Bool
+    useWebSearch: Bool,
+    reasoningEffort: ChatGPTReasoningEffort,
+    enableFastMode: Bool
   ) async throws -> String {
-    var request = URLRequest(url: Self.endpoint, timeoutInterval: 120)
-    request.httpMethod = "POST"
-    request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
-    request.setValue(ChatGPTAuthService.originator, forHTTPHeaderField: "originator")
-    if let accountID = auth.accountID, !accountID.isEmpty {
-      request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
+    func perform(effort: String?, serviceTier: String?) async throws -> (Data, HTTPURLResponse) {
+      var request = URLRequest(url: Self.endpoint, timeoutInterval: 120)
+      request.httpMethod = "POST"
+      request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+      request.setValue("responses=experimental", forHTTPHeaderField: "OpenAI-Beta")
+      request.setValue(ChatGPTAuthService.originator, forHTTPHeaderField: "originator")
+      if let accountID = auth.accountID, !accountID.isEmpty {
+        request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
+      }
+
+      let body = RequestBody(
+        model: model,
+        instructions: instructions,
+        input: [
+          .init(content: [.init(text: userText)])
+        ],
+        tools: useWebSearch ? [RequestBody.WebSearchTool()] : nil,
+        reasoning: effort.map { RequestBody.Reasoning(effort: $0) },
+        serviceTier: serviceTier
+      )
+      request.httpBody = try JSONEncoder().encode(body)
+
+      try Task.checkCancellation()
+      let (data, response) = try await Self.session.data(for: request)
+      try Task.checkCancellation()
+
+      guard let http = response as? HTTPURLResponse else {
+        throw VoxError("ChatGPT 返回了无效响应")
+      }
+      return (data, http)
     }
 
-    let body = RequestBody(
-      model: model,
-      instructions: instructions,
-      input: [
-        .init(content: [.init(text: userText)])
-      ],
-      tools: useWebSearch ? [RequestBody.WebSearchTool()] : nil
-    )
-    request.httpBody = try JSONEncoder().encode(body)
-
-    try Task.checkCancellation()
-    let (data, response) = try await Self.session.data(for: request)
-    try Task.checkCancellation()
-
-    guard let http = response as? HTTPURLResponse else {
-      throw VoxError("ChatGPT 返回了无效响应")
+    let initialTier: String? = enableFastMode ? "priority" : nil
+    var (data, http) = try await perform(effort: reasoningEffort.rawValue, serviceTier: initialTier)
+    // 部分模型不支持 "none" 思考强度或 service_tier=priority，遇到 400 自动降级重试。
+    if http.statusCode == 400 {
+      let detailLower = (extractErrorMessage(from: data) ?? "").lowercased()
+      let tierRejected = detailLower.contains("service_tier") || detailLower.contains("priority")
+      let reasoningRejected = detailLower.contains("reasoning") || detailLower.contains("effort")
+      if tierRejected || reasoningRejected {
+        let fallbackEffort: String? =
+          reasoningRejected ? (reasoningEffort == .none ? "low" : nil) : reasoningEffort.rawValue
+        let fallbackTier: String? = tierRejected ? nil : initialTier
+        (data, http) = try await perform(effort: fallbackEffort, serviceTier: fallbackTier)
+      }
     }
     guard (200..<300).contains(http.statusCode) else {
       let detail = extractErrorMessage(from: data)
@@ -394,7 +445,12 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
 
 struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
   private static let baseURL = URL(string: "https://api.deepseek.com/")!
-  private static let session = URLSession(configuration: .ephemeral)
+  /// DeepSeek 为国内直连服务，绕过本地 HTTP 代理降低延迟。
+  private static let session: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    return URLSession(configuration: config)
+  }()
 
   private struct Message: Encodable {
     let role: String

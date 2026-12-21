@@ -55,7 +55,8 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   public static let defaultForceToSpeechTimeMS = 1_000
   private static let sampleRate: Double = 16_000
   private static let bytesPerSecond = 32_000
-  private static let maxBatchSegmentBytes = 48 * bytesPerSecond
+  /// 批量重试/重转每段上限 20 秒，超长音频按静音点切分后并发识别，避免单连接长时间等待或触发 15s 超时。
+  private static let maxBatchSegmentBytes = 20 * bytesPerSecond
   /// 实时流式滚动切段：超过 35 秒且检测到 0.5 秒自然换气静音即静默切段，最迟 52 秒硬切，避免触碰单会话时长上限。
   private static let softRollBytes = 35 * bytesPerSecond
   private static let hardRollBytes = 52 * bytesPerSecond
@@ -66,6 +67,9 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   private static let sharedSession: URLSession = {
     let config = URLSessionConfiguration.default
     config.waitsForConnectivity = false
+    // 豆包语音节点（openspeech.bytedance.com）为国内直连服务；显式绕过系统 HTTP 代理，
+    // 避免 macOS URLSessionWebSocketTask 经本地代理 HTTP CONNECT 隧道传输长连接二进制音频时偶发建连慢或 45000081 断流。
+    config.connectionProxyDictionary = [:]
     return URLSession(configuration: config)
   }()
 
@@ -447,10 +451,29 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         as [String: Any],
       "request": settings,
     ])
+    final class ReceiverFailureBox: @unchecked Sendable {
+      private let lock = NSLock()
+      private var failure: Error?
+
+      func record(_ error: Error) {
+        lock.lock()
+        if failure == nil { failure = error }
+        lock.unlock()
+      }
+
+      var error: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
+      }
+    }
+
     var socket: URLSessionWebSocketTask?
     var receiver: Task<String, Error>?
+    let receiverFailure = ReceiverFailureBox()
     var uploadBuffer = Data()
-    let packetBytes = 6_400
+    let packetBytes = pacedBatch ? 16_000 : 6_400
+    let pacingInterval: Duration = pacedBatch ? .milliseconds(4) : .milliseconds(12)
     defer {
       receiver?.cancel()
       socket?.cancel(with: .normalClosure, reason: nil)
@@ -469,7 +492,16 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       }
       socket = connection
       try await connection.send(.data(try frame(0x10, config)))
-      receiver = Task { try await receiveTranscript(from: connection, onPartial: onPartial) }
+      receiver = Task {
+        do {
+          return try await receiveTranscript(from: connection, onPartial: onPartial)
+        } catch {
+          receiverFailure.record(error)
+          // 接收端已报错/断链时立刻关闭连接，解除发送循环可能存在的阻塞。
+          connection.cancel(with: .goingAway, reason: nil)
+          throw error
+        }
+      }
       return connection
     }
 
@@ -479,22 +511,31 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       var currentChunk: Data? = firstChunk
       while let chunk = currentChunk {
         try Task.checkCancellation()
+        if let err = receiverFailure.error {
+          throw err
+        }
         byteCount += chunk.count
         uploadBuffer.append(chunk)
 
         let needsPacing = pacedBatch || uploadBuffer.count > packetBytes * 4
         while uploadBuffer.count > packetBytes {
           try Task.checkCancellation()
+          if let err = receiverFailure.error {
+            throw err
+          }
           let packet = Data(uploadBuffer.prefix(packetBytes))
           uploadBuffer.removeFirst(packetBytes)
           try await connection.send(.data(try frame(0x20, packet)))
           if needsPacing {
-            try await Task.sleep(for: .milliseconds(12))
+            try await Task.sleep(for: pacingInterval)
           }
         }
         currentChunk = await iterator.next()
       }
 
+      if let err = receiverFailure.error {
+        throw err
+      }
       if !byteCount.isMultiple(of: 2) {
         byteCount -= 1
         if !uploadBuffer.isEmpty { uploadBuffer.removeLast() }
@@ -509,8 +550,9 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       try Task.checkCancellation()
       let tailStart = Date()
       try await connection.send(.data(try frame(0x22, uploadBuffer)))
+      let timeoutSeconds = pacedBatch ? 25 : 15
       let deadline = Task {
-        try await Task.sleep(for: .seconds(15))
+        try await Task.sleep(for: .seconds(timeoutSeconds))
         connection.cancel(with: .goingAway, reason: nil)
       }
       defer { deadline.cancel() }

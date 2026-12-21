@@ -1661,6 +1661,21 @@ private struct QuickAskServiceConfigSheet: View {
 
           if service.provider == .chatGPT {
             chatGPTModelRow
+            Picker("思考强度", selection: $service.reasoningEffort) {
+              ForEach(ChatGPTReasoningEffort.allCases) { effort in
+                Text(effort.title).tag(effort)
+              }
+            }
+            .pickerStyle(.menu)
+            Toggle(isOn: $service.enableFastMode) {
+              HStack(spacing: 5) {
+                Text("快速模式（Fast）")
+                InfoPopoverButton(
+                  "对应 OpenAI Codex 的 Fast 模式（service_tier=priority），可明显加快生成速度而不降低回答质量，但会按更高倍率消耗订阅额度；不支持的模型会自动降级。",
+                  title: "快速模式（Fast）"
+                )
+              }
+            }
             Toggle("启用联网搜索", isOn: $service.enableWebSearch)
             if let description = selectedModelDescription, !description.isEmpty {
               Text(description)

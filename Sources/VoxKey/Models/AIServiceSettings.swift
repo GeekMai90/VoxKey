@@ -238,6 +238,24 @@ struct ChatGPTModelOption: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+enum ChatGPTReasoningEffort: String, CaseIterable, Codable, Identifiable, Sendable {
+  case none
+  case low
+  case medium
+  case high
+
+  var id: Self { self }
+
+  var title: String {
+    switch self {
+    case .none: "关闭思考（最快）"
+    case .low: "低（推荐）"
+    case .medium: "中（均衡）"
+    case .high: "高（深度思考）"
+    }
+  }
+}
+
 enum QuickAskProvider: String, CaseIterable, Codable, Identifiable, Sendable {
   case chatGPT
   case deepSeek
@@ -287,11 +305,14 @@ struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
   var apiKey: String
   var model: String
   var enableWebSearch: Bool
+  var enableFastMode: Bool
+  var reasoningEffort: ChatGPTReasoningEffort
   var chatGPTAuth: ChatGPTAuthSession?
   var availableModels: [ChatGPTModelOption]
 
   enum CodingKeys: String, CodingKey {
-    case id, name, provider, apiKey, model, enableWebSearch, chatGPTAuth, availableModels
+    case id, name, provider, apiKey, model, enableWebSearch, enableFastMode, reasoningEffort,
+      chatGPTAuth, availableModels
   }
 
   init(
@@ -301,6 +322,8 @@ struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
     apiKey: String = "",
     model: String? = nil,
     enableWebSearch: Bool = true,
+    enableFastMode: Bool = false,
+    reasoningEffort: ChatGPTReasoningEffort = .low,
     chatGPTAuth: ChatGPTAuthSession? = nil,
     availableModels: [ChatGPTModelOption] = []
   ) {
@@ -310,6 +333,8 @@ struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
     self.apiKey = apiKey
     self.model = model ?? provider.defaultModel
     self.enableWebSearch = enableWebSearch
+    self.enableFastMode = enableFastMode
+    self.reasoningEffort = reasoningEffort
     self.chatGPTAuth = chatGPTAuth
     self.availableModels = availableModels
   }
@@ -322,6 +347,9 @@ struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
     apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
     model = try container.decodeIfPresent(String.self, forKey: .model) ?? provider.defaultModel
     enableWebSearch = try container.decodeIfPresent(Bool.self, forKey: .enableWebSearch) ?? true
+    enableFastMode = try container.decodeIfPresent(Bool.self, forKey: .enableFastMode) ?? false
+    reasoningEffort =
+      try container.decodeIfPresent(ChatGPTReasoningEffort.self, forKey: .reasoningEffort) ?? .low
     chatGPTAuth = try container.decodeIfPresent(ChatGPTAuthSession.self, forKey: .chatGPTAuth)
     availableModels =
       try container.decodeIfPresent([ChatGPTModelOption].self, forKey: .availableModels) ?? []

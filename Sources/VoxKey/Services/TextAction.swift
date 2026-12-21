@@ -202,7 +202,23 @@ extension TextProcessingProviderAdapter {
 typealias DeepSeekTextProviderAdapter = OpenAICompatibleTextProviderAdapter
 
 struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
-  private static let session = URLSession(configuration: .ephemeral)
+  /// 国内直连服务（DeepSeek、火山方舟、本地端点）绕过本地 HTTP 代理，减少一跳开销并提升长连接稳定性。
+  private static let directSession: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.connectionProxyDictionary = [:]
+    return URLSession(configuration: config)
+  }()
+  /// 通用 OpenAI 兼容远端服务沿用系统代理（兼容 Groq / OpenAI / OpenRouter 等海外端点）。
+  private static let proxiedSession = URLSession(configuration: .ephemeral)
+
+  private static func session(for service: TextModelService) -> URLSession {
+    switch service.provider {
+    case .deepSeek, .doubaoArk:
+      return directSession
+    case .openAICompatible:
+      return service.isLocalEndpoint ? directSession : proxiedSession
+    }
+  }
 
   private struct Message: Encodable {
     let role: String
@@ -355,7 +371,7 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
       request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
     }
     try Task.checkCancellation()
-    let (data, response) = try await Self.session.data(for: request)
+    let (data, response) = try await Self.session(for: service).data(for: request)
     try Task.checkCancellation()
     guard let http = response as? HTTPURLResponse else {
       throw VoxError("\(providerName) 返回了无效响应")
@@ -410,7 +426,7 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
     if !key.isEmpty {
       request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
     }
-    Self.session.dataTask(with: request).resume()
+    Self.session(for: service).dataTask(with: request).resume()
   }
 
   func validate(service: TextModelService) async throws -> String {
@@ -461,7 +477,7 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
           responseFormat: useJSONObject ? ResponseFormat(type: "json_object") : nil))
 
       try Task.checkCancellation()
-      let (data, response) = try await Self.session.data(for: request)
+      let (data, response) = try await Self.session(for: service).data(for: request)
       try Task.checkCancellation()
       guard let http = response as? HTTPURLResponse else {
         throw VoxError("\(providerName) 返回了无效响应")
