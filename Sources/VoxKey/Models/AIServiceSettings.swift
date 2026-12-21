@@ -70,19 +70,50 @@ struct SpeechService: Codable, Equatable, Identifiable, Sendable {
 
 enum TextModelProvider: String, CaseIterable, Codable, Identifiable, Sendable {
   case deepSeek
+  case doubaoArk
+  case openAICompatible
 
   var id: Self { self }
-  var title: String { "DeepSeek" }
+  var title: String {
+    switch self {
+    case .deepSeek: "DeepSeek"
+    case .doubaoArk: "火山方舟"
+    case .openAICompatible: "OpenAI 兼容"
+    }
+  }
+  var defaultBaseURL: String {
+    switch self {
+    case .deepSeek: "https://api.deepseek.com"
+    case .doubaoArk: "https://ark.cn-beijing.volces.com/api/v3"
+    case .openAICompatible: ""
+    }
+  }
+  var defaultModel: String {
+    switch self {
+    case .deepSeek: "deepseek-flash"
+    case .doubaoArk: "doubao-seed-2-1-lite-260915"
+    case .openAICompatible: ""
+    }
+  }
+  var showsBaseURLField: Bool {
+    self != .deepSeek
+  }
+  var sendsDisabledThinking: Bool {
+    switch self {
+    case .deepSeek, .doubaoArk: true
+    case .openAICompatible: false
+    }
+  }
   var iconAssetName: String {
     switch self {
     case .deepSeek: "ProviderDeepSeek"
+    case .doubaoArk: "ProviderDoubao"
+    case .openAICompatible: "sf:network"
     }
   }
 
   func makeAdapter() -> any TextProcessingProviderAdapter {
-    switch self {
-    case .deepSeek: DeepSeekTextProviderAdapter()
-    }
+    OpenAICompatibleTextProviderAdapter()
   }
 }
 
@@ -92,17 +123,73 @@ struct TextModelService: Codable, Equatable, Identifiable, Sendable {
   var provider: TextModelProvider
   var apiKey: String
   var model: String
+  var baseURL: String
+  var enableFastTier: Bool
+
+  enum CodingKeys: String, CodingKey {
+    case id, name, provider, apiKey, model, baseURL, enableFastTier
+  }
 
   init(
-    id: UUID = UUID(), name: String = TextModelProvider.deepSeek.title,
+    id: UUID = UUID(), name: String? = nil,
     provider: TextModelProvider = .deepSeek, apiKey: String = "",
-    model: String = "deepseek-flash"
+    model: String? = nil, baseURL: String? = nil,
+    enableFastTier: Bool = false
   ) {
     self.id = id
-    self.name = name
+    self.name = name ?? provider.title
     self.provider = provider
     self.apiKey = apiKey
-    self.model = model
+    self.model = model ?? provider.defaultModel
+    self.baseURL = baseURL ?? provider.defaultBaseURL
+    self.enableFastTier = enableFastTier
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+    provider =
+      try container.decodeIfPresent(TextModelProvider.self, forKey: .provider) ?? .deepSeek
+    name = try container.decodeIfPresent(String.self, forKey: .name) ?? provider.title
+    apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+    model = try container.decodeIfPresent(String.self, forKey: .model) ?? provider.defaultModel
+    baseURL =
+      try container.decodeIfPresent(String.self, forKey: .baseURL) ?? provider.defaultBaseURL
+    enableFastTier = try container.decodeIfPresent(Bool.self, forKey: .enableFastTier) ?? false
+  }
+
+  var effectiveBaseURLString: String {
+    let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? provider.defaultBaseURL : trimmed
+  }
+
+  var resolvedBaseURL: URL? {
+    let raw = effectiveBaseURLString
+    guard !raw.isEmpty,
+      let url = URL(string: raw),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "http" || scheme == "https",
+      let host = url.host, !host.isEmpty
+    else { return nil }
+    return url
+  }
+
+  var isLocalEndpoint: Bool {
+    guard let host = resolvedBaseURL?.host?.lowercased() else { return false }
+    return host == "localhost" || host == "127.0.0.1" || host == "::1"
+  }
+
+  var requiresAPIKey: Bool {
+    !(provider == .openAICompatible && isLocalEndpoint)
+  }
+
+  var isConfigured: Bool {
+    guard resolvedBaseURL != nil else { return false }
+    guard !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+    if requiresAPIKey {
+      return !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+    return true
   }
 }
 
@@ -394,6 +481,23 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     textServices.append(service)
     selectedTextServiceID = service.id
     return service
+  }
+
+  @discardableResult
+  mutating func duplicateTextService(id: UUID) -> TextModelService? {
+    guard let source = textServices.first(where: { $0.id == id }) else { return nil }
+    let number = textServices.filter { $0.provider == source.provider }.count + 1
+    let copy = TextModelService(
+      name: "\(source.provider.title) \(number)",
+      provider: source.provider,
+      apiKey: source.apiKey,
+      model: source.model,
+      baseURL: source.baseURL,
+      enableFastTier: source.enableFastTier
+    )
+    textServices.append(copy)
+    selectedTextServiceID = copy.id
+    return copy
   }
 
   @discardableResult

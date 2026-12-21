@@ -712,7 +712,7 @@ private struct RecordingWaveform {
               || (action == .dictation && (activeMode?.effectivePolishActive ?? true))),
               let textService = warmTextService
             {
-              DeepSeekTextProviderAdapter.warmUp(service: textService)
+              textService.provider.makeAdapter().warmUp(service: textService)
             }
             phase = .recording
             status = action.title + " · 正在聆听"
@@ -958,9 +958,9 @@ private struct RecordingWaveform {
             .flatMap { id in services.textServices.first { $0.id == id } }
             ?? services.activeTextService
           guard let textService = selectedTextService,
-            !textService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            textService.isConfigured
           else {
-            throw VoxError("请先在模型服务中配置文本处理 API Key")
+            throw VoxError("请先在模型服务中配置文本处理服务")
           }
           phase = .processing
           status =
