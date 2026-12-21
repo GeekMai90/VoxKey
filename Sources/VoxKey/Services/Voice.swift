@@ -320,7 +320,9 @@ private struct RecordingWaveform {
   var levels = RecordingWaveform.silence
   var recording = false
   var status = ""
-  var liveTranscript = ""
+  var liveConfirmedTranscript = ""
+  var liveInterimTranscript = ""
+  var liveTranscript: String { liveConfirmedTranscript + liveInterimTranscript }
   var result = ""
   var original = ""
   var retry: VoiceAction?
@@ -474,7 +476,8 @@ private struct RecordingWaveform {
     panel?.orderOut(nil)
     destination = nil
     demoMode = false
-    liveTranscript = ""
+    liveConfirmedTranscript = ""
+    liveInterimTranscript = ""
     latestPartialTranscript = ""
     result = ""
     original = ""
@@ -509,7 +512,8 @@ private struct RecordingWaveform {
     forcedModeID = target.id
     modeManuallyLocked = true
     if !target.effectiveLivePreview {
-      liveTranscript = ""
+      liveConfirmedTranscript = ""
+      liveInterimTranscript = ""
     }
     showModeToast(target.name.isEmpty ? "未命名模式" : target.name)
   }
@@ -560,7 +564,8 @@ private struct RecordingWaveform {
     isError = false
     isAskResult = false
     hudExpanded = false
-    liveTranscript = ""
+    liveConfirmedTranscript = ""
+    liveInterimTranscript = ""
     latestPartialTranscript = ""
     muteTask?.cancel()
     muteTask = nil
@@ -770,22 +775,35 @@ private struct RecordingWaveform {
           let allowLivePreview =
             !replay && speechCapabilities.supportsStreamingPreview
             && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
-          let onPartial: @Sendable (String) -> Void = { [weak self] partial in
+          let onPartial: @Sendable (SpeechPartialTranscript) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id else { return }
-              let replaced = DictionaryStore.shared.applyReplacements(to: partial)
               let useCJKSpacing = self.activeMode?.cjkSpacingEnabled ?? true
-              let formatted = useCJKSpacing ? CJKSpacing.apply(replaced) : replaced
-              if !formatted.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                self.latestPartialTranscript = formatted
+              let replacedConfirmed =
+                partial.confirmed.isEmpty
+                ? "" : DictionaryStore.shared.applyReplacements(to: partial.confirmed)
+              let replacedInterim =
+                partial.interim.isEmpty
+                ? "" : DictionaryStore.shared.applyReplacements(to: partial.interim)
+              let formattedConfirmed =
+                useCJKSpacing && !replacedConfirmed.isEmpty
+                ? CJKSpacing.apply(replacedConfirmed) : replacedConfirmed
+              let formattedInterim =
+                useCJKSpacing && !replacedInterim.isEmpty
+                ? CJKSpacing.apply(replacedInterim) : replacedInterim
+              let formattedFull = formattedConfirmed + formattedInterim
+              if !formattedFull.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                self.latestPartialTranscript = formattedFull
               }
               guard self.recording else { return }
               if action == .dictation, let mode = self.activeMode, !mode.effectiveLivePreview {
-                self.liveTranscript = ""
+                self.liveConfirmedTranscript = ""
+                self.liveInterimTranscript = ""
                 return
               }
               if allowLivePreview {
-                self.liveTranscript = formatted
+                self.liveConfirmedTranscript = formattedConfirmed
+                self.liveInterimTranscript = formattedInterim
               }
             }
           }
@@ -794,7 +812,7 @@ private struct RecordingWaveform {
             text = try await speechAdapter.recognize(
               service: speechService, words: words, context: speechContext, audio: pipe.stream,
               warmup: warmupHandle,
-              onPartialText: !replay ? onPartial : nil)
+              onPartial: !replay ? onPartial : nil)
           } catch {
             try Task.checkCancellation()
             // 网络提前断开或触发服务端超时时，继续接收完整本地音频直到松键。
@@ -814,7 +832,7 @@ private struct RecordingWaveform {
               text = try await speechAdapter.recognize(
                 service: speechService, words: words, context: speechContext, audio: fallbackStream,
                 warmup: nil,
-                onPartialText: nil)
+                onPartial: nil)
             } else {
               let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
               performanceLogger.error(
@@ -1262,6 +1280,21 @@ struct VoiceHUD: View {
     return capsuleHeight / 2
   }
 
+  private var liveTranscriptAttributed: AttributedString {
+    var result = AttributedString()
+    if !voice.liveConfirmedTranscript.isEmpty {
+      var confirmed = AttributedString(voice.liveConfirmedTranscript)
+      confirmed.foregroundColor = Color.white.opacity(0.96)
+      result.append(confirmed)
+    }
+    if !voice.liveInterimTranscript.isEmpty {
+      var interim = AttributedString(voice.liveInterimTranscript)
+      interim.foregroundColor = Color.white.opacity(0.50)
+      result.append(interim)
+    }
+    return result
+  }
+
   private var rimAccentColor: Color {
     voice.isError ? Color.orange.opacity(0.65) : Color.white.opacity(0.18)
   }
@@ -1318,9 +1351,8 @@ struct VoiceHUD: View {
             VStack(alignment: .leading, spacing: 0) {
               ScrollViewReader { proxy in
                 ScrollView(.vertical, showsIndicators: false) {
-                  Text(voice.liveTranscript)
+                  Text(liveTranscriptAttributed)
                     .font(.system(size: 14, weight: .regular))
-                    .foregroundStyle(.white.opacity(0.95))
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)

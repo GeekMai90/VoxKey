@@ -117,6 +117,30 @@ public struct SpeechProviderCapabilities: Sendable, Equatable {
   }
 }
 
+/// 实时流式识别的阶段性字幕快照，区分服务端已定稿（definite）与识别中（interim）文本。
+public struct SpeechPartialTranscript: Sendable, Equatable {
+  public var confirmed: String
+  public var interim: String
+
+  public init(confirmed: String = "", interim: String = "") {
+    self.confirmed = confirmed
+    self.interim = interim
+  }
+
+  public var fullText: String {
+    confirmed + interim
+  }
+
+  public var isEmpty: Bool {
+    confirmed.isEmpty && interim.isEmpty
+  }
+
+  /// 是否刚好停在服务端已定稿句尾（存在定稿文本且当前无未定稿尾句）。
+  public var endsAtDefiniteBoundary: Bool {
+    !confirmed.isEmpty && interim.isEmpty
+  }
+}
+
 /// 录音开始瞬间发起的连接预热句柄（可承载 WebSocket 预建连、HTTP TLS 预热或本地模型唤醒）。
 public protocol SpeechWarmupHandle: AnyObject, Sendable {
   func cancelIfUnused()
@@ -134,7 +158,7 @@ public protocol SpeechRecognitionProviderAdapter: Sendable {
     context: SpeechContext,
     audio: AsyncStream<Data>,
     warmup: (any SpeechWarmupHandle)?,
-    onPartialText: (@Sendable (String) -> Void)?
+    onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
   ) async throws -> String
 }
 
@@ -153,7 +177,7 @@ public extension SpeechRecognitionProviderAdapter {
     words: [String],
     context: SpeechContext,
     audio: AsyncStream<Data>,
-    onPartialText: (@Sendable (String) -> Void)?
+    onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
   ) async throws -> String {
     try await recognize(
       config: config,
@@ -161,7 +185,34 @@ public extension SpeechRecognitionProviderAdapter {
       context: context,
       audio: audio,
       warmup: nil,
-      onPartialText: onPartialText
+      onPartial: onPartial
+    )
+  }
+
+  func recognize(
+    config: SpeechServiceConfig,
+    words: [String],
+    context: SpeechContext,
+    audio: AsyncStream<Data>,
+    warmup: (any SpeechWarmupHandle)? = nil,
+    onPartialText: (@Sendable (String) -> Void)?
+  ) async throws -> String {
+    let mapped: (@Sendable (SpeechPartialTranscript) -> Void)?
+    if let callback = onPartialText {
+      mapped = { partial in
+        let text = partial.fullText
+        if !text.isEmpty { callback(text) }
+      }
+    } else {
+      mapped = nil
+    }
+    return try await recognize(
+      config: config,
+      words: words,
+      context: context,
+      audio: audio,
+      warmup: warmup,
+      onPartial: mapped
     )
   }
 
@@ -174,7 +225,7 @@ public extension SpeechRecognitionProviderAdapter {
       context: SpeechContext(hotwords: words),
       audio: audio,
       warmup: nil,
-      onPartialText: nil
+      onPartial: nil
     )
   }
 }

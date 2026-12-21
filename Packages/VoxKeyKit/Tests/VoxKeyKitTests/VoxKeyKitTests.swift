@@ -170,4 +170,94 @@ struct DoubaoProtocolTests {
       _ = try DoubaoSpeechProviderAdapter.parse(badLen)
     }
   }
+
+  @Test("豆包流式请求参数包含 VAD 判停窗口与起音保护")
+  func streamingRequestSettings() throws {
+    let streamSettings = try DoubaoSpeechProviderAdapter.buildRequestSettings(
+      accuracyFirst: false,
+      context: SpeechContext(hotwords: ["VoxKey"], texts: ["测试上下文"])
+    )
+    #expect(streamSettings["enable_nonstream"] as? Bool == true)
+    #expect(
+      streamSettings["end_window_size"] as? Int
+        == DoubaoSpeechProviderAdapter.defaultEndWindowSizeMS)
+    #expect(
+      streamSettings["force_to_speech_time"] as? Int
+        == DoubaoSpeechProviderAdapter.defaultForceToSpeechTimeMS)
+    #expect(streamSettings["show_utterances"] as? Bool == true)
+
+    let accuracySettings = try DoubaoSpeechProviderAdapter.buildRequestSettings(
+      accuracyFirst: true,
+      context: SpeechContext()
+    )
+    #expect(accuracySettings["enable_nonstream"] == nil)
+    #expect(accuracySettings["end_window_size"] == nil)
+    #expect(accuracySettings["force_to_speech_time"] == nil)
+  }
+
+  @Test("豆包 utterances definite 解析：区分已定稿、识别中与句尾边界")
+  func utterancesDefiniteParsing() throws {
+    func makeFrame(jsonString: String, isLast: Bool) throws -> Data {
+      let gz = try DoubaoSpeechProviderAdapter.gzipCompress(Data(jsonString.utf8))
+      let flags: UInt8 = isLast ? 0x92 : 0x90
+      var frame = Data([0x11, flags, 0x11, 0x00])
+      withUnsafeBytes(of: UInt32(gz.count).bigEndian) { frame.append(contentsOf: $0) }
+      frame.append(gz)
+      return frame
+    }
+
+    // 1. 中间帧：前一句定稿 + 后一句识别中
+    let mixedFrame = try makeFrame(
+      jsonString: """
+        {
+          "result": {
+            "text": "今天天气不错。我们去公园吧",
+            "utterances": [
+              {"text": "今天天气不错。", "definite": true},
+              {"text": "我们去公园吧", "definite": false}
+            ]
+          }
+        }
+        """,
+      isLast: false
+    )
+    let mixed = try DoubaoSpeechProviderAdapter.parseFrame(mixedFrame)
+    #expect(!mixed.isLast)
+    #expect(mixed.text == "今天天气不错。我们去公园吧")
+    #expect(mixed.partial.confirmed == "今天天气不错。")
+    #expect(mixed.partial.interim == "我们去公园吧")
+    #expect(!mixed.hasDefiniteBoundary)
+    #expect(!mixed.partial.endsAtDefiniteBoundary)
+
+    // 2. 中间帧：全部定稿（句尾边界）
+    let definiteFrame = try makeFrame(
+      jsonString: """
+        {
+          "result": {
+            "text": "今天天气不错。",
+            "utterances": [
+              {"text": "今天天气不错。", "definite": true}
+            ]
+          }
+        }
+        """,
+      isLast: false
+    )
+    let definite = try DoubaoSpeechProviderAdapter.parseFrame(definiteFrame)
+    #expect(!definite.isLast)
+    #expect(definite.partial.confirmed == "今天天气不错。")
+    #expect(definite.partial.interim.isEmpty)
+    #expect(definite.hasDefiniteBoundary)
+    #expect(definite.partial.endsAtDefiniteBoundary)
+
+    // 3. 中间帧缺少 utterances 时降级为全 interim
+    let fallbackFrame = try makeFrame(
+      jsonString: #"{"result":{"text":"正在识别"}}"#,
+      isLast: false
+    )
+    let fallback = try DoubaoSpeechProviderAdapter.parseFrame(fallbackFrame)
+    #expect(fallback.partial.confirmed.isEmpty)
+    #expect(fallback.partial.interim == "正在识别")
+    #expect(!fallback.hasDefiniteBoundary)
+  }
 }
