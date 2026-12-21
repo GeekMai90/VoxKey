@@ -306,10 +306,12 @@ private struct RecordingWaveform {
   private var forcedModeID: UUID?
   private var modeManuallyLocked = false
   private var modeSwitchToastTask: Task<Void, Never>?
+  private static let tailCaptureMilliseconds = 220
   private var held = false
   private var mic: Capture?
   private var job: Task<Void, Never>?
   private var muteTask: Task<Void, Never>?
+  private var tailStopTask: Task<Void, Never>?
   private var destination: Destination?
   private var panel: NSPanel?
   private var limit: Task<Void, Never>?
@@ -360,6 +362,9 @@ private struct RecordingWaveform {
   }
   func stop() {
     guard let mic else { return }
+    if phase == .processing {
+      return
+    }
     if !recording {
       cancel()
       return
@@ -367,25 +372,40 @@ private struct RecordingWaveform {
     recording = false
     muteTask?.cancel()
     muteTask = nil
-    SystemMuter.shared.restore()
-    SoundFeedback.shared.playStop()
     phase = .processing
     limit?.cancel()
+    limit = nil
     processingStarted = Date()
     status = "正在处理…"
-    mic.stop()
-    self.mic = nil
     if panel?.isVisible != true { show() }
+    let capture = mic
+    let currentGeneration = generation
+    tailStopTask?.cancel()
+    // 松手后 HUD 立即进入处理态，后台静默多录 220ms 真实尾音再关麦发尾包，防止吞掉最后一个字。
+    tailStopTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(Self.tailCaptureMilliseconds))
+      guard let self, !Task.isCancelled, self.generation == currentGeneration else { return }
+      self.tailStopTask = nil
+      capture.stop()
+      if self.mic === capture {
+        self.mic = nil
+      }
+      SystemMuter.shared.restore()
+      SoundFeedback.shared.playStop()
+    }
   }
   func cancel() {
     generation = UUID()
     job?.cancel()
     limit?.cancel()
     muteTask?.cancel()
+    tailStopTask?.cancel()
     mic?.stop()
     SystemMuter.shared.restore()
     job = nil
+    limit = nil
     muteTask = nil
+    tailStopTask = nil
     mic = nil
     active = nil
     recording = false
@@ -480,6 +500,8 @@ private struct RecordingWaveform {
     liveTranscript = ""
     muteTask?.cancel()
     muteTask = nil
+    tailStopTask?.cancel()
+    tailStopTask = nil
     if replay { result = "" }
     status = replay ? "正在处理…" : ""
     if replay { show() }
@@ -491,6 +513,8 @@ private struct RecordingWaveform {
     if !replay { mic = capture }
     job = Task {
       defer {
+        tailStopTask?.cancel()
+        tailStopTask = nil
         capture.stop()
         muteTask?.cancel()
         muteTask = nil
@@ -925,6 +949,9 @@ private struct RecordingWaveform {
         }
         FailureLog.record("语音处理", error: error)
         limit?.cancel()
+        limit = nil
+        tailStopTask?.cancel()
+        tailStopTask = nil
         recording = false
         mic = nil
         active = nil
