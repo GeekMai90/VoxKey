@@ -29,7 +29,8 @@ TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/voxkey-pkg.XXXXXX")"
 trap 'rm -rf "$TMP_WORK"' EXIT
 BUILD_ROOT="$TMP_WORK/src"
 mkdir -p "$BUILD_ROOT"
-cp -R "$REPO_ROOT/Sources" "$REPO_ROOT/project.yml" "$BUILD_ROOT/"
+cp -R "$REPO_ROOT/Sources" "$REPO_ROOT/Packages" "$REPO_ROOT/project.yml" "$BUILD_ROOT/"
+rm -rf "$BUILD_ROOT/Packages/VoxKeyKit/.build"
 (
     cd "$BUILD_ROOT"
     xcodegen generate
