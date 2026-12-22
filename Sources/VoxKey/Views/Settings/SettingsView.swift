@@ -1,0 +1,420 @@
+import AVFoundation
+import AppKit
+import ServiceManagement
+import SwiftUI
+
+struct SettingsView: View {
+  @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
+  @State private var systemAudioMode = SystemMuter.mode
+  @AppStorage(InsertionFallbackCopy.enabledKey) private var autoCopyOnInsertionFailure = true
+  private var audioDevices: AudioDeviceManager { AudioDeviceManager.shared }
+  @AppStorage(SoundFeedback.startSoundKey) private var startSoundRaw =
+    SoundFeedback.defaultStartSound.rawValue
+  @AppStorage(SoundFeedback.stopSoundKey) private var stopSoundRaw =
+    SoundFeedback.defaultStopSound.rawValue
+  @AppStorage(SoundFeedback.startVolumeKey) private var startSoundVolume =
+    SoundFeedback.defaultVolume
+  @AppStorage(SoundFeedback.stopVolumeKey) private var stopSoundVolume =
+    SoundFeedback.defaultVolume
+  @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+  @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+  @State private var launchAtLoginError: String?
+  @State private var showingStartVolume = false
+  @State private var showingStopVolume = false
+  @State private var showingFailureLog = false
+
+  private func speakerSymbol(for volume: Double) -> String {
+    if volume <= 0.01 { return "speaker.slash.fill" }
+    if volume < 0.34 { return "speaker.wave.1.fill" }
+    if volume < 0.67 { return "speaker.wave.2.fill" }
+    return "speaker.wave.3.fill"
+  }
+
+  @ViewBuilder
+  private func soundControlRow(
+    title: String,
+    soundRaw: Binding<String>,
+    volume: Binding<Double>,
+    showingVolume: Binding<Bool>
+  ) -> some View {
+    let isEnabled = soundRaw.wrappedValue != RecordingSound.none.rawValue
+    HStack(spacing: 8) {
+      Picker("", selection: soundRaw) {
+        ForEach(RecordingSound.allCases) { sound in
+          Text(sound.title).tag(sound.rawValue)
+        }
+      }
+      .labelsHidden()
+      .pickerStyle(.menu)
+      .fixedSize()
+      .onChange(of: soundRaw.wrappedValue) { _, newValue in
+        if let sound = RecordingSound(rawValue: newValue) {
+          SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+        }
+      }
+
+      Button {
+        if let sound = RecordingSound(rawValue: soundRaw.wrappedValue) {
+          SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+        }
+      } label: {
+        Image(systemName: "play.fill")
+          .font(.system(size: 11, weight: .semibold))
+          .frame(width: 20, height: 20)
+      }
+      .buttonStyle(.borderless)
+      .disabled(!isEnabled)
+      .help("试听")
+
+      Button {
+        showingVolume.wrappedValue.toggle()
+      } label: {
+        Image(systemName: speakerSymbol(for: volume.wrappedValue))
+          .font(.system(size: 12, weight: .semibold))
+          .frame(width: 20, height: 20)
+      }
+      .buttonStyle(.borderless)
+      .disabled(!isEnabled)
+      .help("调节音量")
+      .popover(isPresented: showingVolume, arrowEdge: .bottom) {
+        VStack(alignment: .leading, spacing: 10) {
+          HStack {
+            Text(title)
+              .font(.subheadline.weight(.semibold))
+            Spacer(minLength: 12)
+            Text("\(Int(round(volume.wrappedValue * 100)))%")
+              .font(.subheadline)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+          }
+          Slider(value: volume, in: 0...1) { editing in
+            if !editing, let sound = RecordingSound(rawValue: soundRaw.wrappedValue) {
+              SoundFeedback.shared.preview(sound, volume: volume.wrappedValue)
+            }
+          }
+        }
+        .padding(14)
+        .frame(width: 220)
+      }
+    }
+  }
+
+  private func refreshLaunchAtLogin() {
+    launchAtLogin = SMAppService.mainApp.status == .enabled
+  }
+
+  private func setLaunchAtLogin(_ enabled: Bool) {
+    launchAtLoginError = nil
+    do {
+      if enabled {
+        try SMAppService.mainApp.register()
+      } else {
+        try SMAppService.mainApp.unregister()
+      }
+      launchAtLogin = SMAppService.mainApp.status == .enabled
+      if enabled && SMAppService.mainApp.status == .requiresApproval {
+        launchAtLoginError = "请在“系统设置 → 通用 → 登录项”中允许 VoxKey 开机启动。"
+      }
+    } catch {
+      launchAtLogin = SMAppService.mainApp.status == .enabled
+      launchAtLoginError = "设置开机启动失败：\(error.localizedDescription)"
+    }
+  }
+
+  var body: some View {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 24) {
+        SettingsCard("通用") {
+          SettingsRow("主题") {
+            Picker("", selection: $appearanceRaw) {
+              ForEach(AppAppearance.allCases) { mode in
+                Text(mode.title).tag(mode.rawValue)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow("开机自动启动") {
+            Toggle(
+              "",
+              isOn: Binding(
+                get: { launchAtLogin },
+                set: { setLaunchAtLogin($0) }
+              )
+            )
+            .labelsHidden()
+            .toggleStyle(.switch)
+          }
+          if let launchAtLoginError {
+            Divider().padding(.leading, 16)
+            Text(launchAtLoginError)
+              .font(.footnote)
+              .foregroundStyle(.orange)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, 16)
+              .padding(.vertical, 10)
+          }
+        }
+
+        ShortcutsSettingsSections()
+
+        SettingsCard {
+          HStack(spacing: 5) {
+            Text("语音输入")
+            InfoPopoverButton(
+              "录音会发送给模型服务中选定的语音转写服务。单次最长 5 分钟。",
+              title: "语音输入"
+            )
+          }
+        } content: {
+          SettingsRow("麦克风") {
+            Picker(
+              "",
+              selection: Binding(
+                get: { audioDevices.selectedUID },
+                set: { audioDevices.select(uid: $0) }
+              )
+            ) {
+              Text(audioDevices.defaultOptionTitle).tag("")
+              ForEach(audioDevices.devices, id: \.uid) { device in
+                Text(device.name).tag(device.uid)
+              }
+              if let disconnected = audioDevices.disconnectedSelection {
+                Text("\(disconnected.name)（未连接）").tag(disconnected.uid)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("窗口上下文增强")
+              InfoPopoverButton(
+                "录音时并行读取当前光标前后文本与窗口标题发送给豆包识别，可显著提升人名、项目名和专业术语准确率。绝不读取密码框内容。",
+                title: "窗口上下文增强"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $windowContextEnabled)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("录音时系统音频")
+              InfoPopoverButton(
+                "开始听写时自动处理电脑外放或耳机音量，结束时恢复。\n• 压低音量：平滑降至原音量的 15%，适合听音乐、开会和佩戴蓝牙耳机；\n• 完全静音：彻底静音外放（蓝牙耳机不支持硬静音时自动降至 0），适合外放人声视频场景。",
+                title: "录音时系统音频"
+              )
+            }
+          } control: {
+            Picker("", selection: $systemAudioMode) {
+              ForEach(SystemAudioControlMode.allCases) { mode in
+                Text(mode.title).tag(mode)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .onChange(of: systemAudioMode) { _, newValue in
+              SystemMuter.mode = newValue
+            }
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("无法上屏时自动复制到剪贴板")
+              InfoPopoverButton(
+                "当焦点切走、处于密码框或未授予辅助功能权限导致无法直接上屏时，自动将结果写入剪贴板（保留结果浮窗），切回窗口直接 ⌘V 即可粘贴。",
+                title: "无法上屏时自动复制到剪贴板"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $autoCopyOnInsertionFailure)
+              .labelsHidden()
+              .toggleStyle(.switch)
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow("开始提示音") {
+            soundControlRow(
+              title: "开始提示音音量",
+              soundRaw: $startSoundRaw,
+              volume: $startSoundVolume,
+              showingVolume: $showingStartVolume
+            )
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow("结束提示音") {
+            soundControlRow(
+              title: "结束提示音音量",
+              soundRaw: $stopSoundRaw,
+              volume: $stopSoundVolume,
+              showingVolume: $showingStopVolume
+            )
+          }
+        }
+
+        RecordingSettings()
+
+        SoftwareUpdateCard()
+
+        SettingsCard {
+          HStack(spacing: 5) {
+            Text("故障日志")
+            InfoPopoverButton(
+              "记录语音转写或文本润色失败时的诊断信息。",
+              title: "故障日志"
+            )
+          }
+        } content: {
+          SettingsRow("诊断信息") {
+            Button("查看错误日志") { showingFailureLog = true }
+          }
+        }
+      }
+      .padding(.horizontal, PageLayout.horizontalPadding)
+      .padding(.top, 20)
+      .padding(.bottom, 36)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(.background)
+    .largeToolbarTitle("设置")
+    .onAppear {
+      refreshLaunchAtLogin()
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
+    { _ in
+      refreshLaunchAtLogin()
+    }
+    .sheet(isPresented: $showingFailureLog) { FailureLogView() }
+  }
+}
+
+struct SoftwareUpdateCard: View {
+  private let updater = AppUpdater.shared
+
+  var body: some View {
+    SettingsCard("软件更新") {
+      SettingsRow {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("当前版本")
+          Text(updater.displayVersion)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+      } control: {
+        switch updater.state {
+        case .idle, .upToDate, .failed:
+          Button("检查更新") {
+            updater.checkForUpdates()
+          }
+        case .checking:
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("正在检查…")
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        case .available(let release):
+          Button("下载并安装") {
+            updater.install(release)
+          }
+          .disabled(Voice.shared.active != nil)
+          .buttonStyle(.borderedProminent)
+          .help("验证通过后会自动重启 VoxKey，请先结束语音输入。")
+        case .installing(let status):
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text(status)
+              .font(.callout)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+
+      switch updater.state {
+      case .upToDate:
+        Divider().padding(.leading, 16)
+        HStack(spacing: 6) {
+          Image(systemName: "checkmark.circle.fill")
+            .foregroundStyle(.green)
+          Text("当前已是最新版本")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .available(let release):
+        Divider().padding(.leading, 16)
+        VStack(alignment: .leading, spacing: 6) {
+          HStack {
+            Text("发现新版本 V\(release.version.raw)")
+              .font(.footnote.weight(.semibold))
+              .foregroundStyle(Color.accentColor)
+            Spacer(minLength: 8)
+            Link("查看更新说明", destination: release.htmlURL)
+              .font(.footnote)
+          }
+          if !release.notes.isEmpty {
+            Text(release.notes)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(4)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .failed(let message):
+        Divider().padding(.leading, 16)
+        HStack(spacing: 6) {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .foregroundStyle(.orange)
+          Text(message)
+            .font(.footnote)
+            .foregroundStyle(.orange)
+          Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+
+      case .idle, .checking, .installing:
+        EmptyView()
+      }
+    }
+  }
+}
+
+
+private struct FailureLogView: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var contents = FailureLog.read()
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      Text("错误日志").font(.title2)
+      TextEditor(text: .constant(contents))
+        .font(.system(.body, design: .monospaced))
+        .frame(minWidth: 620, minHeight: 360)
+      HStack {
+        Button("刷新") { contents = FailureLog.read() }
+        Button("复制") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(contents, forType: .string)
+        }
+        Spacer()
+        Button("关闭") { dismiss() }
+      }
+    }
+    .padding(20)
+  }
+}

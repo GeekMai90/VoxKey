@@ -1,0 +1,708 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+private final class ModeMenuHandler: NSObject {
+  static let shared = ModeMenuHandler()
+
+  @objc func selectItem(_ sender: NSMenuItem) {
+    guard let mode = sender.representedObject as? DictationMode else { return }
+    Voice.shared.selectMode(mode)
+  }
+}
+
+struct VoiceHUD: View {
+  let voice: Voice
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var askCopied = false
+  @State private var copyHover = false
+  @State private var closeHover = false
+  @State private var copyResetTask: Task<Void, Never>?
+  private let capsuleWidth: CGFloat = 144
+  private let capsuleHeight: CGFloat = 36
+  private let previewWidth: CGFloat = 380
+
+  private var expandedWidth: CGFloat {
+    voice.isAskResult ? 580 : 388
+  }
+
+  private var isExpanded: Bool {
+    voice.active == nil && voice.hudExpanded
+  }
+
+  private var isLivePreviewExpanded: Bool {
+    !isExpanded && voice.active != nil && voice.phase == .recording
+      && !voice.liveTranscript.isEmpty
+  }
+
+  private var currentWidth: CGFloat {
+    if isExpanded { return expandedWidth }
+    if isLivePreviewExpanded { return previewWidth }
+    return capsuleWidth
+  }
+
+  private var cornerRadius: CGFloat {
+    if isExpanded { return voice.isAskResult ? 22 : 20 }
+    if isLivePreviewExpanded { return 18 }
+    return capsuleHeight / 2
+  }
+
+  private var usesRainbowRim: Bool {
+    !isExpanded || voice.isAskResult
+  }
+
+  private var liveTranscriptAttributed: AttributedString {
+    var result = AttributedString()
+    if !voice.liveConfirmedTranscript.isEmpty {
+      var confirmed = AttributedString(voice.liveConfirmedTranscript)
+      confirmed.foregroundColor = Color.white.opacity(0.96)
+      result.append(confirmed)
+    }
+    if !voice.liveInterimTranscript.isEmpty {
+      var interim = AttributedString(voice.liveInterimTranscript)
+      interim.foregroundColor = Color.white.opacity(0.50)
+      result.append(interim)
+    }
+    return result
+  }
+
+  private var rimAccentColor: Color {
+    voice.isError ? Color.orange.opacity(0.65) : Color.white.opacity(0.18)
+  }
+
+  var body: some View {
+    VStack(spacing: 8) {
+      if (voice.active != nil || (isExpanded && voice.isAskResult)), voice.escapeConfirmToast {
+        HStack(spacing: 5) {
+          Image(systemName: "escape")
+            .font(.system(size: 10, weight: .semibold))
+          Text(voice.active != nil ? "再按一次 Esc 取消" : "再按一次 Esc 关闭")
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.95))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.88), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      } else if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
+        HStack(spacing: 5) {
+          Image(systemName: voice.activeMode?.symbol ?? "sparkles")
+            .font(.system(size: 10, weight: .semibold))
+          Text(voice.modeSwitchToast)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.92))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.86), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      }
+
+      ZStack {
+      RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        .fill(isExpanded && !voice.isAskResult ? Color(white: 0.08) : Color.black)
+        .shadow(
+          color: .black.opacity(isExpanded ? 0.28 : (isLivePreviewExpanded ? 0.24 : 0.18)),
+          radius: isExpanded ? 14 : (isLivePreviewExpanded ? 12 : 6),
+          y: isExpanded ? 6 : (isLivePreviewExpanded ? 5 : 2)
+        )
+
+      if isExpanded {
+        Group {
+          if voice.isAskResult {
+            askExpandedContent
+          } else {
+            expandedContent
+          }
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
+      } else if voice.active != nil {
+        VStack(spacing: 0) {
+          if isLivePreviewExpanded {
+            VStack(alignment: .leading, spacing: 0) {
+              ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                  Text(liveTranscriptAttributed)
+                    .font(.system(size: 14, weight: .regular))
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 66, alignment: .topLeading)
+                    .id("live-transcript-bottom")
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollDisabled(true)
+                .frame(height: 66)
+                .onChange(of: voice.liveTranscript) {
+                  proxy.scrollTo("live-transcript-bottom", anchor: .bottom)
+                }
+                .onAppear {
+                  proxy.scrollTo("live-transcript-bottom", anchor: .bottom)
+                }
+              }
+              .padding(.horizontal, 16)
+              .padding(.top, 14)
+              .padding(.bottom, 10)
+
+              Rectangle()
+                .fill(Color.white.opacity(0.12))
+                .frame(height: 0.75)
+            }
+            .transition(.opacity)
+          }
+
+          compactContent
+            .frame(
+              width: isLivePreviewExpanded ? previewWidth : capsuleWidth,
+              height: isLivePreviewExpanded ? 46 : capsuleHeight
+            )
+        }
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+      } else {
+        // 展开前首帧保持「正在处理」胶囊态，实现无缝灵动岛原地撑开
+        processingTitle(elapsed: 0, animated: false)
+          .frame(width: capsuleWidth, height: capsuleHeight)
+      }
+
+      if usesRainbowRim {
+        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { context in
+          let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
+          let speed = (isExpanded && voice.isAskResult) ? 8.0 : 30.0
+          rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
+        }
+        .allowsHitTesting(false)
+      } else {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+          .strokeBorder(rimAccentColor, lineWidth: 1)
+          .allowsHitTesting(false)
+      }
+    }
+    .foregroundStyle(.white)
+    .frame(width: currentWidth)
+    .frame(minHeight: capsuleHeight)
+    .fixedSize(horizontal: true, vertical: true)
+    }
+    .padding(isExpanded ? (voice.isAskResult ? 36 : 28) : (isLivePreviewExpanded ? 12 : 6))
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    .animation(
+      reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.82),
+      value: isExpanded
+    )
+    .animation(
+      reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.84),
+      value: isLivePreviewExpanded
+    )
+    .animation(.easeOut(duration: 0.18), value: voice.modeSwitchToast)
+    .animation(.easeOut(duration: 0.16), value: voice.escapeConfirmToast)
+    .onExitCommand {
+      if voice.active != nil || voice.isAskResult {
+        voice.handleEscapePress()
+      } else {
+        voice.cancel()
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var compactContent: some View {
+    if voice.phase == .recording {
+      HStack(spacing: 0) {
+        stopCancelButton
+        Spacer(minLength: 0)
+        HStack(spacing: isLivePreviewExpanded ? 2.5 : 2) {
+          ForEach(voice.levels.indices, id: \.self) { i in
+            let level = voice.levels[i]
+            Capsule().fill(.white).frame(
+              width: isLivePreviewExpanded ? 2.5 : 2,
+              height: 3 + (isLivePreviewExpanded ? 24 : 23) * level
+            )
+          }
+        }.frame(height: 28)
+          .animation(
+            reduceMotion ? nil : .spring(response: 0.105, dampingFraction: 0.84),
+            value: voice.levels
+          )
+          .accessibilityLabel("正在录音")
+        Spacer(minLength: 0)
+        modeIndicatorButton
+      }.padding(.horizontal, isLivePreviewExpanded ? 14 : 8)
+    } else {
+      TimelineView(
+        .animation(minimumInterval: 1.0 / 60, paused: reduceMotion || voice.processingFinished)
+      ) { context in
+        let elapsed = max(0, context.date.timeIntervalSince(voice.processingStarted))
+        processingTitle(
+          elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
+      }
+    }
+  }
+
+  private var askCloseButton: some View {
+    Button {
+      voice.cancel()
+    } label: {
+      Image(systemName: "xmark")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(closeHover ? 0.96 : 0.72))
+        .frame(width: 26, height: 26)
+        .background(
+          Color.white.opacity(closeHover ? 0.16 : 0.08),
+          in: Circle()
+        )
+        .overlay(
+          Circle()
+            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+        )
+        .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .onHover { closeHover = $0 }
+    .help("关闭（或双击 Esc）")
+    .accessibilityLabel("关闭")
+  }
+
+  private var askExpandedContent: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      if !voice.original.isEmpty {
+        VStack(alignment: .leading, spacing: 7) {
+          HStack(spacing: 6) {
+            Image(systemName: "bubble.left.fill")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(Color.white.opacity(0.52))
+            Text("问题")
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.56))
+            Spacer(minLength: 0)
+            askCloseButton
+          }
+
+          ScrollView {
+            Text(voice.original)
+              .font(.system(size: 13.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.92))
+              .lineSpacing(4)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .frame(maxHeight: 72)
+          .fixedSize(horizontal: false, vertical: voice.original.count < 85)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 11)
+        .padding(.bottom, 12)
+        .background(
+          Color.white.opacity(0.055),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+        )
+      }
+
+      if !voice.result.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
+            Text("回答")
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.56))
+            Spacer(minLength: 0)
+
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(voice.result, forType: .string)
+              copyResetTask?.cancel()
+              withAnimation(.easeOut(duration: 0.18)) {
+                askCopied = true
+              }
+              copyResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                  askCopied = false
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: askCopied ? "checkmark" : "doc.on.doc")
+                  .font(.system(size: 11.5, weight: .semibold))
+                if askCopied {
+                  Text("已复制")
+                    .font(.system(size: 11, weight: .medium))
+                }
+              }
+              .foregroundStyle(
+                askCopied
+                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
+                  : Color.white.opacity(copyHover ? 0.96 : 0.72)
+              )
+              .frame(minWidth: 26, minHeight: 26)
+              .padding(.horizontal, askCopied ? 10 : 0)
+              .background(
+                askCopied
+                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+                  : Color.white.opacity(copyHover ? 0.16 : 0.08),
+                in: Capsule()
+              )
+              .overlay(
+                Capsule()
+                  .strokeBorder(
+                    askCopied
+                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+                      : Color.white.opacity(0.10),
+                    lineWidth: 0.75
+                  )
+              )
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { copyHover = $0 }
+            .help("复制回答")
+            .accessibilityLabel("复制回答")
+
+            if voice.original.isEmpty {
+              askCloseButton
+            }
+          }
+
+          ScrollView {
+            MarkdownContentView(
+              markdown: voice.result,
+              fontSize: 14,
+              lineSpacing: 5,
+              isDarkHUD: true
+            )
+          }
+          .frame(maxHeight: 380)
+          .fixedSize(horizontal: false, vertical: voice.result.count < 360)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 14)
+        .background(
+          Color.white.opacity(0.075),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+        )
+      }
+    }
+    .padding(16)
+    .onDisappear {
+      copyResetTask?.cancel()
+      copyResetTask = nil
+      askCopied = false
+      copyHover = false
+      closeHover = false
+    }
+  }
+
+  private var expandedContent: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack(alignment: .center, spacing: 10) {
+        ZStack {
+          Circle()
+            .fill(
+              voice.isError
+                ? Color.orange.opacity(0.22)
+                : Color(red: 0.42, green: 0.72, blue: 1).opacity(0.22)
+            )
+            .frame(width: 26, height: 26)
+          Image(systemName: voice.isError ? "exclamationmark.triangle.fill" : "sparkles")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(
+              voice.isError ? Color.orange : Color(red: 0.56, green: 0.84, blue: 1)
+            )
+        }
+
+        Text(voice.status.isEmpty ? (voice.isError ? "处理失败" : "处理结果") : voice.status)
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(.white)
+          .lineLimit(5)
+          .fixedSize(horizontal: false, vertical: true)
+
+        Spacer(minLength: 8)
+
+        control("xmark", label: "关闭", prominent: false) { voice.cancel() }
+      }
+
+      if voice.isAskResult && !voice.original.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          Text("问题")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.48))
+
+          ScrollView {
+            Text(voice.original)
+              .font(.system(size: 13, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.88))
+              .lineSpacing(3)
+              .textSelection(.enabled)
+              .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .frame(maxHeight: 62)
+          .fixedSize(horizontal: false, vertical: voice.original.count < 70)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+          Color.white.opacity(0.045),
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.75)
+        )
+      }
+
+      if !voice.result.isEmpty {
+        VStack(alignment: .leading, spacing: voice.isAskResult ? 5 : 0) {
+          if voice.isAskResult {
+            Text("回答")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.48))
+          }
+
+          ScrollView {
+            if voice.isAskResult {
+              MarkdownContentView(
+                markdown: voice.result,
+                fontSize: 13.5,
+                lineSpacing: 4.5,
+                isDarkHUD: true
+              )
+            } else {
+              Text(voice.result)
+                .font(.system(size: 13))
+                .foregroundStyle(Color.white.opacity(0.94))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+          }
+          .frame(maxHeight: voice.isAskResult ? 280 : 136)
+          .fixedSize(
+            horizontal: false,
+            vertical: voice.isAskResult ? voice.result.count < 260 : voice.result.count < 140
+          )
+        }
+        .padding(.horizontal, voice.isAskResult ? 14 : 12)
+        .padding(.vertical, voice.isAskResult ? 12 : 10)
+        .background(
+          Color.white.opacity(0.07),
+          in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+      }
+
+      if !voice.result.isEmpty || voice.retry != nil {
+        HStack(spacing: 8) {
+          if let action = voice.retry {
+            Button {
+              voice.start(action, replay: true)
+            } label: {
+              Label("重试", systemImage: "arrow.clockwise")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(Color.white.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+          }
+
+          Spacer(minLength: 0)
+
+          if !voice.result.isEmpty {
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(voice.result, forType: .string)
+              voice.cancel()
+            } label: {
+              Label("复制", systemImage: "doc.on.doc")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.black)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.white, in: Capsule())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+    }
+    .padding(14)
+  }
+
+  private func rim(angle: Angle) -> some View {
+    let ice = Color(red: 0.42, green: 0.88, blue: 1)
+    let gradient = AngularGradient(
+      stops: [
+        .init(color: ice, location: 0),
+        .init(color: Color(red: 0.42, green: 0.56, blue: 1), location: 0.10),
+        .init(color: Color(red: 0.69, green: 0.52, blue: 1), location: 0.34),
+        .init(color: Color(red: 1, green: 0.56, blue: 0.74), location: 0.46),
+        .init(color: Color(red: 1, green: 0.77, blue: 0.60), location: 0.54),
+        .init(color: Color(red: 0.88, green: 0.67, blue: 1), location: 0.67),
+        .init(color: Color(red: 0.57, green: 0.72, blue: 1), location: 0.88),
+        .init(color: ice, location: 1),
+      ], center: .center, angle: angle)
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let strokeWidth: CGFloat = isExpanded ? 1.25 : (isLivePreviewExpanded ? 1.0 : 1.5)
+    let glowWidth: CGFloat = isExpanded ? 2.5 : (isLivePreviewExpanded ? 2.0 : 3.0)
+    let glowOpacity: Double = isExpanded ? 0.30 : (isLivePreviewExpanded ? 0.28 : 0.42)
+    return shape
+      .strokeBorder(gradient, lineWidth: strokeWidth)
+      .background(
+        shape
+          .strokeBorder(gradient, lineWidth: glowWidth)
+          .blur(radius: isExpanded ? 2.5 : 2)
+          .opacity(glowOpacity)
+      )
+  }
+
+  private func processingTitle(elapsed: Double, animated: Bool) -> some View {
+    let title = Text("正在处理")
+      .font(.system(size: 12.5, weight: .medium))
+      .tracking(0.8)
+    // 采用缓入缓出扫光曲线与柔和五段高光，模拟 Apple 风格细腻金属扫光，避免生硬色块与模糊外发光。
+    let cycle = 1.45
+    let phase = elapsed.truncatingRemainder(dividingBy: cycle) / cycle
+    let eased = 0.5 - 0.5 * cos(phase * .pi)
+    let center = -0.35 + eased * 1.70
+    let beamHalfWidth = 0.42
+    return title
+      .foregroundStyle(Color.white.opacity(animated ? 0.42 : 0.92))
+      .overlay {
+        if animated {
+          title
+            .foregroundStyle(
+              LinearGradient(
+                stops: [
+                  .init(color: .clear, location: 0.0),
+                  .init(color: .white.opacity(0.28), location: 0.25),
+                  .init(color: .white, location: 0.5),
+                  .init(color: .white.opacity(0.28), location: 0.75),
+                  .init(color: .clear, location: 1.0),
+                ],
+                startPoint: UnitPoint(x: center - beamHalfWidth, y: 0.2),
+                endPoint: UnitPoint(x: center + beamHalfWidth, y: 0.8)
+              )
+            )
+            .blendMode(.plusLighter)
+            .accessibilityHidden(true)
+        }
+      }
+  }
+
+  private var stopCancelButton: some View {
+    Button {
+      voice.cancel()
+    } label: {
+      ZStack {
+        Circle()
+          .fill(Color(red: 0.92, green: 0.24, blue: 0.22))
+          .frame(width: 22, height: 22)
+        RoundedRectangle(cornerRadius: 2, style: .continuous)
+          .fill(.white)
+          .frame(width: 7.5, height: 7.5)
+      }
+      .frame(width: 26, height: 26)
+      .contentShape(Circle())
+    }
+    .buttonStyle(.plain)
+    .help("取消录音 (Esc)")
+    .accessibilityLabel("取消录音")
+  }
+
+  @ViewBuilder
+  private var modeIndicatorButton: some View {
+    switch voice.active {
+    case .dictation:
+      let modes = ModeStoreModel.load().modes
+      let current = voice.activeMode ?? modes.first
+      let symbol = current?.symbol ?? "waveform"
+      let modeName = (current?.name.isEmpty == false ? current?.name : nil) ?? "默认模式"
+
+      Button {
+        presentModeMenu(modes: modes, currentID: current?.id)
+      } label: {
+        modeBadge(symbol: symbol)
+      }
+      .buttonStyle(.plain)
+      .help("\(modeName)（点击切换模式，或按 Option + 1–9）")
+      .accessibilityLabel("当前模式：\(modeName)")
+
+    case .ask:
+      modeBadge(symbol: "questionmark.bubble")
+        .help("快速问答")
+        .accessibilityLabel("快速问答")
+
+    case .translate:
+      modeBadge(symbol: "translate")
+        .help("翻译为英文")
+        .accessibilityLabel("翻译为英文")
+
+    case nil:
+      Color.clear.frame(width: 26, height: 26)
+    }
+  }
+
+  private func modeBadge(symbol: String) -> some View {
+    ZStack {
+      Circle()
+        .fill(Color(red: 0.18, green: 0.78, blue: 0.44))
+        .frame(width: 22, height: 22)
+      Image(systemName: symbol)
+        .font(.system(size: 11, weight: .semibold))
+        .foregroundStyle(.white)
+    }
+    .frame(width: 26, height: 26)
+    .contentShape(Circle())
+  }
+
+  private func presentModeMenu(modes: [DictationMode], currentID: UUID?) {
+    let menu = NSMenu()
+    for (index, item) in modes.enumerated() {
+      let name = item.name.isEmpty ? "未命名模式" : item.name
+      let suffix = index < 9 ? "  ⌥\(index + 1)" : ""
+      let menuItem = NSMenuItem(
+        title: name + suffix,
+        action: #selector(ModeMenuHandler.selectItem(_:)),
+        keyEquivalent: ""
+      )
+      menuItem.target = ModeMenuHandler.shared
+      menuItem.representedObject = item
+      menuItem.state = item.id == currentID ? .on : .off
+      if let img = NSImage(systemSymbolName: item.symbol, accessibilityDescription: name) {
+        img.isTemplate = true
+        menuItem.image = img
+      }
+      menu.addItem(menuItem)
+    }
+    menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+  }
+
+  private func control(
+    _ symbol: String, label: String, prominent: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol).font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(prominent ? .black : .white)
+        .frame(width: 23, height: 23)
+        .background(prominent ? Color.white : Color(white: 0.22), in: Circle())
+        .frame(width: 25, height: 27)
+        .contentShape(Rectangle())
+    }.buttonStyle(.plain).accessibilityLabel(label).help(label)
+  }
+}

@@ -57,7 +57,7 @@ flowchart LR
 2. **模式路由优先级**（`Models/Modes.swift`）：
    - 专属快捷键强制指定的模式 > 前台浏览器 URL 匹配 > 前台应用 Bundle ID 匹配 > 转写文本开头的语音触发词匹配 > 全局「默认模式」。
    - 支持「短句跳过润色」（默认少于 5 字且不计标点空白时直出原文）。
-3. **双通道自动上屏**（`Services/Voice.swift` 中的 `Destination` 与 `PasteReadWatcher`）：
+3. **双通道自动上屏**（`Services/TextInsertion.swift` 中的 `Destination` 与 `PasteReadWatcher`）：
    - **安全门禁**：若前台应用 `pid` 变化、焦点为 `kAXSecureTextFieldSubrole` 或 `IsSecureEventInputEnabled()` 为真，一律拒绝上屏。
    - **通道 A（AX 优先）**：若获取到焦点 `AXUIElement` 且非 `com.openai.codex` / Electron，优先写入 `kAXSelectedTextAttribute` 并校验 `kAXValueAttribute` 是否变化。
    - **通道 B（增强型剪贴板粘贴）**：当拿不到 `AXUIElement`（如微信 4.x Qt 自绘输入框）、或为 Codex/Electron、或 AX 写入无变化时，进入 `pasteFallback`：
@@ -106,7 +106,7 @@ flowchart LR
 
 | Category | 对应文件 | 用途 |
 |---|---|---|
-| `text-insertion` | `Services/Voice.swift` | 上屏路径选择、AX 结果、`PasteReadWatcher` 回执、自动发送回车 |
+| `text-insertion` | `Services/TextInsertion.swift` | 上屏路径选择、AX 结果、`PasteReadWatcher` 回执、自动发送回车 |
 | `voice-performance` | `Services/Voice.swift`, `Capture.swift`, `DoubaoSpeechProvider.swift` | 录音启动、ASR 耗时、文本处理耗时、整体端到端延迟 |
 | `context-capture` | `Services/ContextCapture.swift` | 窗口上下文与热词预算裁剪 |
 | `system-muter` | `Services/SystemMuter.swift` | 系统音量压低、静音与恢复、蓝牙兜底 |
