@@ -1,0 +1,104 @@
+# VoxKey 开发、调试、测试与发布手册
+
+本文档提供完整的本地开发闭环、测试命令、日志排障与正式发布流程。
+
+---
+
+## 1. 环境要求
+
+- **macOS**：26.0+（Apple Silicon 或 Intel）
+- **Xcode**：Xcode 26+（Swift 6.0 工具链）
+- **XcodeGen**：用于从 `project.yml` 生成 `VoxKey.xcodeproj`（CI 固定版本 `2.45.2`）
+
+---
+
+## 2. 本地构建与安装测试
+
+### 2.1 生成工程
+`VoxKey.xcodeproj` 不纳入 Git 管理。首次拉取代码，或增删文件、修改 `project.yml` 后执行：
+
+```bash
+xcodegen generate
+```
+
+### 2.2 编译验证（仅验证编译，不签名）
+```bash
+xcodebuild -project VoxKey.xcodeproj -scheme VoxKey -configuration Debug \
+  -derivedDataPath /tmp/VoxKeyDerivedData CODE_SIGNING_ALLOWED=NO build
+```
+
+### 2.3 本机签名 Release 并安装到 `/Applications/VoxKey.app`
+维护者本机装有 20 年自签名证书 `VoxKey Release Code Signing`（SHA-1: `09C9174E22FCF8BD8609BFF9117DDF38B9C837ED`，已配置在 `project.yml`）。**务必用此签名安装**，否则 macOS 辅助功能与麦克风授权会失效：
+
+```bash
+xcodebuild -project VoxKey.xcodeproj -scheme VoxKey -configuration Release \
+  -derivedDataPath /tmp/VoxKeyDerivedData build
+
+osascript -e 'tell application "VoxKey" to quit' 2>/dev/null || true
+sleep 1
+pkill -x VoxKey 2>/dev/null || true
+rm -rf /Applications/VoxKey.app
+ditto /tmp/VoxKeyDerivedData/Build/Products/Release/VoxKey.app /Applications/VoxKey.app
+open /Applications/VoxKey.app
+```
+
+验证安装后的签名身份：
+```bash
+codesign -dvv /Applications/VoxKey.app 2>&1 | grep -E "Executable|Identifier|Authority|TeamIdentifier"
+```
+
+---
+
+## 3. 测试与自检
+
+### 3.1 完整回归测试脚本
+```bash
+bash Tests/run_tests.sh
+```
+包含两项测试：
+1. `Tests/UpdaterTests.swift`：编译并运行自更新器回归测试（版本比较、清单验签、安全路径与回滚逻辑）。
+2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（CJK 排版、标点裁剪、防跑偏守卫、语音协议辅助逻辑等）。
+
+### 3.2 发布工具自检与本地隔离打包演练
+```bash
+python3 Tools/verify-release-assets.py --self-test
+SIGN_ID=- bash Tools/package-release.sh --output-dir build
+```
+> 注意：`SIGN_ID=-` 产出的临时签名 DMG 仅用于打包流程演练，不要直接覆盖本机日常使用的 `/Applications/VoxKey.app`。
+
+---
+
+## 4. 常用排障命令
+
+### 4.1 查看实时/历史系统日志（`OSLog`）
+```bash
+# 查看过去 1 小时上屏相关日志（定位某应用无法自动上屏首选）
+/usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "text-insertion"' --last 1h --style compact
+
+# 查看语音性能与 ASR 耗时日志
+/usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "voice-performance"' --last 1h --style compact
+
+# 查看全部 VoxKey 日志
+/usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey"' --last 30m --style compact
+```
+
+### 4.2 查看最近听写历史与上屏状态
+```bash
+python3 -c '
+import json, os
+p = os.path.expanduser("~/Library/Application Support/VoxKey/history.json")
+data = json.load(open(p))
+for item in data[:10]:
+    print(item.get("target"), "|", item.get("insertion"), "|", item.get("failure", ""), "|", item.get("output", "")[:30])
+'
+```
+
+---
+
+## 5. 正式发布流程
+
+1. 在 `project.yml` 更新 `MARKETING_VERSION`（严格 `X.Y.Z`）与 `CURRENT_PROJECT_VERSION`。
+2. 在 `docs/releases/vX.Y.Z.md` 补充本版本发布说明。
+3. 合并改动到 `main` 分支并推送。
+4. 创建并推送对应版本标签（例如 `git tag v0.2.1 && git push origin v0.2.1`）。
+5. GitHub Actions（`.github/workflows/release.yml`）使用 `release` 环境中的签名证书与 Ed25519 清单私钥自动构建 Universal（`arm64 + x86_64`）DMG、生成 `.sha256` 与 `.manifest.json`，校验草稿后公开 Release。

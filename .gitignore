@@ -1,4 +1,5 @@
 .DS_Store
+VoxKey.xcodeproj/
 build/
 .build/
 DerivedData/
