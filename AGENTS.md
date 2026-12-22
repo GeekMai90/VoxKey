@@ -26,12 +26,12 @@
   - **入口与菜单栏**：`VoxKeyApp.swift`（`@main`，含 `--update-helper` CLI 入口与全局单例初始化）。
   - **主流程编排与上屏**：`Services/Voice.swift`（录音/处理状态机与流式管线）、`Services/TextInsertion.swift`（`Destination` 双通道上屏与 `PasteReadWatcher` 粘贴回执）、`Services/RecordingWaveform.swift`（实时音量波形算法）。
   - **音频与设备**：`Services/Capture.swift`（`AVAudioEngine` 采集、麦克风选择）、`Services/SystemMuter.swift`（录音时压低音量/静音 + 蓝牙兜底）、`Services/SoundFeedback.swift`。
-  - **快捷键**：`Services/HotKeys.swift`（全局快捷键、按住/点按免提、单键停录、Carbon Esc 双击拦截）、`Views/ShortcutsSettingsView.swift`（快捷键设置 UI）。
+  - **快捷键**：`Services/HotKeys.swift`（全局快捷键、按住/点按免提、单键停录、Carbon Esc 双击拦截）、`Services/HotKeyModels.swift`（快捷键槽位与修饰键模型）、`Views/ShortcutsSettingsView.swift`（快捷键设置 UI）。
   - **上下文与自动学词**：`Services/ContextCapture.swift`（Electron `AXManualAccessibility`、光标上下文/剪贴板/屏幕文本采集）、`Services/DictionaryAutoLearn.swift`（监听用户上屏后修改并自动学习词条）。
   - **模型与文本处理**：`Models/AIServiceSettings.swift`、`Services/TextAction.swift`（DeepSeek / 火山方舟 / OpenAI 兼容润色与翻译）、`Services/QuickAskService.swift`、`Services/ChatGPTAuthService.swift`（ChatGPT OAuth 与快速问答）。
-  - **模式、提示词、词典、历史**：`Models/Modes.swift`、`Models/PromptLibrary.swift`、`Models/DictionaryStore.swift`、`Models/HistoryStore.swift`。
+  - **模式、提示词、词典、历史**：`Models/Modes.swift`、`Models/PromptLibrary.swift`、`Models/DictionaryStore.swift`、`Models/HistoryStore.swift`、`Models/OverviewStats.swift`。
   - **自更新器**：`Services/Updater.swift`、`Services/AppUpdater.swift`（改编自 FocusKey，Ed25519 清单验签 + 原子替换回滚）。
-  - **UI 视图**：`Views/MainWindowView.swift`、`OverviewView.swift`、`VoiceHUDView.swift`、`ShortcutsSettingsView.swift`、`Modes/`（`ModesView.swift`、`ModeInspectorDrawer.swift`）、`Settings/`（`SettingsView.swift`、`SettingsComponents.swift`）、`AIServices/`（`AISettingsView.swift`、`AIServiceConfigSheets.swift`）、`PromptEditorView.swift`、`DictionaryView.swift`、`HistoryView.swift`、`MarkdownContentView.swift`。
+  - **UI 视图**：`Views/MainWindowView.swift`、`OverviewView.swift`、`VoiceHUDView.swift`、`ShortcutsSettingsView.swift`、`Modes/`（`ModesView.swift`、`ModeInspectorDrawer.swift`）、`Settings/`（`SettingsView.swift`、`SettingsComponents.swift`）、`AIServices/`（`AISettingsView.swift`、`AIServiceConfigSheets.swift`）、`Dictionary/`（`DictionaryView.swift`、`DictionarySheets.swift`）、`PromptEditorView.swift`、`HistoryView.swift`、`MarkdownContentView.swift`。
 - **`Tests/` & `Tools/`**：回归测试脚本与 Universal DMG 打包/验签工具。
 
 ---

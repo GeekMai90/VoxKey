@@ -104,6 +104,45 @@ import Foundation
     let reloadedLib = PromptLibraryModel.load(prefs)
     precondition(reloadedLib.prompt(id: addedPrompt.id)?.title == "选中改写")
 
-    print("模式迁移、提示词库、变量隔离装盒、应用/网站/触发词匹配及防跑偏守卫测试全部通过")
+    // 8. 验证词典替换规则：最长匹配优先、禁用规则跳过、别名与规则去重
+    let dictEntries = [
+      DictionaryEntry(word: "VoxKey", aliases: ["伏克斯", "vox key"]),
+      DictionaryEntry(word: "DeepSeek", aliases: ["深度求索"]),
+    ]
+    let dictRules = [
+      ReplacementRule(from: "伏克斯输入法", to: "VoxKey 输入法", enabled: true),
+      ReplacementRule(from: "深度求索", to: "不应覆盖的禁用规则", enabled: false),
+    ]
+    let replaced = DictionaryStore.applyReplacements(
+      to: "我今天用了伏克斯输入法和深度求索，vox key 很好用。",
+      entries: dictEntries,
+      rules: dictRules
+    )
+    precondition(replaced == "我今天用了VoxKey 输入法和DeepSeek，VoxKey 很好用。")
+
+    // 9. 验证 OverviewStats 统计、跨天连续天数与断档最长连续天数
+    let cal = Calendar.current
+    let baseToday = cal.startOfDay(for: Date())
+    let d1 = cal.date(byAdding: .day, value: -1, to: baseToday)!
+    let d2 = cal.date(byAdding: .day, value: -2, to: baseToday)!
+    let d5 = cal.date(byAdding: .day, value: -5, to: baseToday)!
+    let d6 = cal.date(byAdding: .day, value: -6, to: baseToday)!
+    let d7 = cal.date(byAdding: .day, value: -7, to: baseToday)!
+    let sampleHistory = [
+      HistoryEntry(date: d1, action: .dictation, original: "昨天十个字测试一下吧", output: "昨天十个字测试一下吧", duration: 6.0),
+      HistoryEntry(date: d2, action: .dictation, original: "前天五个字", output: "前天五个字", duration: 4.0),
+      HistoryEntry(date: d5, action: .dictation, original: "旧记录一", output: "旧记录一", duration: 2.0),
+      HistoryEntry(date: d6, action: .dictation, original: "旧记录二", output: "旧记录二", duration: 2.0),
+      HistoryEntry(date: d7, action: .dictation, original: "旧记录三", output: "旧记录三", duration: 2.0),
+    ]
+    let overview = OverviewStats(entries: sampleHistory, today: baseToday)
+    precondition(overview.totalChars == 27)
+    precondition(overview.activeDays == 5)
+    precondition(overview.currentStreak == 2)  // 昨天和前天连续，今天尚未说话仍保持 2 天
+    precondition(overview.longestStreak == 3)  // d7-d6-d5 连续 3 天
+    precondition(overview.totalDuration == 16.0)
+    precondition(overview.averageSpeed > 0)
+
+    print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换及概览统计测试全部通过")
   }
 }

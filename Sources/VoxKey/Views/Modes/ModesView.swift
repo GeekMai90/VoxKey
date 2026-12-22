@@ -8,9 +8,42 @@ struct InstalledAppInfo: Identifiable, Hashable, Sendable {
   let path: String
 }
 
+@MainActor
+enum AppIconCache {
+  private static let cache: NSCache<NSString, NSImage> = {
+    let c = NSCache<NSString, NSImage>()
+    c.countLimit = 256
+    return c
+  }()
+
+  static func icon(forFile path: String) -> NSImage {
+    let key = path as NSString
+    if let cached = cache.object(forKey: key) {
+      return cached
+    }
+    let image = NSWorkspace.shared.icon(forFile: path)
+    cache.setObject(image, forKey: key)
+    return image
+  }
+}
+
 enum InstalledAppScanner {
-  static func scan() async -> [InstalledAppInfo] {
-    await Task.detached(priority: .userInitiated) {
+  private static let cacheLock = NSLock()
+  private static let cacheTTL: TimeInterval = 60
+  private nonisolated(unsafe) static var cachedApps: [InstalledAppInfo]?
+  private nonisolated(unsafe) static var cachedAt: Date?
+
+  static func scan(forceRefresh: Bool = false) async -> [InstalledAppInfo] {
+    if !forceRefresh {
+      let cached: [InstalledAppInfo]? = cacheLock.withLock {
+        guard let apps = cachedApps, let at = cachedAt,
+          Date().timeIntervalSince(at) < cacheTTL
+        else { return nil }
+        return apps
+      }
+      if let cached { return cached }
+    }
+    let scanned = await Task.detached(priority: .userInitiated) {
       let fm = FileManager.default
       let roots = [
         URL(fileURLWithPath: "/Applications"),
@@ -46,6 +79,11 @@ enum InstalledAppScanner {
         $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
       }
     }.value
+    cacheLock.withLock {
+      cachedApps = scanned
+      cachedAt = Date()
+    }
+    return scanned
   }
 }
 
@@ -561,7 +599,7 @@ private struct TriggerBadgeStack: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
               .fill(Color(nsColor: .windowBackgroundColor))
             if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-              Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+              Image(nsImage: AppIconCache.icon(forFile: url.path))
                 .resizable()
                 .scaledToFit()
                 .padding(2)

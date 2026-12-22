@@ -40,6 +40,9 @@ xcrun swiftc -swift-version 6 \
     -lVoxKeyKit \
     -Xlinker -rpath -Xlinker "$TMP_DIR" \
     "$REPO_ROOT/Sources/VoxKey/Models/AIServiceSettings.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Models/DictionaryStore.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Models/HistoryStore.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Models/OverviewStats.swift" \
     "$REPO_ROOT/Sources/VoxKey/Models/Modes.swift" \
     "$REPO_ROOT/Sources/VoxKey/Models/PromptLibrary.swift" \
     "$REPO_ROOT/Sources/VoxKey/Services/LegacyKeychainCredential.swift" \

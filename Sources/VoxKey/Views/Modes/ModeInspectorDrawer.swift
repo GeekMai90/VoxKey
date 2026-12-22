@@ -188,7 +188,7 @@ struct ModeInspectorDrawer: View {
                   triggerItemRow(
                     icon: {
                       if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
-                        Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
+                        Image(nsImage: AppIconCache.icon(forFile: url.path))
                           .resizable()
                           .frame(width: 18, height: 18)
                       } else {
@@ -902,7 +902,7 @@ private struct TriggerPickerPopover: View {
                   let isAdded = mode.apps.contains(app.id)
                   let otherOwner = ownerModeName(for: app.id)
                   HStack(spacing: 10) {
-                    Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+                    Image(nsImage: AppIconCache.icon(forFile: app.path))
                       .resizable()
                       .frame(width: 22, height: 22)
                     VStack(alignment: .leading, spacing: 1) {
