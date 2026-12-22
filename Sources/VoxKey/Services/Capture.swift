@@ -208,6 +208,7 @@ final class Capture: NSObject, @unchecked Sendable {
   private var isRecovering = false
   private let stopped = Atomic(false)
   private let channel = AsyncStream<Data>.makeStream()
+  var diagnostics: SpeechDiagnostics?
   var stream: AsyncStream<Data> { channel.stream }
 
   static func warmUp() {
@@ -305,11 +306,13 @@ final class Capture: NSObject, @unchecked Sendable {
     }
     converter.sampleRateConverterQuality = AVAudioQuality.high.rawValue
 
+    let diagnostics = self.diagnostics
     let continuation = channel.continuation
 
     // 1024 帧（48kHz 下约 21ms）兼顾低延迟、平滑波形与低 CPU 占用。
     inputNode.installTap(onBus: 0, bufferSize: 1024, format: hardwareFormat) { [weak self] buffer, _ in
       guard let self, !self.stopped.load(ordering: .relaxed), buffer.frameLength > 0 else { return }
+      diagnostics?.microphoneFrame()
       let ratio = targetFormat.sampleRate / buffer.format.sampleRate
       let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 16
       guard let converted = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity)

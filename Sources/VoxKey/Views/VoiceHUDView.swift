@@ -14,6 +14,7 @@ private final class ModeMenuHandler: NSObject {
 struct VoiceHUD: View {
   let voice: Voice
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var noticeHovered = false
   @State private var askCopied = false
   @State private var copyHover = false
   @State private var closeHover = false
@@ -35,10 +36,14 @@ struct VoiceHUD: View {
       && !voice.liveTranscript.isEmpty
   }
 
-  private var currentWidth: CGFloat {
+  private var compactWidth: CGFloat {
+    isLivePreviewExpanded ? previewWidth : capsuleWidth
+  }
+
+  private var currentWidth: CGFloat? {
+    if voice.notice != nil { return nil }
     if isExpanded { return expandedWidth }
-    if isLivePreviewExpanded { return previewWidth }
-    return capsuleWidth
+    return compactWidth
   }
 
   private var cornerRadius: CGFloat {
@@ -48,7 +53,7 @@ struct VoiceHUD: View {
   }
 
   private var usesRainbowRim: Bool {
-    !isExpanded || voice.isAskResult
+    voice.notice == nil && (!isExpanded || voice.isAskResult)
   }
 
   private var liveTranscriptAttributed: AttributedString {
@@ -71,6 +76,13 @@ struct VoiceHUD: View {
   }
 
   var body: some View {
+    // orderOut 后 HostingView 仍会驱动 TimelineView，隐藏时移除动画内容，保留面板复用。
+    if voice.hudPresented {
+      panelContent
+    }
+  }
+
+  private var panelContent: some View {
     VStack(spacing: 8) {
       if (voice.active != nil || (isExpanded && voice.isAskResult)), voice.escapeConfirmToast {
         HStack(spacing: 5) {
@@ -113,7 +125,9 @@ struct VoiceHUD: View {
           y: isExpanded ? 6 : (isLivePreviewExpanded ? 5 : 2)
         )
 
-      if isExpanded {
+      if let notice = voice.notice {
+        noticeContent(notice)
+      } else if isExpanded {
         Group {
           if voice.isAskResult {
             askExpandedContent
@@ -158,7 +172,7 @@ struct VoiceHUD: View {
 
           compactContent
             .frame(
-              width: isLivePreviewExpanded ? previewWidth : capsuleWidth,
+              width: compactWidth,
               height: isLivePreviewExpanded ? 46 : capsuleHeight
             )
         }
@@ -176,6 +190,10 @@ struct VoiceHUD: View {
           rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
         }
         .allowsHitTesting(false)
+      } else if voice.notice != nil {
+        Capsule(style: .circular)
+          .strokeBorder(rimAccentColor, lineWidth: 1)
+          .allowsHitTesting(false)
       } else {
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
           .strokeBorder(rimAccentColor, lineWidth: 1)
@@ -197,6 +215,8 @@ struct VoiceHUD: View {
       reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.34, dampingFraction: 0.84),
       value: isLivePreviewExpanded
     )
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: voice.notice)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: voice.processingLabel)
     .animation(.easeOut(duration: 0.18), value: voice.modeSwitchToast)
     .animation(.easeOut(duration: 0.16), value: voice.escapeConfirmToast)
     .onExitCommand {
@@ -407,6 +427,79 @@ struct VoiceHUD: View {
     }
   }
 
+  private func noticeContent(_ notice: HUDNotice) -> some View {
+    HStack(spacing: 8) {
+      Button {
+        voice.showNoticeDetails()
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: voice.isError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+            .foregroundStyle(voice.isError ? .orange : .green)
+          Text(notice.title)
+            .font(.system(size: 13, weight: .medium))
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help("查看详情")
+      .accessibilityHint("查看详情")
+      if notice.modelSettings {
+        noticeButton("前往设置") { voice.modelSettingsRequest = UUID() }
+      } else if notice.microphoneSettings {
+        noticeButton("前往设置") {
+          if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+          }
+        }
+      }
+      if notice.useOriginal {
+        noticeButton("使用原文") {
+          voice.start(.dictation, replay: true, useOriginal: true)
+        }
+      }
+      if let action = voice.retry {
+        noticeButton("重试", icon: "arrow.clockwise") { voice.start(action, replay: true) }
+      }
+      if notice.copyResult {
+        noticeButton("复制") { copyResult() }
+      }
+      control("xmark", label: "关闭", prominent: false) { voice.cancel() }
+    }
+    .lineLimit(1)
+    .padding(.leading, 12)
+    .padding(.trailing, 6)
+    .frame(height: capsuleHeight)
+    .contentShape(Capsule())
+    .onHover { noticeHovered = $0 }
+    .onDisappear { noticeHovered = false }
+    .task(id: noticeHovered) {
+      guard !noticeHovered, let seconds = notice.seconds else { return }
+      try? await Task.sleep(for: .seconds(seconds))
+      guard !Task.isCancelled else { return }
+      voice.dismissNoticeIfSafe(notice)
+    }
+    .id(notice.title)
+  }
+
+  private func noticeButton(_ title: String, icon: String? = nil, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        if let icon { Image(systemName: icon) }
+        Text(title)
+      }
+      .font(.system(size: 12, weight: .semibold))
+      .padding(.horizontal, 10)
+      .frame(height: 24)
+      .background(.white.opacity(0.16), in: Capsule())
+    }
+    .buttonStyle(.plain)
+  }
+
+  private func copyResult() {
+    NSPasteboard.general.clearContents()
+    if NSPasteboard.general.setString(voice.result, forType: .string) { voice.cancel() }
+  }
+
   private var expandedContent: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(alignment: .center, spacing: 10) {
@@ -524,9 +617,7 @@ struct VoiceHUD: View {
 
           if !voice.result.isEmpty {
             Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(voice.result, forType: .string)
-              voice.cancel()
+              copyResult()
             } label: {
               Label("复制", systemImage: "doc.on.doc")
                 .font(.system(size: 12, weight: .semibold))
@@ -571,7 +662,7 @@ struct VoiceHUD: View {
   }
 
   private func processingTitle(elapsed: Double, animated: Bool) -> some View {
-    let title = Text("正在处理")
+    let title = Text(voice.processingLabel)
       .font(.system(size: 12.5, weight: .medium))
       .tracking(0.8)
     // 采用缓入缓出扫光曲线与柔和五段高光，模拟 Apple 风格细腻金属扫光，避免生硬色块与模糊外发光。

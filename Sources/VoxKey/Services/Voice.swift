@@ -13,6 +13,46 @@ enum VoicePhase: Equatable {
   case processing
 }
 
+struct HUDNotice: Equatable {
+  let title: String
+  var useOriginal = false
+  var copyResult = false
+  var modelSettings = false
+  var microphoneSettings = false
+  var seconds: Int? = 2
+
+  static func failure(_ error: Error, action: VoiceAction, hasOriginal: Bool) -> Self {
+    let message = error.localizedDescription
+    if message.contains("隐私与安全性"), message.contains("麦克风") {
+      return Self(title: "未开启麦克风权限", microphoneSettings: true, seconds: 8)
+    }
+    if message.contains("安全输入框") { return Self(title: "安全输入框已暂停听写") }
+    if message.contains("录音时间太短") { return Self(title: "录音时间过短") }
+    if message.contains("未检测到语音") || message.contains("没有识别到语音") {
+      return Self(title: "未检测到语音")
+    }
+    let title: String
+    if message.hasPrefix("请先在模型服务") {
+      return Self(title: "请检查模型配置", useOriginal: hasOriginal && action == .dictation,
+        modelSettings: true, seconds: 8)
+    } else if message.contains("麦克风") {
+      title = "麦克风不可用"
+    } else if hasOriginal {
+      switch action {
+      case .dictation: title = "润色失败"
+      case .translate: title = "翻译失败"
+      case .ask: title = "回答失败"
+      }
+    } else if let code = (error as? URLError)?.code,
+      [.notConnectedToInternet, .networkConnectionLost].contains(code) {
+      title = "网络异常"
+    } else {
+      title = "识别失败"
+    }
+    return Self(title: title, useOriginal: hasOriginal && action == .dictation, seconds: 8)
+  }
+}
+
 @MainActor @Observable final class Voice {
   static let shared = Voice()
   var active: VoiceAction?
@@ -20,6 +60,44 @@ enum VoicePhase: Equatable {
   var rimStarted = Date()
   var processingStarted = Date()
   var processingFinished = false
+  var modelSettingsRequest: UUID?
+  private(set) var notice: HUDNotice?
+  private(set) var slowProcessing = false
+  private var recoveringSpeech = false
+  private var delayTask: Task<Void, Never>?
+  var processingLabel: String {
+    guard slowProcessing else { return "正在处理" }
+    return recoveringSpeech ? "正在重试" : "耐心等待"
+  }
+
+  // 从停录或手动重试开始计时，自动重传和润色不重置等待时间。
+  private func beginProcessingFeedback() {
+    delayTask?.cancel()
+    slowProcessing = false
+    processingStarted = Date()
+    delayTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .seconds(10))
+      guard !Task.isCancelled, let self, self.phase == .processing,
+        !self.processingFinished else { return }
+      self.slowProcessing = true
+    }
+  }
+
+  func dismissNoticeIfSafe(_ current: HUDNotice) {
+    guard notice == current, active == nil else { return }
+    if retry != nil || current.copyResult || current.useOriginal {
+      let history = HistoryStore.shared
+      guard history.warning == nil, let entry = history.entry(historyID),
+        entry.audioSaved == true || !entry.original.isEmpty || !entry.output.isEmpty else { return }
+    }
+    cancel()
+  }
+
+  func showNoticeDetails() {
+    guard notice != nil else { return }
+    notice = nil
+    show()
+  }
   var levels = RecordingWaveform.silence
   var recording = false
   var status = ""
@@ -32,6 +110,7 @@ enum VoicePhase: Equatable {
   var isError = false
   var isAskResult = false
   var hudExpanded = false
+  private(set) var hudPresented = false
   var activeMode: DictationMode?
   var modeSwitchToast = ""
   var escapeConfirmToast = false
@@ -76,6 +155,7 @@ enum VoicePhase: Equatable {
     } catch {
       isError = true
       status = error.localizedDescription
+      notice = HUDNotice.failure(error, action: .dictation, hasOriginal: false)
       show()
     }
   }
@@ -91,6 +171,7 @@ enum VoicePhase: Equatable {
     guard focusedTarget.secure != true else {
       isError = true
       status = "密码框中已暂停语音输入"
+      notice = HUDNotice(title: status)
       show()
       return
     }
@@ -116,7 +197,7 @@ enum VoicePhase: Equatable {
     phase = .processing
     limit?.cancel()
     limit = nil
-    processingStarted = Date()
+    beginProcessingFeedback()
     status = "正在处理…"
     if panel?.isVisible != true { show() }
     let capture = mic
@@ -142,6 +223,7 @@ enum VoicePhase: Equatable {
     cancel()
   }
   func handleEscapePress() {
+    if notice != nil { cancel(); return }
     guard active != nil || isAskResult else { return }
     if escapeConfirmToast {
       cancel()
@@ -159,6 +241,10 @@ enum VoicePhase: Equatable {
     }
   }
   func cancel() {
+    delayTask?.cancel()
+    notice = nil
+    slowProcessing = false
+    recoveringSpeech = false
     generation = UUID()
     job?.cancel()
     limit?.cancel()
@@ -177,8 +263,7 @@ enum VoicePhase: Equatable {
     levels = RecordingWaveform.silence
     clearEscapeMonitors()
     panelFadeToken = UUID()
-    panel?.alphaValue = 1
-    panel?.orderOut(nil)
+    hidePanel()
     destination = nil
     demoMode = false
     liveConfirmedTranscript = ""
@@ -230,7 +315,7 @@ enum VoicePhase: Equatable {
   }
   func start(
     _ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime(),
-    forcedModeID: UUID? = nil
+    forcedModeID: UUID? = nil, useOriginal: Bool = false
   ) {
     guard active == nil else { return }
     DictionaryAutoLearn.shared.finalizeActiveObservation()
@@ -242,6 +327,8 @@ enum VoicePhase: Equatable {
     if replay, let previous = history.entry(recordID) {
       if !previous.output.isEmpty || previous.original != original {
         status = "历史记录已更新，请从历史记录查看最新结果"
+        notice = HUDNotice(title: "请查看最新历史记录", seconds: 8)
+        show()
         retry = nil
         return
       }
@@ -258,12 +345,15 @@ enum VoicePhase: Equatable {
         $0.retryTime = nil
       }
     }
+    notice = nil
+    slowProcessing = false
+    recoveringSpeech = replay && !demoMode && !useOriginal
     active = action
     phase = replay ? .processing : .preparingMicrophone
     rimStarted = Date()
     levels = RecordingWaveform.silence
     monitorEscape()
-    processingStarted = Date()
+    if replay { beginProcessingFeedback() }
     processingFinished = false
     retry = nil
     isError = false
@@ -271,7 +361,7 @@ enum VoicePhase: Equatable {
     hudExpanded = false
     liveConfirmedTranscript = ""
     liveInterimTranscript = ""
-    latestPartialTranscript = ""
+    if !replay { latestPartialTranscript = "" }
     muteTask?.cancel()
     muteTask = nil
     tailStopTask?.cancel()
@@ -283,10 +373,13 @@ enum VoicePhase: Equatable {
     let initialStore = ModeStoreModel.load()
     self.forcedModeID = forcedModeID
     self.modeManuallyLocked = forcedModeID != nil
+    let trace = replay ? nil : SpeechDiagnostics()
     let capture = Capture()
+    capture.diagnostics = trace
     if !replay { mic = capture }
-    job = Task {
+    job = SpeechDiagnostics.$current.withValue(trace) { Task { @MainActor in
       defer {
+        trace?.finish(cancelled: Task.isCancelled)
         tailStopTask?.cancel()
         tailStopTask = nil
         capture.stop()
@@ -444,6 +537,7 @@ enum VoicePhase: Equatable {
                   try? await Task.sleep(for: .seconds(3))
                   guard !Task.isCancelled, generation == id, recording else { break }
                   if ContinuousClock.now - lastChunkAt >= keepAliveInterval {
+                    trace?.enqueue(silencePacket.count, bytesPerSecond: speechCapabilities.bytesPerSecond, silence: true)
                     pipe.continuation.yield(silencePacket)
                     lastChunkAt = ContinuousClock.now
                   }
@@ -456,6 +550,7 @@ enum VoicePhase: Equatable {
                 guard generation == id && !Task.isCancelled else { break }
                 lastChunkAt = ContinuousClock.now
                 audio.append(data)
+                trace?.enqueue(data.count, bytesPerSecond: speechCapabilities.bytesPerSecond)
                 pipe.continuation.yield(data)
                 if recording, let next = waveform.consume(data), next != levels {
                   levels = next
@@ -484,6 +579,7 @@ enum VoicePhase: Equatable {
           let allowLivePreview =
             !replay && speechCapabilities.supportsStreamingPreview
             && (action != .dictation || (activeMode?.effectiveLivePreview ?? true))
+          trace?.preview(enabled: allowLivePreview)
           let onPartial: @Sendable (SpeechPartialTranscript) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id else { return }
@@ -513,6 +609,7 @@ enum VoicePhase: Equatable {
               if allowLivePreview {
                 self.liveConfirmedTranscript = formattedConfirmed
                 self.liveInterimTranscript = formattedInterim
+                if !formattedFull.isEmpty { trace?.hudUpdated() }
               }
             }
           }
@@ -531,17 +628,25 @@ enum VoicePhase: Equatable {
               !replay && self.audio.count >= speechCapabilities.minimumAudioBytes
               && ((error as? VoxError)?.retryable != false)
             if canAutoRecover {
-              performanceLogger.info(
-                "Stream ASR failed (\(error.localizedDescription, privacy: .public)); retrying once with full local audio"
-              )
-              let fallbackStream = AsyncStream<Data> { continuation in
-                continuation.yield(self.audio)
-                continuation.finish()
+              trace?.retrying()
+              recoveringSpeech = true
+              let recoveryStart = ContinuousClock.now
+              let retryContext = speechContext
+              let retryAudio: @Sendable (Data) async throws -> String = { pcm in
+                try Task.checkCancellation()
+                return try await speechAdapter.recognize(
+                  service: speechService, words: words, context: retryContext,
+                  audio: AsyncStream { $0.yield(pcm); $0.finish() },
+                  warmup: nil, onPartial: nil)
               }
-              text = try await speechAdapter.recognize(
-                service: speechService, words: words, context: speechContext, audio: fallbackStream,
-                warmup: nil,
-                onPartial: nil)
+              if let plan = error as? SpeechSegmentRecovery {
+                performanceLogger.info("ASR retrying \(plan.missingCount) failed segments only")
+                text = try await plan.recover(using: retryAudio)
+              } else {
+                performanceLogger.info("ASR single stream failed, retrying once with local audio")
+                text = try await retryAudio(self.audio)
+              }
+              performanceLogger.info("ASR recovered in \(String(describing: recoveryStart.duration(to: .now)), privacy: .public)")
             } else {
               let asrFailureWait = Date().timeIntervalSince(self.processingStarted)
               performanceLogger.error(
@@ -561,6 +666,7 @@ enum VoicePhase: Equatable {
           guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw VoxError("没有识别到语音，请重试", retryable: false)
           }
+          recoveringSpeech = false
           original = text
           if action == .dictation {
             promptContext.selectedText = await capturedSelectedText
@@ -618,7 +724,7 @@ enum VoicePhase: Equatable {
           && !(resolvedPromptItem?.transformsExternalText ?? false)
           && ShortDictation.shouldSkip(
             action, text: workingOriginal, threshold: resolvedMode.shortDictationThreshold)
-        let shouldPolish = action == .dictation && !llmPolishDisabled && !skipShort
+        let shouldPolish = action == .dictation && !llmPolishDisabled && !skipShort && !useOriginal
         let modeDisplayName = resolvedMode.name.isEmpty ? "默认模式" : resolvedMode.name
 
         history.update(recordID) {
@@ -705,6 +811,7 @@ enum VoicePhase: Equatable {
           text = rawOutputText
         }
         try Task.checkCancellation()
+        delayTask?.cancel()
         processingFinished = true
         if action != .ask {
           dismissPanelSmoothly()
@@ -717,7 +824,7 @@ enum VoicePhase: Equatable {
         let insertion: TextInsertionOutcome =
           action == .ask ? .unavailable : await destination?.insert(text) ?? .unavailable
         guard generation == id else { return }
-        if insertion == .inserted && action == .dictation && resolvedMode.autoSend != .none {
+        if !useOriginal && insertion == .inserted && action == .dictation && resolvedMode.autoSend != .none {
           await destination?.sendAutoKey(resolvedMode.autoSend)
         }
         let autoCopied =
@@ -758,34 +865,17 @@ enum VoicePhase: Equatable {
             status = "快速问答"
             SoundFeedback.shared.playStop()
             monitorAskEscape()
-          case .translate:
-            isError = insertion == .unconfirmed
-            isAskResult = false
-            if autoCopied {
-              status =
-                insertion == .unconfirmed
-                ? "未能确认上屏，已自动复制到剪贴板，可直接 ⌘V"
-                : "翻译完成，已自动复制到剪贴板，可直接 ⌘V"
+          case .translate, .dictation:
+            let uncertain = insertion == .unconfirmed
+            isError = !autoCopied || uncertain
+            if demoMode {
+              status = "处理结果"
+            } else if autoCopied {
+              status = uncertain ? "未确认上屏，已复制" : "已复制，按 ⌘V 粘贴"
+              notice = HUDNotice(title: status, seconds: 3)
             } else {
-              status =
-                insertion == .unconfirmed
-                ? "未能确认内容已上屏，可先复制"
-                : "翻译完成，结果保留在此"
-            }
-          case .dictation:
-            isError = insertion == .unconfirmed
-            isAskResult = false
-            if autoCopied {
-              status =
-                insertion == .unconfirmed
-                ? "未能确认上屏，已自动复制到剪贴板，可直接 ⌘V"
-                : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文")
-                  + "，已自动复制，可直接 ⌘V"
-            } else {
-              status =
-                insertion == .unconfirmed
-                ? "未能确认内容已上屏，可先复制"
-                : (shouldPolish ? "已应用\(modeDisplayName)" : "\(modeDisplayName) · 识别原文") + "，可点击复制"
+              status = uncertain ? "未确认上屏" : "未能上屏"
+              notice = HUDNotice(title: status, copyResult: true, seconds: 10)
             }
           }
           show()
@@ -798,6 +888,7 @@ enum VoicePhase: Equatable {
           if original.isEmpty { $0.speechTime = $0.total }
           if let textStart { $0.textTime = Date().timeIntervalSince(textStart) }
         }
+        delayTask?.cancel()
         FailureLog.record("语音处理", error: error)
         limit?.cancel()
         limit = nil
@@ -823,9 +914,17 @@ enum VoicePhase: Equatable {
         if (error as? VoxError)?.retryable != false && (!audio.isEmpty || !original.isEmpty) {
           retry = action
         }
+        var feedback = HUDNotice.failure(error, action: action, hasOriginal: !original.isEmpty)
+        if retry != nil || !result.isEmpty { feedback.seconds = 10 }
+        // 未保存的音频和临时字幕可能是唯一副本，不能随倒计时丢弃。
+        if !partialFallback.isEmpty || (retry != nil && original.isEmpty
+          && history.entry(recordID)?.audioSaved != true) || (!result.isEmpty && history.warning != nil) {
+          feedback.seconds = nil
+        }
+        notice = feedback
         show()
       }
-    }
+    } }
   }
   private static let optionDigitKeyCodes: [UInt16: Int] = [
     18: 1, 19: 2, 20: 3, 21: 4, 23: 5, 22: 6, 26: 7, 28: 8, 25: 9,
@@ -904,6 +1003,12 @@ enum VoicePhase: Equatable {
     localEscapeMonitor = nil
     globalEscapeMonitor = nil
   }
+  private func hidePanel() {
+    panel?.orderOut(nil)
+    hudPresented = false
+    panel?.alphaValue = 1
+  }
+
   private func dismissPanelSmoothly() {
     guard let panel, panel.isVisible else { return }
     let token = UUID()
@@ -912,11 +1017,10 @@ enum VoicePhase: Equatable {
       context.duration = 0.12
       context.timingFunction = CAMediaTimingFunction(name: .easeOut)
       panel.animator().alphaValue = 0
-    } completionHandler: { [weak self, weak panel] in
-      Task { @MainActor [weak self, weak panel] in
-        guard let self, let panel, self.panelFadeToken == token else { return }
-        panel.orderOut(nil)
-        panel.alphaValue = 1
+    } completionHandler: { [weak self] in
+      Task { @MainActor [weak self] in
+        guard let self, self.panelFadeToken == token else { return }
+        self.hidePanel()
       }
     }
   }
@@ -937,9 +1041,10 @@ enum VoicePhase: Equatable {
       panel = window
     }
     guard let panel, let screen = NSScreen.main?.visibleFrame else { return }
+    hudPresented = true
     panel.alphaValue = 1
     let bottomMargin: CGFloat = 60
-    if active != nil {
+    if active != nil || notice != nil {
       hudExpanded = false
       let width: CGFloat = 420
       let height: CGFloat = 196
@@ -961,17 +1066,11 @@ enum VoicePhase: Equatable {
         ), display: true)
       panel.orderFrontRegardless()
       let currentGeneration = generation
-      let shouldAutoDismiss = isError && result.isEmpty && retry == nil
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(16))
         guard self.generation == currentGeneration, self.active == nil else { return }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
           self.hudExpanded = true
-        }
-        if shouldAutoDismiss {
-          try? await Task.sleep(for: .milliseconds(2200))
-          guard self.generation == currentGeneration, self.active == nil else { return }
-          self.cancel()
         }
       }
     }

@@ -107,6 +107,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     let request = Self.makeWebSocketRequest(
       key: trimmedKey, resource: trimmedResource, pathPrefix: pathPrefix, endpoint: endpoint)
     let socket = Self.sharedSession.webSocketTask(with: request)
+    _ = SpeechDiagnostics.observe(socket)
     socket.resume()
     return DoubaoPreconnectedSession(socket: socket, endpoint: endpoint)
   }
@@ -210,7 +211,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
                 context, firstChunk: segment, iterator: &emptyIt, pacedBatch: true,
                 onPartial: nil)
               return (index, text.trimmingCharacters(in: .whitespacesAndNewlines))
-            } catch let error as VoxError where !error.retryable {
+            } catch let error as VoxError where !error.retryable && !SpeechAudio.hasAudibleAudio(segment) {
               return (index, "")
             }
           }
@@ -228,6 +229,30 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       return merged
     }
 
+    let adaptive = !(context.accuracyFirstOverride ?? defaultAccuracyFirst) && onPartial != nil
+    return try await recognizeStream(
+      firstChunk: firstChunk, iterator: &iterator, adaptive: adaptive, onPartial: onPartial
+    ) { index, stream, watch, segmentCallback in
+      var segIt = stream.makeAsyncIterator()
+      guard let first = await segIt.next() else {
+        throw VoxError("未检测到语音", retryable: false)
+      }
+      return try await recognizeSingleSession(
+        key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
+        defaultAccuracyFirst: defaultAccuracyFirst,
+        context, firstChunk: first, iterator: &segIt, pacedBatch: false,
+        preconnected: index == 0 ? preconnected : nil,
+        watch: adaptive ? watch : nil, onPartial: segmentCallback)
+    }
+  }
+
+  static func recognizeStream(
+    firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator, adaptive: Bool,
+    onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?,
+    run: @escaping @Sendable (
+      Int, AsyncStream<Data>, SpeechFinishWatch, @escaping @Sendable (SpeechPartialTranscript) -> Void
+    ) async throws -> String
+  ) async throws -> String {
     // 2. 实时云端流式模式：优先在豆包 definite 句尾边界滚动切段，兜底按本地静音切段
     final class SegmentPrefixBox: @unchecked Sendable {
       private let lock = NSLock()
@@ -271,7 +296,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     let prefixBox = SegmentPrefixBox()
 
     func launchSegmentStream(index: Int) -> (
-      continuation: AsyncStream<Data>.Continuation, task: Task<String, Error>
+      continuation: AsyncStream<Data>.Continuation, task: Task<String, Error>, watch: SpeechFinishWatch
     ) {
       let pipe = AsyncStream<Data>.makeStream()
       let segmentCallback: @Sendable (SpeechPartialTranscript) -> Void = { partial in
@@ -284,28 +309,34 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
           onPartial?(combined)
         }
       }
+      let watch = SpeechFinishWatch()
       let task = Task<String, Error> {
-        var segIt = pipe.stream.makeAsyncIterator()
-        guard let first = await segIt.next() else {
-          throw VoxError("未检测到语音", retryable: false)
-        }
-        return try await recognizeSingleSession(
-          key, resource, boostingTableID: boostingTableID, correctTableID: correctTableID,
-          defaultAccuracyFirst: defaultAccuracyFirst,
-          context, firstChunk: first, iterator: &segIt, pacedBatch: false,
-          preconnected: index == 0 ? preconnected : nil,
-          onPartial: segmentCallback)
+        defer { watch.stop() }
+        return try await run(index, pipe.stream, watch, segmentCallback)
       }
-      return (pipe.continuation, task)
+      return (pipe.continuation, task, watch)
     }
 
     var segmentIndex = 0
-    var segmentTasks: [Task<String, Error>] = []
+    var lastCutAtSilence = false
+    // 保活帧只在上传流里存在，不能用网络字节偏移切本地 WAV。
+    var segments: [(task: Task<String, Error>, watch: SpeechFinishWatch, pcm: Data)] = []
     var current = launchSegmentStream(index: segmentIndex)
-    segmentTasks.append(current.task)
+    var pcm = Data()
+    func sealSegment() {
+      if adaptive { current.watch.finish(bytes: pcm.count) }
+      current.continuation.finish()
+      segments.append((current.task, current.watch, pcm))
+      pcm = Data()
+    }
     defer {
       current.continuation.finish()
-      for task in segmentTasks { task.cancel() }
+      current.task.cancel()
+      current.watch.stop(cancel: true)
+      for segment in segments {
+        segment.task.cancel()
+        segment.watch.stop(cancel: true)
+      }
     }
 
     var sessionHasSpeech = false
@@ -315,6 +346,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     var nextChunk: Data? = firstChunk
     while let chunk = nextChunk {
       try Task.checkCancellation()
+      pcm.append(chunk)
       current.continuation.yield(chunk)
 
       let audible = SpeechAudio.hasAudibleAudio(chunk, sampleRate: sampleRate)
@@ -340,10 +372,10 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         logger.info(
           "Rolling cloud ASR segment at \(sessionBytes / bytesPerSecond)s (reason: \(reason, privacy: .public), silence \(trailingSilenceBytes)B)"
         )
-        current.continuation.finish()
+        lastCutAtSilence = atSilenceFallback
+        sealSegment()
         segmentIndex += 1
         current = launchSegmentStream(index: segmentIndex)
-        segmentTasks.append(current.task)
         sessionHasSpeech = false
         sessionBytes = 0
         trailingSilenceBytes = 0
@@ -351,25 +383,34 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
 
       nextChunk = await iterator.next()
     }
-    current.continuation.finish()
-
-    var transcripts: [String] = []
-    for (index, task) in segmentTasks.enumerated() {
+    sealSegment()
+    var recovery = SpeechSegmentRecovery()
+    for (index, segment) in segments.enumerated() {
       try Task.checkCancellation()
       do {
-        let part = try await task.value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !part.isEmpty { transcripts.append(part) }
-      } catch let error as VoxError where !error.retryable {
-        if segmentTasks.count > 1 && index > 0 { continue }
-        throw error
+        let text = try await withTaskCancellationHandler {
+          try await segment.task.value.trimmingCharacters(in: .whitespacesAndNewlines)
+        } onCancel: {
+          segment.task.cancel()
+          segment.watch.stop(cancel: true)
+        }
+        guard !text.isEmpty else { throw VoxError("未检测到语音", retryable: false) }
+        recovery.parts.append(.final(text))
+      } catch {
+        try Task.checkCancellation()
+        guard segments.count > 1 else { throw error }
+        if segment.pcm.isEmpty { continue }
+        if let failure = error as? VoxError, !failure.retryable {
+          guard SpeechAudio.hasAudibleAudio(segment.pcm) else { continue }
+          recovery.checkQuietTail = index == segments.count - 1 && index > 0
+            && lastCutAtSilence && failure == .emptyTranscript && recovery.missingCount == 0
+        }
+        logger.info("ASR segment \(index) failed, bytes=\(segment.pcm.count), timeout=\(segment.watch.timedOut)")
+        recovery.parts.append(.missing(segment.pcm))
       }
     }
-
-    let merged = transcripts.joined()
-    guard !merged.isEmpty else {
-      throw VoxError("未检测到语音，请重试", retryable: false)
-    }
-    return merged
+    try Task.checkCancellation()
+    return try recovery.merged()
   }
 
   public static func buildRequestSettings(
@@ -429,6 +470,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     firstChunk: Data, iterator: inout AsyncStream<Data>.AsyncIterator,
     pacedBatch: Bool,
     preconnected: DoubaoPreconnectedSession? = nil,
+    watch: SpeechFinishWatch? = nil,
     onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
   ) async throws -> String {
     let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -468,6 +510,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       }
     }
 
+    var diagnostics: SpeechDiagnostics.Connection?
     var socket: URLSessionWebSocketTask?
     var receiver: Task<String, Error>?
     let receiverFailure = ReceiverFailureBox()
@@ -475,6 +518,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     let packetBytes = pacedBatch ? 16_000 : 6_400
     let pacingInterval: Duration = pacedBatch ? .milliseconds(4) : .milliseconds(12)
     defer {
+      diagnostics?.finish()
       receiver?.cancel()
       socket?.cancel(with: .normalClosure, reason: nil)
     }
@@ -488,13 +532,19 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         let request = makeWebSocketRequest(
           key: trimmedKey, resource: resource, pathPrefix: pathPrefix, endpoint: endpoint)
         connection = sharedSession.webSocketTask(with: request)
+        _ = SpeechDiagnostics.observe(connection)
         connection.resume()
       }
+      let trace = connection.delegate as? SpeechDiagnostics.Connection
+      diagnostics = trace
       socket = connection
+      watch?.attach(connection)
+      let started = ContinuousClock.now
       try await connection.send(.data(try frame(0x10, config)))
+      trace?.configured()
       receiver = Task {
         do {
-          return try await receiveTranscript(from: connection, onPartial: onPartial)
+          return try await receiveTranscript(from: connection, started: started, diagnostics: trace, watch: watch, onPartial: onPartial)
         } catch {
           receiverFailure.record(error)
           // 接收端已报错/断链时立刻关闭连接，解除发送循环可能存在的阻塞。
@@ -525,7 +575,11 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
           }
           let packet = Data(uploadBuffer.prefix(packetBytes))
           uploadBuffer.removeFirst(packetBytes)
-          try await connection.send(.data(try frame(0x20, packet)))
+          let message = try frame(0x20, packet)
+          diagnostics?.sending()
+          try await connection.send(.data(message))
+          diagnostics?.sent(packet.count)
+          watch?.progress()
           if needsPacing {
             try await Task.sleep(for: pacingInterval)
           }
@@ -549,13 +603,18 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
 
       try Task.checkCancellation()
       let tailStart = Date()
-      try await connection.send(.data(try frame(0x22, uploadBuffer)))
+      if watch != nil { logger.info("ASR final packet sending, bytes=\(byteCount)") }
+      let message = try frame(0x22, uploadBuffer)
+      diagnostics?.sending()
+      try await connection.send(.data(message))
+      diagnostics?.sent(uploadBuffer.count)
+      watch?.progress()
       let timeoutSeconds = pacedBatch ? 25 : 15
-      let deadline = Task {
+      let deadline: Task<Void, Error>? = watch == nil ? Task {
         try await Task.sleep(for: .seconds(timeoutSeconds))
         connection.cancel(with: .goingAway, reason: nil)
-      }
-      defer { deadline.cancel() }
+      } : nil
+      defer { deadline?.cancel() }
       let result = try await withTaskCancellationHandler {
         try await receiver.value
       } onCancel: {
@@ -572,6 +631,11 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       }
       throw error
     } catch {
+      try Task.checkCancellation()
+      if watch?.timedOut == true {
+        logger.info("ASR finish timeout, bytes=\(byteCount)")
+        throw VoxError("等待豆包识别结果超时")
+      }
       let status = (socket?.response as? HTTPURLResponse)?.statusCode ?? 0
       let networkError = error as NSError
       switch status {
@@ -591,25 +655,33 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
   }
 
   private static func receiveTranscript(
-    from socket: URLSessionWebSocketTask,
-    onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
+    from socket: URLSessionWebSocketTask, started: ContinuousClock.Instant,
+    diagnostics: SpeechDiagnostics.Connection?,
+    watch: SpeechFinishWatch?, onPartial: (@Sendable (SpeechPartialTranscript) -> Void)?
   ) async throws -> String {
-    var transcript = ""
+    var last = SpeechPartialTranscript()
     while true {
       guard case .data(let data) = try await socket.receive() else {
         throw VoxError("识别响应格式异常")
       }
+      diagnostics?.response()
       let parsed = try parseFrame(data)
+      diagnostics?.received(text: !parsed.text.isEmpty, final: parsed.isLast)
       if !parsed.text.isEmpty {
-        transcript = parsed.text
+        if last.isEmpty {
+          logger.info("ASR first result after config send started: \(String(describing: started.duration(to: .now)), privacy: .public)")
+        }
         if !parsed.isLast {
+          if parsed.partial != last { watch?.progress() }
+          last = parsed.partial
           onPartial?(parsed.partial)
         }
       }
       if parsed.isLast {
-        guard !transcript.isEmpty else {
-          throw VoxError("未检测到语音，请重试", retryable: false)
-        }
+        // 空尾帧不能把尚未定稿的预览当作最终文字。
+        let transcript = parsed.text
+        if transcript.isEmpty && !last.isEmpty { throw VoxError("未收到最终识别结果") }
+        guard !transcript.isEmpty else { throw VoxError.emptyTranscript }
         return transcript
       }
     }

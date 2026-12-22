@@ -84,6 +84,7 @@ import SwiftUI
 @main
 struct VoxKeyApp: App {
   @Environment(\.openWindow) var openWindow
+  @State private var selection: SettingsSection? = .overview
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
   var voice: Voice { Voice.shared }
   var hotKeys: HotKeys { HotKeys.shared }
@@ -132,12 +133,18 @@ struct VoxKeyApp: App {
 
   var body: some Scene {
     Window("VoxKey", id: "main") {
-      MainWindowView()
+      MainWindowView(selection: $selection)
         .frame(minWidth: 820, minHeight: 560)
         .preferredColorScheme(appearance.colorScheme)
         .onAppear { appearance.apply() }
         .onChange(of: appearanceRaw) { appearance.apply() }
-    }.windowToolbarStyle(.unified)
+    }
+    .windowToolbarStyle(.unified)
+    .onChange(of: voice.modelSettingsRequest) {
+      selection = .ai
+      openWindow(id: "main")
+      NSApp.activate()
+    }
     Window("VoxKey 更新", id: "updates") {
       SoftwareUpdateCard()
         .padding(20)

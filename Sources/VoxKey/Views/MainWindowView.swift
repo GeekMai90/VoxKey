@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct MainWindowView: View {
-  @State private var selection: SettingsSection? = .overview
+  @Binding var selection: SettingsSection?
 
   private var primarySections: [SettingsSection] {
     SettingsSection.allCases.filter { $0 != .settings }

@@ -29,6 +29,8 @@ xcrun swiftc -swift-version 6 \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/DictationGuard.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/TokenEstimate.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechAudio.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechDiagnostics.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechRecovery.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechProvider.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/DoubaoSpeechProvider.swift" \
     -o "$TMP_DIR/libVoxKeyKit.dylib"
