@@ -254,8 +254,14 @@ struct PromptItem: Codable, Equatable, Identifiable, Sendable {
 struct PromptLibraryModel: Codable, Equatable, Sendable {
   static let storageKey = "prompts.library.v1"
   static let didChangeNotification = Notification.Name("VoxKeyPromptLibraryDidChange")
+  private static let cacheLock = NSLock()
+  private nonisolated(unsafe) static var cachedStandard: Self?
 
   var prompts: [PromptItem]
+
+  static func invalidateCache() {
+    cacheLock.withLock { cachedStandard = nil }
+  }
 
   var defaultPrompt: PromptItem {
     prompts.first(where: \.isBuiltInDefault) ?? .makeBuiltInDefault()
@@ -280,10 +286,17 @@ struct PromptLibraryModel: Codable, Equatable, Sendable {
   }
 
   static func load(_ store: UserDefaults = .standard) -> Self {
+    let useCache = store === UserDefaults.standard
+    if useCache, let cached = cacheLock.withLock({ cachedStandard }) {
+      return cached
+    }
     if let data = store.data(forKey: storageKey),
       var saved = try? JSONDecoder().decode(Self.self, from: data)
     {
       saved.normalize()
+      if useCache {
+        cacheLock.withLock { cachedStandard = saved }
+      }
       return saved
     }
 
@@ -297,6 +310,10 @@ struct PromptLibraryModel: Codable, Equatable, Sendable {
     copy.normalize()
     if let data = try? JSONEncoder().encode(copy) {
       store.set(data, forKey: Self.storageKey)
+      if store === UserDefaults.standard {
+        Self.cacheLock.withLock { Self.cachedStandard = copy }
+        ModeStoreModel.invalidateCache()
+      }
       if notify {
         NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
       }

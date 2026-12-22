@@ -69,32 +69,110 @@ enum RecordingFile {
 
 @MainActor @Observable final class HistoryStore {
   static let shared = HistoryStore()
+  private static let saveDebounce: Duration = .milliseconds(300)
   private(set) var entries: [HistoryEntry] = []
   var warning: String?
   var busy = Set<UUID>()
   private let writer = DispatchQueue(label: "com.geekmai.VoxKey.history", qos: .utility)
-  private var canSave = true
+  @ObservationIgnored private var canSave = true
+  @ObservationIgnored private var isLoaded = false
+  @ObservationIgnored private var hasPendingSave = false
+  @ObservationIgnored private var pendingFilesToRemove: [URL] = []
+  @ObservationIgnored private var pendingSaveTask: Task<Void, Never>?
+  @ObservationIgnored private var cachedOverviewStats: OverviewStats?
+  @ObservationIgnored private var cachedOverviewDay: Date?
   private let url = URL.applicationSupportDirectory.appending(path: "VoxKey/history.json")
-  private var cleanup: Task<Void, Never>?
+  @ObservationIgnored private var cleanup: Task<Void, Never>?
+
+  var overviewStats: OverviewStats {
+    let currentEntries = entries
+    let today = Calendar.current.startOfDay(for: Date())
+    if let cached = cachedOverviewStats, cachedOverviewDay == today {
+      return cached
+    }
+    let computed = OverviewStats(entries: currentEntries, today: today)
+    cachedOverviewStats = computed
+    cachedOverviewDay = today
+    return computed
+  }
+
+  private func invalidateOverviewStats() {
+    cachedOverviewStats = nil
+    cachedOverviewDay = nil
+  }
 
   private init() {
-    do {
-      entries = try JSONDecoder().decode([HistoryEntry].self, from: Data(contentsOf: url))
-    } catch CocoaError.fileReadNoSuchFile {
-    } catch {
-      canSave = false
-      warning = "历史文件读取失败，已暂停保存以保护原文件。"
+    let targetURL = url
+    writer.async { [weak self] in
+      let result: Result<[HistoryEntry], Error>
+      do {
+        let data = try Data(contentsOf: targetURL)
+        let decoded = try JSONDecoder().decode([HistoryEntry].self, from: data)
+        result = .success(decoded)
+      } catch CocoaError.fileReadNoSuchFile {
+        result = .success([])
+      } catch {
+        result = .failure(error)
+      }
+      Task { @MainActor [weak self] in
+        self?.finishInitialLoad(result)
+      }
     }
     _ = NotificationCenter.default.addObserver(
       forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-    ) { [writer] _ in writer.sync {} }
-    expire()
+    ) { [weak self] _ in
+      MainActor.assumeIsolated {
+        self?.flushAndWaitForTermination()
+      }
+    }
     cleanup = Task {
       while !Task.isCancelled {
         try? await Task.sleep(for: .seconds(3600))
         expire()
       }
     }
+  }
+
+  private func finishInitialLoad(_ result: Result<[HistoryEntry], Error>) {
+    switch result {
+    case .success(let loaded):
+      if entries.isEmpty {
+        entries = loaded
+      } else {
+        let existingIDs = Set(entries.map(\.id))
+        entries.append(contentsOf: loaded.filter { !existingIDs.contains($0.id) })
+      }
+      invalidateOverviewStats()
+      isLoaded = true
+      trimOverflow()
+      expire()
+      if hasPendingSave || !pendingFilesToRemove.isEmpty {
+        flushPendingSave()
+      }
+    case .failure:
+      canSave = false
+      isLoaded = true
+      hasPendingSave = false
+      pendingFilesToRemove.removeAll()
+      pendingSaveTask?.cancel()
+      pendingSaveTask = nil
+      warning = "历史文件读取失败，已暂停保存以保护原文件。"
+    }
+  }
+
+  private func trimOverflow() {
+    while entries.count > 5000,
+      let index = entries.lastIndex(where: { !$0.needsRecovery && !busy.contains($0.id) })
+    {
+      let old = entries.remove(at: index)
+      if old.audioSaved == true { pendingFilesToRemove.append(old.audioURL) }
+      hasPendingSave = true
+    }
+  }
+
+  private func flushAndWaitForTermination() {
+    flushPendingSave()
+    writer.sync {}
   }
 
   func entry(_ id: UUID) -> HistoryEntry? { entries.first { $0.id == id } }
@@ -118,23 +196,20 @@ enum RecordingFile {
     }
     busy.insert(item.id)
     entries.insert(item, at: 0)
-    var removed = [URL]()
-    while entries.count > 5000,
-      let index = entries.lastIndex(where: { !$0.needsRecovery && !busy.contains($0.id) })
-    {
-      let old = entries.remove(at: index)
-      if old.audioSaved == true { removed.append(old.audioURL) }
-    }
-    save(removing: removed)
+    trimOverflow()
+    invalidateOverviewStats()
+    save(immediate: true)
   }
 
   func update(_ id: UUID, _ edit: (inout HistoryEntry) -> Void) {
     guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
     edit(&entries[index])
-    save()
+    invalidateOverviewStats()
+    save(immediate: entries[index].failure != nil)
   }
 
   func expire() {
+    guard isLoaded else { return }
     let days = UserDefaults.standard.object(forKey: "recordingDays") as? Int ?? 7
     guard days > 0 else { return }
     let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
@@ -147,18 +222,47 @@ enum RecordingFile {
     guard !ids.isEmpty || clear else { return }
     let files = entries.filter { ids.contains($0.id) }.map(\.audioURL)
     for i in entries.indices where ids.contains(entries[i].id) { entries[i].audioSaved = false }
-    if clear { entries.removeAll { !busy.contains($0.id) } }
-    save(removing: files)
+    if clear {
+      entries.removeAll { !busy.contains($0.id) }
+      invalidateOverviewStats()
+    }
+    save(removing: files, immediate: true)
   }
 
-  private func save(removing files: [URL] = []) {
+  private func save(removing files: [URL] = [], immediate: Bool = false) {
     guard canSave else { return }
-    writer.async { [entries, url] in
+    if !files.isEmpty {
+      pendingFilesToRemove.append(contentsOf: files)
+    }
+    hasPendingSave = true
+    guard isLoaded else { return }
+    if immediate {
+      flushPendingSave()
+      return
+    }
+    pendingSaveTask?.cancel()
+    pendingSaveTask = Task { [weak self] in
+      try? await Task.sleep(for: Self.saveDebounce)
+      guard !Task.isCancelled else { return }
+      self?.flushPendingSave()
+    }
+  }
+
+  private func flushPendingSave() {
+    pendingSaveTask?.cancel()
+    pendingSaveTask = nil
+    guard canSave, isLoaded, hasPendingSave || !pendingFilesToRemove.isEmpty else { return }
+    hasPendingSave = false
+    let snapshot = entries
+    let files = pendingFilesToRemove
+    pendingFilesToRemove.removeAll()
+    let targetURL = url
+    writer.async {
       do {
         try FileManager.default.createDirectory(
-          at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+          at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true,
           attributes: [.posixPermissions: 0o700])
-        try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        try JSONEncoder().encode(snapshot).write(to: targetURL, options: .atomic)
         for file in files where FileManager.default.fileExists(atPath: file.path) {
           try FileManager.default.removeItem(at: file)
         }

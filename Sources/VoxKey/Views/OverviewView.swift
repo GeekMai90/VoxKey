@@ -10,10 +10,6 @@ struct OverviewView: View {
   @State private var mic = AVCaptureDevice.authorizationStatus(for: .audio)
   @State private var weekOffset = 0
 
-  private var stats: OverviewStats {
-    OverviewStats(entries: store.entries)
-  }
-
   private var recentEntries: [HistoryEntry] {
     Array(store.entries.prefix(5))
   }
@@ -24,6 +20,7 @@ struct OverviewView: View {
   }
 
   var body: some View {
+    let stats = store.overviewStats
     ScrollView {
       VStack(alignment: .leading, spacing: 26) {
         Text("所言即所得")
@@ -198,19 +195,40 @@ private struct MetricCard: View {
 }
 
 private struct ActivityCalendarCard: View {
-  let stats: OverviewStats
-  @Binding var weekOffset: Int
-
-  @State private var gridWidth: CGFloat = 0
-
-  private let cellSize: CGFloat = 13
-  private let cellSpacing: CGFloat = 4
-  private let weekdayLabels = ["S", "M", "T", "W", "T", "F", "S"]
-  private let calendar: Calendar = {
+  private static let weekdayLabels = ["S", "M", "T", "W", "T", "F", "S"]
+  private static let sundayCalendar: Calendar = {
     var cal = Calendar.current
     cal.firstWeekday = 1  // Sunday
     return cal
   }()
+  private static let monthFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.dateFormat = "MMMM"
+    return formatter
+  }()
+  private static let dayFormatter: DateFormatter = {
+    let formatter = DateFormatter()
+    formatter.locale = Locale(identifier: "zh_CN")
+    formatter.dateFormat = "yyyy年M月d日"
+    return formatter
+  }()
+
+  private struct HoveredDay: Equatable {
+    let weekIndex: Int
+    let dayIndex: Int
+    let date: Date
+    let count: Int
+  }
+
+  let stats: OverviewStats
+  @Binding var weekOffset: Int
+
+  @State private var gridWidth: CGFloat = 0
+  @State private var hoveredDay: HoveredDay?
+
+  private let cellSize: CGFloat = 13
+  private let cellSpacing: CGFloat = 4
 
   private var weekCount: Int {
     guard gridWidth > 0 else { return 26 }
@@ -218,46 +236,33 @@ private struct ActivityCalendarCard: View {
     return max(12, Int(floor((gridWidth + cellSpacing) / step)))
   }
 
-  private var today: Date {
-    calendar.startOfDay(for: Date())
-  }
-
-  private var endWeekStart: Date {
-    let thisWeekStart =
-      calendar.dateInterval(of: .weekOfYear, for: today)?.start ?? today
-    return calendar.date(byAdding: .weekOfYear, value: weekOffset * weekCount, to: thisWeekStart)
+  private func startWeekStart(today: Date, weekCount: Int) -> Date {
+    let cal = Self.sundayCalendar
+    let thisWeekStart = cal.dateInterval(of: .weekOfYear, for: today)?.start ?? today
+    let endWeekStart =
+      cal.date(byAdding: .weekOfYear, value: weekOffset * weekCount, to: thisWeekStart)
       ?? thisWeekStart
+    return cal.date(byAdding: .weekOfYear, value: -(weekCount - 1), to: endWeekStart)
+      ?? endWeekStart
   }
 
-  private var startWeekStart: Date {
-    calendar.date(byAdding: .weekOfYear, value: -(weekCount - 1), to: endWeekStart) ?? endWeekStart
+  private func dateAt(startWeek: Date, weekIndex: Int, dayIndex: Int) -> Date {
+    Self.sundayCalendar.date(byAdding: .day, value: weekIndex * 7 + dayIndex, to: startWeek)
+      ?? startWeek
   }
 
-  private var weeks: [[Date]] {
-    (0..<weekCount).map { weekIndex in
-      let weekStart =
-        calendar.date(byAdding: .weekOfYear, value: weekIndex, to: startWeekStart) ?? startWeekStart
-      return (0..<7).compactMap { dayIndex in
-        calendar.date(byAdding: .day, value: dayIndex, to: weekStart)
-      }
-    }
-  }
-
-  private var monthMarkers: [(weekIndex: Int, title: String)] {
-    let formatter = DateFormatter()
-    formatter.locale = Locale(identifier: "zh_CN")
-    formatter.dateFormat = "MMMM"
-
+  private func monthMarkers(startWeek: Date, weekCount: Int) -> [(weekIndex: Int, title: String)] {
+    let cal = Self.sundayCalendar
     var markers: [(Int, String)] = []
     var lastMonth = -1
-    for (index, week) in weeks.enumerated() {
-      guard let firstDay = week.first else { continue }
-      let month = calendar.component(.month, from: firstDay)
+    for index in 0..<weekCount {
+      let firstDay = dateAt(startWeek: startWeek, weekIndex: index, dayIndex: 0)
+      let month = cal.component(.month, from: firstDay)
       if month != lastMonth {
         if let prev = markers.last, index - prev.0 < 3 {
           // Avoid overlapping month labels on narrow edges.
         } else {
-          markers.append((index, formatter.string(from: firstDay)))
+          markers.append((index, Self.monthFormatter.string(from: firstDay)))
         }
         lastMonth = month
       }
@@ -287,16 +292,18 @@ private struct ActivityCalendarCard: View {
     }
   }
 
-  private func tooltip(for date: Date, count: Int) -> String {
-    let formatted = date.formatted(
-      .dateTime.locale(Locale(identifier: "zh_CN")).year().month().day()
-    )
-    return count > 0 ? "\(formatted)：\(count) 字" : "\(formatted)：无记录"
+  private func hoveredText(for hovered: HoveredDay) -> String {
+    let formatted = Self.dayFormatter.string(from: hovered.date)
+    return hovered.count > 0 ? "\(formatted) · \(hovered.count) 字" : "\(formatted) · 无记录"
   }
 
   var body: some View {
     let step = cellSize + cellSpacing
     let gridHeight = 7 * cellSize + 6 * cellSpacing
+    let today = Self.sundayCalendar.startOfDay(for: Date())
+    let countOfWeeks = weekCount
+    let startWeek = startWeekStart(today: today, weekCount: countOfWeeks)
+    let markers = monthMarkers(startWeek: startWeek, weekCount: countOfWeeks)
 
     VStack(alignment: .leading, spacing: 18) {
       HStack(spacing: 0) {
@@ -309,52 +316,101 @@ private struct ActivityCalendarCard: View {
         HStack(alignment: .top, spacing: 8) {
           VStack(spacing: cellSpacing) {
             ForEach(0..<7, id: \.self) { row in
-              Text(weekdayLabels[row])
+              Text(Self.weekdayLabels[row])
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.tertiary)
                 .frame(width: 14, height: cellSize)
             }
           }
 
-          HStack(spacing: cellSpacing) {
-            ForEach(0..<weeks.count, id: \.self) { weekIndex in
-              VStack(spacing: cellSpacing) {
-                ForEach(0..<weeks[weekIndex].count, id: \.self) { dayIndex in
-                  let date = weeks[weekIndex][dayIndex]
-                  let isFuture = date > today
+          Canvas { context, _ in
+            let radius: CGFloat = 3.5
+            for weekIndex in 0..<countOfWeeks {
+              let x = CGFloat(weekIndex) * step
+              for dayIndex in 0..<7 {
+                let y = CGFloat(dayIndex) * step
+                let date = dateAt(startWeek: startWeek, weekIndex: weekIndex, dayIndex: dayIndex)
+                let rect = CGRect(x: x, y: y, width: cellSize, height: cellSize)
+                let path = Path(roundedRect: rect, cornerRadius: radius, style: .continuous)
+                if date > today {
+                  let insetPath = Path(
+                    roundedRect: rect.insetBy(dx: 0.375, dy: 0.375),
+                    cornerRadius: radius,
+                    style: .continuous
+                  )
+                  context.stroke(insetPath, with: .color(.primary.opacity(0.08)), lineWidth: 0.75)
+                } else {
                   let count = stats.dailyChars[date] ?? 0
                   let level = intensityLevel(for: count)
-
-                  RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                    .fill(isFuture ? Color.clear : cellColor(level: level))
-                    .overlay(
-                      RoundedRectangle(cornerRadius: 3.5, style: .continuous)
-                        .strokeBorder(
-                          isFuture ? Color.primary.opacity(0.08) : Color.clear,
-                          lineWidth: 0.75
-                        )
+                  context.fill(path, with: .color(cellColor(level: level)))
+                  if let hoveredDay,
+                    hoveredDay.weekIndex == weekIndex,
+                    hoveredDay.dayIndex == dayIndex
+                  {
+                    let insetPath = Path(
+                      roundedRect: rect.insetBy(dx: 0.5, dy: 0.5),
+                      cornerRadius: radius,
+                      style: .continuous
                     )
-                    .frame(width: cellSize, height: cellSize)
-                    .help(isFuture ? "" : tooltip(for: date, count: count))
+                    context.stroke(insetPath, with: .color(.primary.opacity(0.45)), lineWidth: 1)
+                  }
                 }
               }
             }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
+          .frame(height: gridHeight)
+          .contentShape(Rectangle())
+          .onContinuousHover { phase in
+            switch phase {
+            case .active(let location):
+              let weekIndex = Int(floor(location.x / step))
+              let dayIndex = Int(floor(location.y / step))
+              let localX = location.x - CGFloat(weekIndex) * step
+              let localY = location.y - CGFloat(dayIndex) * step
+              guard weekIndex >= 0, weekIndex < countOfWeeks,
+                dayIndex >= 0, dayIndex < 7,
+                localX >= 0, localX <= cellSize,
+                localY >= 0, localY <= cellSize
+              else {
+                if hoveredDay != nil { hoveredDay = nil }
+                return
+              }
+              let date = dateAt(startWeek: startWeek, weekIndex: weekIndex, dayIndex: dayIndex)
+              guard date <= today else {
+                if hoveredDay != nil { hoveredDay = nil }
+                return
+              }
+              let count = stats.dailyChars[date] ?? 0
+              let next = HoveredDay(
+                weekIndex: weekIndex, dayIndex: dayIndex, date: date, count: count)
+              if hoveredDay != next {
+                hoveredDay = next
+              }
+            case .ended:
+              if hoveredDay != nil { hoveredDay = nil }
+            }
+          }
           .background(
             GeometryReader { geo in
               Color.clear
-                .onAppear { gridWidth = geo.size.width }
+                .onAppear {
+                  if abs(gridWidth - geo.size.width) > 1 {
+                    gridWidth = geo.size.width
+                  }
+                }
                 .onChange(of: geo.size.width) { _, newWidth in
-                  gridWidth = newWidth
+                  if abs(gridWidth - newWidth) > 1 {
+                    gridWidth = newWidth
+                  }
                 }
             }
           )
-          .frame(height: gridHeight)
         }
 
         HStack(spacing: 8) {
           Button {
+            hoveredDay = nil
             weekOffset -= 1
           } label: {
             Image(systemName: "chevron.left")
@@ -366,7 +422,7 @@ private struct ActivityCalendarCard: View {
           .help("更早")
 
           ZStack(alignment: .leading) {
-            ForEach(monthMarkers, id: \.weekIndex) { marker in
+            ForEach(markers, id: \.weekIndex) { marker in
               Text(marker.title)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
@@ -377,7 +433,10 @@ private struct ActivityCalendarCard: View {
           .frame(height: 16)
 
           Button {
-            if weekOffset < 0 { weekOffset += 1 }
+            if weekOffset < 0 {
+              hoveredDay = nil
+              weekOffset += 1
+            }
           } label: {
             Image(systemName: "chevron.right")
               .font(.caption.weight(.semibold))
@@ -400,6 +459,13 @@ private struct ActivityCalendarCard: View {
           Text("更多")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
+          Spacer(minLength: 12)
+          if let hoveredDay {
+            Text(hoveredText(for: hoveredDay))
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+          }
         }
         .padding(.top, 2)
       }
@@ -522,7 +588,7 @@ private struct RecentTranscriptionsCard: View {
   }
 }
 
-private struct OverviewStats {
+struct OverviewStats: Sendable {
   let totalChars: Int
   let totalDuration: Double
   let averageSpeed: Int
@@ -533,7 +599,7 @@ private struct OverviewStats {
   let currentStreak: Int
   let longestStreak: Int
 
-  init(entries: [HistoryEntry]) {
+  init(entries: [HistoryEntry], today: Date = Calendar.current.startOfDay(for: Date())) {
     let calendar = Calendar.current
     var chars = 0
     var duration = 0.0
@@ -584,7 +650,6 @@ private struct OverviewStats {
     }
     self.longestStreak = longest
 
-    let today = calendar.startOfDay(for: Date())
     let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
     var current = 0
     var cursor: Date?

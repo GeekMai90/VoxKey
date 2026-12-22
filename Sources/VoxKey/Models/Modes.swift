@@ -261,8 +261,14 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
 struct ModeStoreModel: Codable, Equatable, Sendable {
   static let storageKey = "modes.v1"
   static let didChangeNotification = Notification.Name("VoxKeyModesDidChange")
+  private static let cacheLock = NSLock()
+  private nonisolated(unsafe) static var cachedStandard: Self?
 
   var modes: [DictationMode]
+
+  static func invalidateCache() {
+    cacheLock.withLock { cachedStandard = nil }
+  }
 
   var defaultMode: DictationMode {
     modes.first(where: \.isDefault) ?? .makeDefault()
@@ -295,6 +301,10 @@ struct ModeStoreModel: Codable, Equatable, Sendable {
   }
 
   static func load(_ store: UserDefaults = .standard) -> Self {
+    let useCache = store === UserDefaults.standard
+    if useCache, let cached = cacheLock.withLock({ cachedStandard }) {
+      return cached
+    }
     if let data = store.data(forKey: storageKey),
       var saved = try? JSONDecoder().decode(Self.self, from: data)
     {
@@ -307,7 +317,11 @@ struct ModeStoreModel: Codable, Equatable, Sendable {
       if saved.linkPromptsToLibrary(in: store) {
         changed = true
       }
-      if changed { saved.save(store, notify: false) }
+      if changed {
+        saved.save(store, notify: false)
+      } else if useCache {
+        cacheLock.withLock { cachedStandard = saved }
+      }
       return saved
     }
 
@@ -366,6 +380,9 @@ struct ModeStoreModel: Codable, Equatable, Sendable {
     copy.normalize()
     if let data = try? JSONEncoder().encode(copy) {
       store.set(data, forKey: Self.storageKey)
+      if store === UserDefaults.standard {
+        Self.cacheLock.withLock { Self.cachedStandard = copy }
+      }
       if notify {
         NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
       }

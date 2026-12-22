@@ -563,6 +563,9 @@ enum AIServiceStore {
   private static let fileName = "ai-services.json"
   private static let migrationKey = "aiServices.keychainMigration.v1"
   private static let migrationWarningKey = "aiServices.keychainMigrationWarning"
+  private static let cacheLock = NSLock()
+  private nonisolated(unsafe) static var cachedSettings: AIServiceSettings?
+  private nonisolated(unsafe) static var cachedModDate: Date?
 
   static var migrationWarning: String? {
     UserDefaults.standard.string(forKey: migrationWarningKey)
@@ -574,9 +577,28 @@ enum AIServiceStore {
       .appendingPathComponent(fileName)
   }
 
+  static func invalidateCache() {
+    cacheLock.withLock {
+      cachedSettings = nil
+      cachedModDate = nil
+    }
+  }
+
+  private static func currentFileModDate() -> Date? {
+    (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.modificationDate]) as? Date
+  }
+
   static func load() throws -> AIServiceSettings {
     let fileManager = FileManager.default
     let defaults = UserDefaults.standard
+    let migrationDone = defaults.bool(forKey: migrationKey)
+    let modDate = currentFileModDate()
+    if migrationDone, let modDate {
+      if let hit = cacheLock.withLock({ cachedModDate == modDate ? cachedSettings : nil }) {
+        return hit
+      }
+    }
+
     var settings: AIServiceSettings
     var needsSave = false
     if fileManager.fileExists(atPath: fileURL.path) {
@@ -594,7 +616,7 @@ enum AIServiceStore {
       }
     }
 
-    let needsCredentialMigration = !defaults.bool(forKey: migrationKey)
+    let needsCredentialMigration = !migrationDone
     var oldKey: String?
     if needsCredentialMigration {
       do {
@@ -632,6 +654,12 @@ enum AIServiceStore {
         defaults.set(true, forKey: migrationKey)
       }
     }
+    if defaults.bool(forKey: migrationKey), let updatedModDate = currentFileModDate() {
+      cacheLock.withLock {
+        cachedSettings = settings
+        cachedModDate = updatedModDate
+      }
+    }
     return settings
   }
 
@@ -647,6 +675,11 @@ enum AIServiceStore {
     let data = try encoder.encode(settings)
     try data.write(to: fileURL, options: .atomic)
     try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    let updatedModDate = currentFileModDate()
+    cacheLock.withLock {
+      cachedSettings = settings
+      cachedModDate = updatedModDate
+    }
     NotificationCenter.default.post(name: didChangeNotification, object: nil)
   }
 
