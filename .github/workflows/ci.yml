@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voxkey-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (macOS 26)
+    runs-on: macos-26-intel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install verified XcodeGen 2.45.2
+        run: |
+          curl --fail --location --retry 3 --max-time 90 -o "$RUNNER_TEMP/xcodegen.zip" https://github.com/yonaskolb/XcodeGen/releases/download/2.45.2/xcodegen.zip
+          echo "b1c92c5213884ed3c4282d99126832feb9a36e9e036b93ca4b47261833faed90  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+
+      - name: Generate Xcode project and verify Debug build
+        run: |
+          xcodegen generate
+          xcodebuild -quiet -project VoxKey.xcodeproj -scheme VoxKey -configuration Debug \
+            -derivedDataPath "$RUNNER_TEMP/VoxKeyDerivedData" CODE_SIGNING_ALLOWED=NO build
+
+      - name: Run regression and unit tests
+        run: |
+          bash Tests/run_tests.sh
+          python3 Tools/verify-release-assets.py --self-test

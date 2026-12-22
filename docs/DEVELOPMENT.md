@@ -55,9 +55,12 @@ codesign -dvv /Applications/VoxKey.app 2>&1 | grep -E "Executable|Identifier|Aut
 ```bash
 bash Tests/run_tests.sh
 ```
-包含两项测试：
+包含三项测试：
 1. `Tests/UpdaterTests.swift`：编译并运行自更新器回归测试（版本比较、清单验签、安全路径与回滚逻辑）。
 2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（CJK 排版、标点裁剪、防跑偏守卫、语音协议辅助逻辑等）。
+3. `Tests/SkillsCheck.swift`：编译并运行模式迁移、提示词库、变量装盒、应用/URL/触发词路由与防跑偏回归测试。
+
+推送到 `main` 分支时，`.github/workflows/ci.yml` 会自动执行 Debug 编译、上述完整测试套件以及发布工具自检。
 
 ### 3.2 发布工具自检与本地隔离打包演练
 ```bash

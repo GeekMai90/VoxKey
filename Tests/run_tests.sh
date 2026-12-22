@@ -16,3 +16,39 @@ codesign --force --sign - "$TMP_DIR/UpdaterTests"
 
 echo "==> 2. Running VoxKeyKit Swift Package unit tests"
 swift test --package-path "$REPO_ROOT/Packages/VoxKeyKit"
+
+echo "==> 3. Compiling and running Mode & Prompt regression tests"
+xcrun swiftc -swift-version 6 \
+    -target "$(uname -m)-apple-macosx26.0" \
+    -module-name VoxKeyKit \
+    -emit-module \
+    -emit-module-path "$TMP_DIR/VoxKeyKit.swiftmodule" \
+    -emit-library \
+    -lz \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/CJKSpacing.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/DictationGuard.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/TokenEstimate.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechAudio.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechProvider.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/DoubaoSpeechProvider.swift" \
+    -o "$TMP_DIR/libVoxKeyKit.dylib"
+xcrun swiftc -swift-version 6 \
+    -target "$(uname -m)-apple-macosx26.0" \
+    -parse-as-library \
+    -I "$TMP_DIR" \
+    -L "$TMP_DIR" \
+    -lVoxKeyKit \
+    -Xlinker -rpath -Xlinker "$TMP_DIR" \
+    "$REPO_ROOT/Sources/VoxKey/Models/AIServiceSettings.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Models/Modes.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Models/PromptLibrary.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/LegacyKeychainCredential.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/SpeechBridge.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/ContextCapture.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/ChatGPTAuthService.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/QuickAskService.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/TextAction.swift" \
+    "$REPO_ROOT/Tests/SkillsCheck.swift" \
+    -o "$TMP_DIR/SkillsCheck"
+codesign --force --sign - "$TMP_DIR/libVoxKeyKit.dylib" "$TMP_DIR/SkillsCheck"
+"$TMP_DIR/SkillsCheck"
