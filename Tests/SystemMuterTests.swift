@@ -55,16 +55,22 @@ import Foundation
         exit(1)
       }
     }
+    // CI 上每步渐变的实际唤醒时间可能较晚，等待目标值，超时仍按原精度断言。
+    func waitForVolume(_ expected: Float32, _ scenario: String) async throws {
+      let deadline = ContinuousClock.now + .seconds(3)
+      while abs(volume - expected) >= 0.001 && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      check(expected, scenario)
+    }
     func duck() async throws {
       muter.muteIfNeeded()
-      try await Task.sleep(for: .milliseconds(250))
-      check(0.09, "duck")
+      try await waitForVolume(0.09, "duck")
     }
     try await duck()
     muter.restore()
     muter.restore()
-    try await Task.sleep(for: .milliseconds(250))
-    check(0.6, "stop followed by job cleanup")
+    try await waitForVolume(0.6, "stop followed by job cleanup")
 
     try await duck()
     muter.restore()
