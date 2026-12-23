@@ -58,3 +58,15 @@ xcrun swiftc -swift-version 6 \
     -o "$TMP_DIR/SkillsCheck"
 codesign --force --sign - "$TMP_DIR/libVoxKeyKit.dylib" "$TMP_DIR/SkillsCheck"
 "$TMP_DIR/SkillsCheck"
+
+echo "==> 4. Running voice panel placement tests"
+xcrun swiftc -swift-version 6 -parse-as-library \
+    "$REPO_ROOT/Sources/VoxKey/Services/VoicePanel.swift" \
+    "$REPO_ROOT/Tests/VoicePanelTests.swift" -o "$TMP_DIR/VoicePanelTests"
+"$TMP_DIR/VoicePanelTests"
+
+echo "==> 5. Running system volume restoration tests"
+xcrun swiftc -swift-version 6 -parse-as-library \
+    "$REPO_ROOT/Sources/VoxKey/Services/SystemMuter.swift" \
+    "$REPO_ROOT/Tests/SystemMuterTests.swift" -o "$TMP_DIR/SystemMuterTests"
+"$TMP_DIR/SystemMuterTests"

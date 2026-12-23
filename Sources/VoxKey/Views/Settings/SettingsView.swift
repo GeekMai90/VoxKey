@@ -156,6 +156,17 @@ struct SettingsView: View {
               .padding(.horizontal, 16)
               .padding(.vertical, 10)
           }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
+              Text("胶囊位置")
+              InfoPopoverButton(
+                "拖动胶囊后，每台显示器会分别记住位置。重置后，所有显示器上的胶囊都会回到底部居中。",
+                title: "胶囊位置")
+            }
+          } control: {
+            Button("重置胶囊位置") { Voice.shared.resetPanelPositions() }
+          }
         }
 
         ShortcutsSettingsSections()

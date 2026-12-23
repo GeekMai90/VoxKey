@@ -13,6 +13,7 @@ private final class ModeMenuHandler: NSObject {
 
 struct VoiceHUD: View {
   let voice: Voice
+  let feedback: VoicePanelFeedback
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var noticeHovered = false
   @State private var askCopied = false
@@ -120,7 +121,7 @@ struct VoiceHUD: View {
       RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         .fill(isExpanded && !voice.isAskResult ? Color(white: 0.08) : Color.black)
         .shadow(
-          color: .black.opacity(isExpanded ? 0.28 : (isLivePreviewExpanded ? 0.24 : 0.18)),
+          color: .black.opacity(isExpanded ? 0.28 : 0.18),
           radius: isExpanded ? 14 : (isLivePreviewExpanded ? 12 : 6),
           y: isExpanded ? 6 : (isLivePreviewExpanded ? 5 : 2)
         )
@@ -204,8 +205,10 @@ struct VoiceHUD: View {
     .frame(width: currentWidth)
     .frame(minHeight: capsuleHeight)
     .fixedSize(horizontal: true, vertical: true)
+    .overlay(alignment: .top) { centerGuide.offset(y: -23) }
+    .overlay(alignment: .bottom) { centerGuide.scaleEffect(y: -1).offset(y: 23) }
     }
-    .padding(isExpanded ? (voice.isAskResult ? 36 : 28) : (isLivePreviewExpanded ? 12 : 6))
+    .padding(.bottom, voice.panelPlacement.bottomInset)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
     .animation(
       reduceMotion ? .easeOut(duration: 0.16) : .spring(response: 0.36, dampingFraction: 0.82),
@@ -226,6 +229,26 @@ struct VoiceHUD: View {
         voice.cancel()
       }
     }
+  }
+
+  private var centerGuide: some View {
+    let blue = Color(red: 0.34, green: 0.53, blue: 1)
+    let ice = Color(red: 0.42, green: 0.88, blue: 1)
+    return VStack(spacing: 2) {
+      Capsule()
+        .fill(LinearGradient(colors: [blue.opacity(0), blue.opacity(0.55), ice],
+                             startPoint: .top, endPoint: .bottom))
+        .frame(width: 1, height: 13)
+      Circle()
+        .fill(ice)
+        .frame(width: 3, height: 3)
+        .shadow(color: blue.opacity(0.85), radius: 1.5)
+    }
+    .shadow(color: .black.opacity(0.32), radius: 1)
+    .opacity(feedback.centered ? 1 : 0)
+    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: feedback.centered)
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
   }
 
   @ViewBuilder

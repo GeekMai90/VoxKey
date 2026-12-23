@@ -66,6 +66,7 @@ final class SystemMuter {
     let access: VolumeAccess
     let originalVolume: Float32
     var lastWrittenVolume: Float32
+    var restoring = false
   }
 
   private var mutedDeviceID: AudioDeviceID?
@@ -88,7 +89,10 @@ final class SystemMuter {
 
   func muteIfNeeded() {
     let currentMode = Self.mode
-    guard currentMode != .off, mutedDeviceID == nil, duckedState == nil else { return }
+    guard currentMode != .off, mutedDeviceID == nil else { return }
+    // 连续录音时先完成上一轮恢复，避免把渐变中间值当成新的原音量。
+    if duckedState?.restoring == true { restore(immediate: true) }
+    guard duckedState == nil else { return }
     guard let deviceID = defaultOutputDeviceID() else { return }
 
     // 如果设备本来就已经静音，不做任何改动。
@@ -111,6 +115,8 @@ final class SystemMuter {
   }
 
   func restore(immediate: Bool = false) {
+    // 停麦和识别任务收尾都可能请求恢复。普通重复请求不能中断正在进行的渐变。
+    if duckedState?.restoring == true && !immediate { return }
     fadeTask?.cancel()
     fadeTask = nil
 
@@ -129,36 +135,43 @@ final class SystemMuter {
     }
 
     if let state = duckedState {
-      duckedState = nil
       guard let currentVolume = readVolume(deviceID: state.deviceID, access: state.access) else {
+        duckedState = nil
+        muterLogger.error("Cannot read output volume during restore")
         return
       }
       if abs(currentVolume - state.lastWrittenVolume) > Self.manualChangeTolerance {
+        duckedState = nil
         muterLogger.info("Skipped volume restore because user adjusted volume during dictation")
         return
       }
       if immediate || abs(state.originalVolume - currentVolume) < 0.01 {
-        _ = writeVolume(state.originalVolume, deviceID: state.deviceID, access: state.access)
-        muterLogger.debug("System audio volume restored immediately")
+        finishRestore(state)
       } else {
-        let deviceID = state.deviceID
-        let access = state.access
-        let start = currentVolume
-        let target = state.originalVolume
+        duckedState?.restoring = true
         fadeTask = Task { @MainActor [weak self] in
           let steps = 5
-          for step in 1...steps {
-            guard !Task.isCancelled else { return }
+          for step in 1..<steps {
+            guard !Task.isCancelled, let self else { return }
             let progress = Float32(step) / Float32(steps)
-            let next = start + (target - start) * progress
-            _ = self?.writeVolume(next, deviceID: deviceID, access: access)
-            if step < steps {
-              try? await Task.sleep(for: .milliseconds(20))
+            let next = currentVolume + (state.originalVolume - currentVolume) * progress
+            if self.writeVolume(next, deviceID: state.deviceID, access: state.access) {
+              self.duckedState?.lastWrittenVolume = next
             }
+            try? await Task.sleep(for: .milliseconds(20))
           }
-          muterLogger.debug("System audio volume smoothly restored")
+          guard !Task.isCancelled else { return }
+          self?.finishRestore(state)
         }
       }
+    }
+  }
+
+  private func finishRestore(_ state: DuckedState) {
+    fadeTask = nil
+    duckedState = nil
+    if !writeVolume(state.originalVolume, deviceID: state.deviceID, access: state.access) {
+      muterLogger.error("Failed to restore output volume")
     }
   }
 

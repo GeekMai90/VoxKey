@@ -126,7 +126,7 @@ struct HUDNotice: Equatable {
   private var muteTask: Task<Void, Never>?
   private var tailStopTask: Task<Void, Never>?
   private var destination: Destination?
-  private var panel: NSPanel?
+  private var panel: VoicePanel?
   private var panelFadeToken = UUID()
   private var limit: Task<Void, Never>?
   private var localEscapeMonitor: Any?
@@ -380,12 +380,15 @@ struct HUDNotice: Equatable {
     job = SpeechDiagnostics.$current.withValue(trace) { Task { @MainActor in
       defer {
         trace?.finish(cancelled: Task.isCancelled)
-        tailStopTask?.cancel()
-        tailStopTask = nil
         capture.stop()
-        muteTask?.cancel()
-        muteTask = nil
-        SystemMuter.shared.restore()
+        // 上一轮取消后的异步清理不能打断新录音。
+        if generation == id {
+          tailStopTask?.cancel()
+          tailStopTask = nil
+          muteTask?.cancel()
+          muteTask = nil
+          SystemMuter.shared.restore()
+        }
         history.busy.remove(recordID)
       }
       var textStart: Date?
@@ -1024,47 +1027,38 @@ struct HUDNotice: Equatable {
       }
     }
   }
+  var panelPlacement: VoicePanelPlacement {
+    if active != nil || notice != nil {
+      // 保留额外的阴影空间，避免浅色背景下露出窗口的矩形边缘。
+      let outset: CGFloat = 28
+      return VoicePanelPlacement(
+        size: NSSize(width: 420 + 2 * outset, height: 196 + 2 * outset), bottomInset: outset + 6)
+    }
+    return VoicePanelPlacement(
+      size: NSSize(width: isAskResult ? 652 : 456,
+                   height: isAskResult ? 672 : (result.isEmpty ? 156 : 316)),
+      bottomInset: isAskResult ? 36 : 28)
+  }
+
+  func resetPanelPositions() {
+    VoicePanel.resetPositions(panel)
+  }
+
   func show() {
     panelFadeToken = UUID()
     if panel == nil {
-      let window = NSPanel(
-        contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
-        defer: false)
-      window.level = .floating
-      window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-      window.backgroundColor = .clear
-      window.isOpaque = false
-      window.hidesOnDeactivate = false
-      window.isMovableByWindowBackground = true
-      window.hasShadow = false
-      window.contentView = NSHostingView(rootView: VoiceHUD(voice: self))
+      let window = VoicePanel()
+      window.installContent(NSHostingView(rootView: VoiceHUD(voice: self, feedback: window.feedback)))
       panel = window
     }
-    guard let panel, let screen = NSScreen.main?.visibleFrame else { return }
+    guard let panel, let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.main else { return }
     hudPresented = true
+    hudExpanded = false
     panel.alphaValue = 1
-    let bottomMargin: CGFloat = 60
-    if active != nil || notice != nil {
-      hudExpanded = false
-      let width: CGFloat = 420
-      let height: CGFloat = 196
-      panel.setFrame(
-        NSRect(
-          x: screen.midX - width / 2, y: screen.minY + bottomMargin, width: width, height: height
-        ), display: true)
-      panel.orderFrontRegardless()
-    } else {
-      // 先保持胶囊收起态并对齐底部锚点，待一帧提交后再由小胶囊原地丝滑撑开成大卡片。
-      // 问答浮窗四周预留 36pt 阴影缓冲，避免阴影在白色背景下被 NSPanel 矩形边界裁出灰框。
-      hudExpanded = false
-      let width: CGFloat = isAskResult ? 652 : 456
-      let height: CGFloat = isAskResult ? 672 : (result.isEmpty ? 156 : 316)
-      let yOffset: CGFloat = isAskResult ? max(24, bottomMargin - 16) : bottomMargin
-      panel.setFrame(
-        NSRect(
-          x: screen.midX - width / 2, y: screen.minY + yOffset, width: width, height: height
-        ), display: true)
-      panel.orderFrontRegardless()
+    panel.place(panelPlacement, on: screen)
+    panel.orderFrontRegardless()
+    if active == nil && notice == nil {
+      // 待一帧提交后再由小胶囊原地撑开成大卡片。
       let currentGeneration = generation
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(16))
