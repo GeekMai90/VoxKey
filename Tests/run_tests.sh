@@ -27,6 +27,7 @@ xcrun swiftc -swift-version 6 \
     -lz \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/CJKSpacing.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/DictationGuard.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/ReleaseNotesFormatter.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/TokenEstimate.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechAudio.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechDiagnostics.swift" \

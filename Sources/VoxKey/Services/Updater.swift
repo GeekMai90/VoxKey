@@ -717,6 +717,7 @@ struct UpdateRelease: Codable, Equatable {
     let sha256: String?
     let manifestName: String?
     let manifestURL: URL?
+    let publishedAt: Date?
 
     init(
         version: AppVersion,
@@ -729,7 +730,8 @@ struct UpdateRelease: Codable, Equatable {
         assetSize: Int64,
         sha256: String?,
         manifestName: String? = nil,
-        manifestURL: URL? = nil
+        manifestURL: URL? = nil,
+        publishedAt: Date? = nil
     ) {
         self.version = version
         self.tagName = tagName
@@ -742,6 +744,7 @@ struct UpdateRelease: Codable, Equatable {
         self.sha256 = sha256
         self.manifestName = manifestName
         self.manifestURL = manifestURL
+        self.publishedAt = publishedAt
     }
 }
 
@@ -1998,6 +2001,7 @@ enum Updater {
         let manifest = selectManifestAsset(from: dto.assets, matchingAssetName: asset?.name, version: remoteVersion)
         let manifestURL = manifest.flatMap { URL(string: $0.browserDownloadURL) }.flatMap { isAllowedDownloadURL($0) ? $0 : nil }
         let sha = asset.flatMap { extractSHA256(digest: $0.digest, body: dto.body ?? "") }
+        let publishedAt = dto.publishedAt.flatMap { ISO8601DateFormatter().date(from: $0) }
         let release = UpdateRelease(
             version: remoteVersion,
             tagName: dto.tagName,
@@ -2009,7 +2013,8 @@ enum Updater {
             assetSize: asset?.size ?? 0,
             sha256: sha,
             manifestName: manifest?.name,
-            manifestURL: manifestURL
+            manifestURL: manifestURL,
+            publishedAt: publishedAt
         )
         cacheRelease(release, env: env)
         return .available(release)
@@ -2023,6 +2028,7 @@ enum Updater {
         requiresVerifiedParent: Bool = true,
         env: Environment = .live,
         onStatus: @escaping @MainActor (String) -> Void,
+        onProgress: (@MainActor (Double?) -> Void)? = nil,
         onTask: @escaping @MainActor (URLSessionDownloadTask?) -> Void,
         onHelperExitedEarly: (@MainActor (Int32, String?) -> Void)? = nil,
         canRestart: @escaping @MainActor () -> Bool = { true }
@@ -2083,6 +2089,7 @@ enum Updater {
         let dmgURL = workDir.appendingPathComponent(dmgName, isDirectory: false)
 
         await onStatus("正在下载 0%…")
+        await onProgress?(0)
         try await downloadFile(
             from: assetURL,
             to: dmgURL,
@@ -2090,17 +2097,25 @@ enum Updater {
             onProgress: { written, expected in
                 let total = expected > 0 ? expected : release.assetSize
                 let text: String
+                let fraction: Double?
                 if total > 0 {
-                    let percent = min(100, Int((Double(written) / Double(total)) * 100))
+                    let ratio = min(1.0, max(0.0, Double(written) / Double(total)))
+                    let percent = Int(ratio * 100)
                     text = "正在下载 \(percent)%…"
+                    fraction = ratio
                 } else {
                     text = "正在下载 \(ByteCountFormatter.string(fromByteCount: written, countStyle: .file))…"
+                    fraction = nil
                 }
-                Task { @MainActor in onStatus(text) }
+                Task { @MainActor in
+                    onStatus(text)
+                    onProgress?(fraction)
+                }
             },
             onTask: onTask
         )
         await onTask(nil)
+        await onProgress?(nil)
 
         await onStatus("正在校验安装包…")
         let actualSHA = try await runWork { try computeSHA256(of: dmgURL) }
@@ -2231,12 +2246,14 @@ enum Updater {
         let body: String?
         let draft: Bool
         let prerelease: Bool
+        let publishedAt: String?
         let assets: [Asset]
 
         enum CodingKeys: String, CodingKey {
             case name, body, draft, prerelease, assets
             case tagName = "tag_name"
             case htmlURL = "html_url"
+            case publishedAt = "published_at"
         }
     }
 

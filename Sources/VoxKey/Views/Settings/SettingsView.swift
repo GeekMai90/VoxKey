@@ -296,6 +296,7 @@ struct SettingsView: View {
 }
 
 struct SoftwareUpdateCard: View {
+  @Environment(\.openWindow) private var openWindow
   private let updater = AppUpdater.shared
 
   var body: some View {
@@ -303,7 +304,7 @@ struct SoftwareUpdateCard: View {
       SettingsRow {
         VStack(alignment: .leading, spacing: 2) {
           Text("当前版本")
-          Text(updater.displayVersion)
+          Text("\(updater.displayVersion) · 上次检查：\(updater.lastCheckSummary)")
             .font(.caption)
             .foregroundStyle(.secondary)
             .monospacedDigit()
@@ -312,7 +313,7 @@ struct SoftwareUpdateCard: View {
         switch updater.state {
         case .idle, .upToDate, .failed:
           Button("检查更新") {
-            updater.checkForUpdates()
+            updater.checkForUpdates(userInitiated: true)
           }
         case .checking:
           HStack(spacing: 6) {
@@ -321,21 +322,45 @@ struct SoftwareUpdateCard: View {
               .font(.callout)
               .foregroundStyle(.secondary)
           }
-        case .available(let release):
-          Button("下载并安装") {
-            updater.install(release)
+        case .available:
+          Button("查看更新") {
+            openWindow(id: "updates")
+            NSApp.activate()
           }
-          .disabled(Voice.shared.active != nil)
           .buttonStyle(.borderedProminent)
-          .help("验证通过后会自动重启 VoxKey，请先结束语音输入。")
-        case .installing(let status):
-          HStack(spacing: 6) {
-            ProgressView().controlSize(.small)
-            Text(status)
-              .font(.callout)
-              .foregroundStyle(.secondary)
+        case .installing:
+          Button("查看进度") {
+            openWindow(id: "updates")
+            NSApp.activate()
           }
         }
+      }
+
+      Divider().padding(.leading, 16)
+
+      SettingsRow {
+        HStack(spacing: 5) {
+          Text("自动检查更新")
+          InfoPopoverButton(
+            "按所选频率在后台静默检查新版本。发现更新时会在侧边栏出现提醒卡片，不会打断你的使用。",
+            title: "自动检查更新"
+          )
+        }
+      } control: {
+        Picker(
+          "",
+          selection: Binding(
+            get: { updater.checkFrequency },
+            set: { updater.checkFrequency = $0 }
+          )
+        ) {
+          ForEach(UpdateCheckFrequency.allCases) { freq in
+            Text(freq.title).tag(freq)
+          }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
       }
 
       switch updater.state {
@@ -353,24 +378,79 @@ struct SoftwareUpdateCard: View {
         .padding(.vertical, 10)
 
       case .available(let release):
+        let summary = ReleaseNotesFormatter.previewSummary(release.notes)
         Divider().padding(.leading, 16)
-        VStack(alignment: .leading, spacing: 6) {
-          HStack {
-            Text("发现新版本 V\(release.version.raw)")
+        VStack(alignment: .leading, spacing: 8) {
+          HStack(spacing: 8) {
+            Text("发现新版本")
               .font(.footnote.weight(.semibold))
+              .foregroundStyle(.primary)
+            Text("v\(release.version.raw)")
+              .font(.caption.weight(.semibold))
+              .monospacedDigit()
               .foregroundStyle(Color.accentColor)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 1.5)
+              .background(Color.accentColor.opacity(0.12), in: Capsule())
             Spacer(minLength: 8)
-            Link("查看更新说明", destination: release.htmlURL)
-              .font(.footnote)
+            Button("查看更新日志") {
+              openWindow(id: "updates")
+              NSApp.activate()
+            }
+            .buttonStyle(.link)
+            .font(.footnote)
           }
-          if !release.notes.isEmpty {
-            Text(release.notes)
+
+          if !summary.isEmpty {
+            Text(summary)
               .font(.caption)
               .foregroundStyle(.secondary)
-              .lineLimit(4)
+              .lineLimit(2)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+
+          HStack(spacing: 8) {
+            Button("下载并安装") {
+              updater.install(release)
+              openWindow(id: "updates")
+              NSApp.activate()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(Voice.shared.active != nil)
+            .help("验证通过后会自动重启 VoxKey，请先结束语音输入。")
+
+            Spacer(minLength: 0)
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+
+      case .installing(let status):
+        Divider().padding(.leading, 16)
+        VStack(alignment: .leading, spacing: 6) {
+          HStack {
+            Text(status)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+            Spacer()
+            if updater.canCancelInstall {
+              Button("取消") {
+                updater.cancelInstall()
+              }
+              .buttonStyle(.link)
+              .font(.footnote)
+            }
+          }
+          if let progress = updater.downloadProgress {
+            ProgressView(value: progress, total: 1.0)
+              .progressViewStyle(.linear)
+          } else {
+            ProgressView()
+              .progressViewStyle(.linear)
+          }
+        }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
 
@@ -387,7 +467,7 @@ struct SoftwareUpdateCard: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
 
-      case .idle, .checking, .installing:
+      case .idle, .checking:
         EmptyView()
       }
     }

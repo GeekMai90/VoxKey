@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct MainWindowView: View {
+  @Environment(\.openWindow) private var openWindow
   @Binding var selection: SettingsSection?
+  private let updater = AppUpdater.shared
 
   private var primarySections: [SettingsSection] {
     SettingsSection.allCases.filter { $0 != .settings }
@@ -55,22 +57,33 @@ struct MainWindowView: View {
         .padding(.bottom, 4)
       }
       .safeAreaInset(edge: .bottom, spacing: 8) {
-        Button {
-          selection = .settings
-        } label: {
-          HStack {
-            sidebarRow(for: .settings)
-            Spacer(minLength: 0)
+        VStack(spacing: 8) {
+          if let release = updater.availableRelease {
+            SidebarUpdateCard(release: release) {
+              openWindow(id: "updates")
+              NSApp.activate()
+            }
+            .transition(.move(edge: .bottom).combined(with: .opacity))
           }
-          .padding(.horizontal, 10)
-          .padding(.vertical, 3)
-          .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-              .fill(selection == .settings ? Color.primary.opacity(0.1) : Color.clear)
-          )
-          .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+          Button {
+            selection = .settings
+          } label: {
+            HStack {
+              sidebarRow(for: .settings)
+              Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3)
+            .background(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(selection == .settings ? Color.primary.opacity(0.1) : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+          }
+          .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .animation(.easeInOut(duration: 0.22), value: updater.availableRelease != nil)
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
       }

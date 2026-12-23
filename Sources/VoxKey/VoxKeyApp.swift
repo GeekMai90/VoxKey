@@ -105,6 +105,7 @@ struct VoxKeyApp: App {
     _ = HotKeys.shared
     _ = AudioDeviceManager.shared
     _ = MenuBarQuickState.shared
+    _ = AppUpdater.shared
     Capture.warmUp()
     ContextCapture.startPreparingElectronApps()
     AppAppearance.applyStored()
@@ -145,10 +146,8 @@ struct VoxKeyApp: App {
       openWindow(id: "main")
       NSApp.activate()
     }
-    Window("VoxKey 更新", id: "updates") {
-      SoftwareUpdateCard()
-        .padding(20)
-        .frame(width: 440)
+    Window("软件更新", id: "updates") {
+      SoftwareUpdateWindowView()
         .preferredColorScheme(appearance.colorScheme)
     }
     .windowResizability(.contentSize)
@@ -253,10 +252,17 @@ struct VoxKeyApp: App {
       }
       .keyboardShortcut(",", modifiers: .command)
 
-      Button("检查更新…") {
-        AppUpdater.shared.checkForUpdates()
-        openWindow(id: "updates")
-        NSApp.activate()
+      if let release = AppUpdater.shared.availableRelease {
+        Button("发现新版本 v\(release.version.raw)…") {
+          openWindow(id: "updates")
+          NSApp.activate()
+        }
+      } else {
+        Button("检查更新…") {
+          AppUpdater.shared.checkForUpdates(userInitiated: true)
+          openWindow(id: "updates")
+          NSApp.activate()
+        }
       }
 
       Divider()

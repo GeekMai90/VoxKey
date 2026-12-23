@@ -101,7 +101,7 @@ for item in data[:10]:
 ## 5. 正式发布流程
 
 1. 在 `project.yml` 更新 `MARKETING_VERSION`（严格 `X.Y.Z`）与 `CURRENT_PROJECT_VERSION`。
-2. 在 `docs/releases/vX.Y.Z.md` 补充本版本发布说明。
+2. 在 `docs/releases/vX.Y.Z.md` 按 [`docs/RELEASE_NOTES_GUIDE.md`](RELEASE_NOTES_GUIDE.md) 撰写面向用户的本版本发布说明（避免工程术语，应用内更新窗口会自动渲染 Markdown 并过滤下载与校验区块）。
 3. 合并改动到 `main` 分支并推送。
 4. 创建并推送对应版本标签（例如 `git tag v0.2.1 && git push origin v0.2.1`）。
 5. GitHub Actions（`.github/workflows/release.yml`）使用 `release` 环境中的签名证书与 Ed25519 清单私钥自动构建 Universal（`arm64 + x86_64`）DMG、生成 `.sha256` 与 `.manifest.json`，校验草稿后公开 Release。

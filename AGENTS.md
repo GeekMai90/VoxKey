@@ -11,6 +11,7 @@
 - **深入文档**：
   - 系统架构、端到端数据流、存储结构与日志分类：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
   - 构建、测试、签名安装、排障与发布流程：[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)
+  - 更新日志撰写规范（面向用户语言，禁止工程术语）：[`docs/RELEASE_NOTES_GUIDE.md`](docs/RELEASE_NOTES_GUIDE.md)
 
 ---
 
