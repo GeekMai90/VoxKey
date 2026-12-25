@@ -22,8 +22,18 @@ struct DictionaryView: View {
   @State private var store = DictionaryStore.shared
   @Namespace private var sectionSelection
   @State private var activeSection: SectionTab = .vocabulary
+  private enum VocabularySort: String, CaseIterable, Identifiable {
+    case smart = "智能优先"
+    case frequency = "使用频次"
+    case recent = "添加时间"
+
+    var id: Self { self }
+  }
+
   @State private var vocabFilter: VocabularyFilter = .all
+  @State private var vocabSort: VocabularySort = .smart
   @State private var searchText = ""
+  @State private var modeNamesByID: [UUID: String] = [:]
   @State private var showingAddWordSheet = false
   @State private var editingEntry: DictionaryEntry?
   @State private var showingAddReplacementSheet = false
@@ -32,7 +42,23 @@ struct DictionaryView: View {
   @State private var hoveredID: UUID?
 
   private var filteredEntries: [DictionaryEntry] {
-    store.entries.filter { entry in
+    let base: [DictionaryEntry]
+    switch vocabSort {
+    case .smart:
+      base = DictionaryStore.prioritizedEntries(from: store.entries)
+    case .frequency:
+      base = store.entries.sorted {
+        if $0.pinned != $1.pinned { return $0.pinned }
+        if $0.useCount != $1.useCount { return $0.useCount > $1.useCount }
+        return ($0.lastUsedAt ?? $0.createdAt) > ($1.lastUsedAt ?? $1.createdAt)
+      }
+    case .recent:
+      base = store.entries.sorted {
+        if $0.pinned != $1.pinned { return $0.pinned }
+        return $0.createdAt > $1.createdAt
+      }
+    }
+    return base.filter { entry in
       switch vocabFilter {
       case .all: break
       case .auto: if entry.source != .auto { return false }
@@ -46,6 +72,13 @@ struct DictionaryView: View {
     }
   }
 
+  private func modeBadgeText(for entry: DictionaryEntry) -> String? {
+    guard !entry.modeIDs.isEmpty else { return nil }
+    let names = entry.modeIDs.compactMap { modeNamesByID[$0] }
+    guard let first = names.first else { return nil }
+    return names.count > 1 ? "\(first) +\(names.count - 1)" : first
+  }
+
   private var filteredReplacements: [ReplacementRule] {
     store.replacementRules.filter { rule in
       guard !searchText.isEmpty else { return true }
@@ -55,7 +88,7 @@ struct DictionaryView: View {
   }
 
   private var hotwordFitResult: (kept: [String], tokens: Int, dropped: Int) {
-    TokenEstimate.fitHotwords(store.entries.map(\.word))
+    TokenEstimate.fitHotwords(store.prioritizedWords())
   }
 
   var body: some View {
@@ -82,6 +115,15 @@ struct DictionaryView: View {
           Picker("", selection: $vocabFilter) {
             ForEach(VocabularyFilter.allCases) { filter in
               Text(filter.rawValue).tag(filter)
+            }
+          }
+          .labelsHidden()
+          .pickerStyle(.menu)
+          .fixedSize()
+
+          Picker("", selection: $vocabSort) {
+            ForEach(VocabularySort.allCases) { sort in
+              Text(sort.rawValue).tag(sort)
             }
           }
           .labelsHidden()
@@ -145,6 +187,19 @@ struct DictionaryView: View {
     .sheet(item: $editingReplacement) { rule in
       ReplacementRuleSheet(store: store, existing: rule)
     }
+    .onAppear { reloadModeNames() }
+    .onReceive(NotificationCenter.default.publisher(for: ModeStoreModel.didChangeNotification)) {
+      _ in
+      reloadModeNames()
+    }
+  }
+
+  private func reloadModeNames() {
+    let modes = ModeStoreModel.load().modes
+    modeNamesByID = Dictionary(
+      uniqueKeysWithValues: modes.map {
+        ($0.id, $0.name.isEmpty ? "未命名模式" : $0.name)
+      })
   }
 
   // 内容区的 segmented Picker 自带底板，改用一层系统玻璃承载主分区切换。
@@ -201,7 +256,7 @@ struct DictionaryView: View {
         Image(systemName: "info.circle.fill")
           .foregroundStyle(.secondary)
         Text(
-          "当前词典超出豆包内联热词上限（约 \(TokenEstimate.hotwordBudget) tokens），最新 \(fit.kept.count) 个词汇将在识别阶段优先提权，其余 \(fit.dropped) 个在 AI 润色阶段生效。"
+          "当前词典超出豆包内联热词上限（约 \(TokenEstimate.hotwordBudget) tokens），将按「适用模式 → 置顶 → 屏幕上下文 → 近期高频」优先提权前 \(fit.kept.count) 个词汇，其余 \(fit.dropped) 个在 AI 润色阶段生效。"
         )
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -255,17 +310,59 @@ struct DictionaryView: View {
         Text(entry.word)
           .font(.system(size: 13.5))
           .lineLimit(1)
-        if !entry.aliases.isEmpty {
-          Text("← " + entry.aliases.joined(separator: " / "))
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+        if modeBadgeText(for: entry) != nil || !entry.aliases.isEmpty {
+          HStack(spacing: 5) {
+            if let badge = modeBadgeText(for: entry) {
+              Text(badge)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1)
+                .background(Color.accentColor.opacity(0.10), in: Capsule())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            if !entry.aliases.isEmpty {
+              Text("← " + entry.aliases.joined(separator: " / "))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+          }
         }
       }
 
       Spacer(minLength: 4)
 
+      if !isHovered {
+        if entry.useCount > 0 {
+          Text("×\(entry.useCount)")
+            .font(.system(size: 10.5))
+            .monospacedDigit()
+            .foregroundStyle(.tertiary)
+            .help("已命中 \(entry.useCount) 次")
+        }
+        if entry.pinned {
+          Image(systemName: "pin.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.orange)
+            .help("已置顶为优先热词")
+        }
+      }
+
       if isHovered {
+        Button {
+          withAnimation(.snappy(duration: 0.18)) {
+            store.togglePinned(entry.id)
+          }
+        } label: {
+          Image(systemName: entry.pinned ? "pin.fill" : "pin")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(entry.pinned ? Color.orange : Color.secondary)
+        }
+        .buttonStyle(.plain)
+        .help(entry.pinned ? "取消置顶" : "置顶为优先热词")
+
         Button {
           editingEntry = entry
         } label: {
@@ -310,8 +407,21 @@ struct DictionaryView: View {
       hoveredID = hovering ? entry.id : (hoveredID == entry.id ? nil : hoveredID)
     }
     .contextMenu {
+      Button(entry.pinned ? "取消置顶" : "置顶为优先热词") {
+        withAnimation(.snappy(duration: 0.18)) {
+          store.togglePinned(entry.id)
+        }
+      }
       Button("编辑") {
         editingEntry = entry
+      }
+      if entry.source == .auto {
+        Button("移除并禁止再学习", role: .destructive) {
+          withAnimation(.snappy(duration: 0.18)) {
+            DictionaryAutoLearn.shared.clearPending(for: entry.word)
+            store.removeAndBlockAutoLearn(entry.id)
+          }
+        }
       }
       Button("复制") {
         NSPasteboard.general.clearContents()
@@ -531,9 +641,107 @@ struct DictionaryView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
+
+      if !store.recentAutoLearned.isEmpty {
+        Divider()
+        VStack(alignment: .leading, spacing: 8) {
+          Text("最近自动学习")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          ScrollView {
+            VStack(spacing: 6) {
+              ForEach(store.recentAutoLearned.prefix(8)) { event in
+                HStack(spacing: 8) {
+                  VStack(alignment: .leading, spacing: 1) {
+                    Text(event.word)
+                      .font(.system(size: 12.5, weight: .medium))
+                      .lineLimit(1)
+                    if !event.addedAliases.isEmpty {
+                      Text(
+                        (event.wasNewEntry ? "新增 · ← " : "补充映射 ← ")
+                          + event.addedAliases.joined(separator: " / ")
+                      )
+                      .font(.system(size: 10.5))
+                      .foregroundStyle(.secondary)
+                      .lineLimit(1)
+                    } else if event.wasNewEntry {
+                      Text("自动新增词条")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                    }
+                  }
+                  Spacer(minLength: 4)
+                  Button("撤销") {
+                    withAnimation(.snappy(duration: 0.18)) {
+                      store.undoAutoLearned(event, alsoBlock: false)
+                    }
+                  }
+                  .buttonStyle(.borderless)
+                  .font(.system(size: 11))
+                  .help("撤回本次自动学习")
+
+                  Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                      DictionaryAutoLearn.shared.clearPending(for: event.word)
+                      store.undoAutoLearned(event, alsoBlock: true)
+                    }
+                  } label: {
+                    Image(systemName: "hand.raised")
+                      .font(.system(size: 11))
+                      .foregroundStyle(.orange)
+                  }
+                  .buttonStyle(.borderless)
+                  .help("撤回并禁止再自动学习该词")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                  Color.primary.opacity(0.04),
+                  in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+              }
+            }
+          }
+          .frame(maxHeight: 150)
+        }
+      }
+
+      if !store.autoLearnBlocklist.isEmpty {
+        Divider()
+        VStack(alignment: .leading, spacing: 8) {
+          Text("禁止再学习（\(store.autoLearnBlocklist.count)）")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+              ForEach(store.autoLearnBlocklist, id: \.self) { word in
+                HStack(spacing: 4) {
+                  Text(word)
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                  Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                      store.unblockAutoLearn(word)
+                    }
+                  } label: {
+                    Image(systemName: "xmark")
+                      .font(.system(size: 9, weight: .semibold))
+                      .foregroundStyle(.secondary)
+                  }
+                  .buttonStyle(.plain)
+                  .help("解除禁止学习")
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(Color.primary.opacity(0.06), in: Capsule())
+              }
+            }
+          }
+        }
+      }
     }
     .padding(16)
-    .frame(width: 280)
+    .frame(width: 330)
   }
 }
 

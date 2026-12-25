@@ -102,33 +102,42 @@ enum ContextCapture {
   static func capture(
     frontmostApp: NSRunningApplication?,
     hotwords: [String],
-    includeWindowContext: Bool = isEnabled
+    includeWindowContext: Bool = isEnabled,
+    modeID: UUID? = nil
   ) async -> SpeechContext {
-    let fitted = TokenEstimate.fitHotwords(hotwords)
+    var capturedTexts: [String] = []
+    if includeWindowContext, AXIsProcessTrusted(), let app = frontmostApp,
+      app.processIdentifier != getpid()
+    {
+      let pid = app.processIdentifier
+      let appName = app.localizedName ?? ""
+      let bundleURL = app.bundleURL
+      let texts = await firstResult(within: textTimeout) {
+        let deadline = Date().addingTimeInterval(textTimeout)
+        let electron = isElectron(bundleURL: bundleURL)
+        return captureAccessibilityText(
+          pid: pid, appName: appName, isElectron: electron, deadline: deadline)
+      }
+      capturedTexts = texts ?? []
+    }
+
+    let orderedHotwords: [String]
+    if hotwords.isEmpty {
+      orderedHotwords = []
+    } else if !DictionaryStore.shared.entries.isEmpty {
+      orderedHotwords = DictionaryStore.shared.prioritizedWords(
+        forMode: modeID, matchingContext: capturedTexts)
+    } else {
+      orderedHotwords = hotwords
+    }
+
+    let fitted = TokenEstimate.fitHotwords(orderedHotwords)
     if fitted.dropped > 0 {
       contextLogger.info(
         "Hotwords exceeded \(TokenEstimate.hotwordBudget)-token budget; kept \(fitted.kept.count), dropped \(fitted.dropped)"
       )
     }
-    var result = SpeechContext(hotwords: fitted.kept)
-    guard includeWindowContext, AXIsProcessTrusted(), let app = frontmostApp,
-      app.processIdentifier != getpid()
-    else {
-      return result
-    }
-
-    let pid = app.processIdentifier
-    let appName = app.localizedName ?? ""
-    let bundleURL = app.bundleURL
-
-    let texts = await firstResult(within: textTimeout) {
-      let deadline = Date().addingTimeInterval(textTimeout)
-      let electron = isElectron(bundleURL: bundleURL)
-      return captureAccessibilityText(
-        pid: pid, appName: appName, isElectron: electron, deadline: deadline)
-    }
-    result.texts = texts ?? []
-    return result
+    return SpeechContext(hotwords: fitted.kept, texts: capturedTexts)
   }
 
   /// 独立计时兜底：AX IPC 不响应 Swift Task 取消，超时后直接返回 nil，绝不拖慢录音与建连。
@@ -163,8 +172,9 @@ enum ContextCapture {
     var items: [String] = []
     var windowTitle = ""
 
-    if let win = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString) {
-      windowTitle = copyString(win, attribute: kAXTitleAttribute as CFString) ?? ""
+    let focusedWin = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
+    if let focusedWin {
+      windowTitle = copyString(focusedWin, attribute: kAXTitleAttribute as CFString) ?? ""
     }
 
     var gotFocusedText = false
@@ -172,7 +182,13 @@ enum ContextCapture {
       if isSecureField(focused) {
         return []
       }
-      if let value = copyString(focused, attribute: kAXValueAttribute as CFString), !value.isEmpty {
+      // 优先通过参数化范围属性只读取光标附近几百字，避免在大文档中整篇拷贝 kAXValueAttribute。
+      if let ranged = copyFocusedRangeContext(from: focused) {
+        items.append(contentsOf: ranged)
+        gotFocusedText = !items.isEmpty
+      } else if let value = copyString(focused, attribute: kAXValueAttribute as CFString),
+        !value.isEmpty
+      {
         let ns = value as NSString
         if let range = copySelectedRange(focused),
           range.location >= 0,
@@ -213,10 +229,8 @@ enum ContextCapture {
       }
     }
 
-    if !gotFocusedText,
-      let win = copyElement(appElement, attribute: kAXFocusedWindowAttribute as CFString)
-    {
-      let visible = collectVisibleText(root: win, deadline: deadline)
+    if !gotFocusedText, let focusedWin {
+      let visible = collectVisibleText(root: focusedWin, deadline: deadline)
       if !visible.isEmpty {
         items.append(visible)
       }
@@ -440,6 +454,57 @@ enum ContextCapture {
       return nil
     }
     return walk(root, depth: 0)
+  }
+
+  private static func copyFocusedRangeContext(from focused: AXUIElement) -> [String]? {
+    guard let range = copySelectedRange(focused), range.location >= 0 else { return nil }
+    var countRef: CFTypeRef?
+    guard
+      AXUIElementCopyAttributeValue(
+        focused, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+      let totalChars = (countRef as? NSNumber)?.intValue,
+      totalChars > 0,
+      range.location <= totalChars
+    else { return nil }
+
+    let beforeStart = max(0, range.location - maxBeforeChars)
+    let selLen = min(range.length, totalChars - range.location)
+    let afterStart = min(totalChars, range.location + selLen)
+    let afterLen = min(maxAfterChars, totalChars - afterStart)
+    let windowLength = (afterStart + afterLen) - beforeStart
+    guard windowLength > 0 else { return [] }
+
+    var cfRange = CFRange(location: beforeStart, length: windowLength)
+    guard let axRange = AXValueCreate(.cfRange, &cfRange) else { return nil }
+    var valueRef: CFTypeRef?
+    guard
+      AXUIElementCopyParameterizedAttributeValue(
+        focused, kAXStringForRangeParameterizedAttribute as CFString, axRange, &valueRef)
+        == .success,
+      let slice = valueRef as? String
+    else { return nil }
+
+    let ns = slice as NSString
+    let relCursor = min(range.location - beforeStart, ns.length)
+    let before = ns.substring(with: NSRange(location: 0, length: relCursor))
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let relSelLen = min(selLen, max(0, ns.length - relCursor))
+    let selected =
+      relSelLen > 0
+      ? ns.substring(with: NSRange(location: relCursor, length: relSelLen))
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      : ""
+    let relAfterStart = min(ns.length, relCursor + relSelLen)
+    let after =
+      relAfterStart < ns.length
+      ? ns.substring(from: relAfterStart).trimmingCharacters(in: .whitespacesAndNewlines)
+      : ""
+
+    var parts: [String] = []
+    if !before.isEmpty { parts.append(before) }
+    if !selected.isEmpty { parts.append(selected) }
+    if !after.isEmpty { parts.append(after) }
+    return parts
   }
 
   private static func copyURLString(_ element: AXUIElement) -> String? {

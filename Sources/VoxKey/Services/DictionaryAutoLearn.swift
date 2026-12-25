@@ -72,7 +72,7 @@ private let autoLearnLogger = Logger(
       // 给目标应用一点时间完成文本渲染，再读取基准值。
       try? await Task.sleep(for: .milliseconds(350))
       guard !Task.isCancelled, let self else { return }
-      guard let baseline = Self.readValue(from: element),
+      guard let baseline = await Self.readValueOffMain(from: element),
         let range = baseline.range(of: insertedText, options: .backwards)
       else { return }
 
@@ -96,10 +96,11 @@ private let autoLearnLogger = Logger(
           self.finalizeActiveObservation()
           return
         }
-        guard let liveValue = Self.readValue(from: current.element) else {
+        guard let liveValue = await Self.readValueOffMain(from: current.element) else {
           self.finalizeActiveObservation()
           return
         }
+        guard !Task.isCancelled, var current = self.session else { return }
 
         // 输入框被清空（例如聊天窗口按回车发送）时，用发送前最后一次修改结算。
         if liveValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -144,18 +145,56 @@ private let autoLearnLogger = Logger(
     }
   }
 
+  func clearPending(for rawWord: String) {
+    let lower = rawWord.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !lower.isEmpty else { return }
+    let before = pending.count
+    pending = pending.filter { key, value in
+      value.term.lowercased() != lower && key != lower
+        && !key.hasPrefix("alias:\(lower)->")
+    }
+    if pending.count != before {
+      persistPending()
+    }
+  }
+
   private func recordCorrection(wrong: String?, right term: String) {
     let store = DictionaryStore.shared
     guard store.autoLearnEnabled else { return }
+    guard !store.isAutoLearnBlocked(term) else {
+      autoLearnLogger.info("Skipped blocked auto-learn term '\(term, privacy: .public)'")
+      return
+    }
+    if let wrong, !wrong.isEmpty, store.isAutoLearnBlocked(wrong) {
+      return
+    }
 
-    // 如果目标正词已在词典中，且捕获到了新的错词，直接把错词补充为替换映射。
+    // 如果目标正词已在词典中，同样走阈值累计，避免单次手误直接污染为永久强制替换别名。
     if store.contains(term) {
-      if let wrong, !wrong.isEmpty {
+      guard let wrong, !wrong.isEmpty else { return }
+      let aliasKey = "alias:\(term.lowercased())->\(wrong.lowercased())"
+      let now = Date()
+      var entry = pending[aliasKey] ?? PendingCandidate(term: term, count: 0, lastSeen: now)
+      entry.term = term
+      entry.wrongForms = [wrong]
+      entry.count += 1
+      entry.lastSeen = now
+
+      autoLearnLogger.info(
+        "Detected alias correction '\(wrong, privacy: .public)' -> '\(term, privacy: .public)' (\(entry.count)/\(store.autoLearnThreshold))"
+      )
+
+      if entry.count >= store.autoLearnThreshold {
+        pending.removeValue(forKey: aliasKey)
         if store.add(term, aliases: [wrong], source: .auto) {
+          store.recordAutoLearnedEvent(word: term, addedAliases: [wrong], wasNewEntry: false)
           autoLearnLogger.info(
             "Added alias '\(wrong, privacy: .public)' -> '\(term, privacy: .public)'")
         }
+      } else {
+        pending[aliasKey] = entry
       }
+      persistPending()
       return
     }
 
@@ -177,8 +216,11 @@ private let autoLearnLogger = Logger(
 
     if entry.count >= store.autoLearnThreshold {
       pending.removeValue(forKey: key)
-      store.add(term, aliases: entry.wrongForms, source: .auto)
-      autoLearnLogger.info("Auto-added term '\(term, privacy: .public)' to dictionary")
+      if store.add(term, aliases: entry.wrongForms, source: .auto) {
+        store.recordAutoLearnedEvent(
+          word: term, addedAliases: entry.wrongForms, wasNewEntry: true)
+        autoLearnLogger.info("Auto-added term '\(term, privacy: .public)' to dictionary")
+      }
     } else {
       pending[key] = entry
     }
@@ -194,7 +236,20 @@ private let autoLearnLogger = Logger(
     }
   }
 
-  private static func readValue(from element: AXUIElement) -> String? {
+  private struct UncheckedAXBox: @unchecked Sendable {
+    let element: AXUIElement
+  }
+
+  private static func readValueOffMain(from element: AXUIElement) async -> String? {
+    let box = UncheckedAXBox(element: element)
+    return await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+        continuation.resume(returning: Self.readValue(from: box.element))
+      }
+    }
+  }
+
+  nonisolated private static func readValue(from element: AXUIElement) -> String? {
     var value: CFTypeRef?
     guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &value) == .success
     else { return nil }

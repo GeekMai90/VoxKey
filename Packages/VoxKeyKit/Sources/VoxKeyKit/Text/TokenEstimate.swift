@@ -29,7 +29,7 @@ public enum TokenEstimate {
       let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !trimmed.isEmpty else { continue }
       let cost = max(1, count(trimmed))
-      guard used + cost <= budget else { break }
+      guard used + cost <= budget else { continue }
       kept.append(trimmed)
       used += cost
     }

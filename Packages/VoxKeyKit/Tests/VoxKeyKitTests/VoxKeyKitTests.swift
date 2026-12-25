@@ -52,6 +52,13 @@ struct GuardAndTokenTests {
     #expect(fitted.tokens <= 20)
     #expect(fitted.kept.count + fitted.dropped == words.count)
     #expect(fitted.dropped > 0)
+
+    // 遇到超预算长词时应跳过而非提前终止，继续保留后续放得下的短词。
+    let mixed = ["很长的一个专有名词组合词条", "豆包", "VoxKey"]
+    let mixedFitted = TokenEstimate.fitHotwords(mixed, budget: 5)
+    #expect(mixedFitted.kept == ["豆包", "VoxKey"])
+    #expect(mixedFitted.tokens == 4)
+    #expect(mixedFitted.dropped == 1)
   }
 
   @Test("听写护栏提取 JSON 并拦截越界回答")

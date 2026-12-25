@@ -9,6 +9,8 @@ struct WordEditorSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var input = ""
   @State private var aliasesInput = ""
+  @State private var selectedModeIDs: Set<UUID> = []
+  @State private var availableModes: [DictationMode] = []
   @State private var importMessage: String?
   @FocusState private var isFocused: Bool
 
@@ -32,24 +34,48 @@ struct WordEditorSheet: View {
     }
   }
 
+  private var existingMatchedEntry: DictionaryEntry? {
+    guard !isEditing, !trimmed.isEmpty else { return nil }
+    return store.entries.first { $0.word.caseInsensitiveCompare(trimmed) == .orderedSame }
+  }
+
+  private var hasIncrementalUpdateForExisting: Bool {
+    guard let match = existingMatchedEntry else { return false }
+    let hasNewAlias = parsedAliases.contains { alias in
+      alias.count >= 2 && alias.caseInsensitiveCompare(match.word) != .orderedSame
+        && !match.aliases.contains { $0.caseInsensitiveCompare(alias) == .orderedSame }
+    }
+    let hasNewMode =
+      !selectedModeIDs.isEmpty
+      && (match.modeIDs.isEmpty || !selectedModeIDs.isSubset(of: Set(match.modeIDs)))
+    return hasNewAlias || hasNewMode
+  }
+
   private var canSubmit: Bool {
     guard !trimmed.isEmpty && trimmed.count <= DictionaryStore.maxWordLength else { return false }
     if isEditing {
       return !duplicateOnEdit
     }
-    if store.contains(trimmed) {
-      return !parsedAliases.isEmpty
+    if existingMatchedEntry != nil {
+      return hasIncrementalUpdateForExisting
     }
     return true
   }
 
+  private var orderedSelectedModeIDs: [UUID] {
+    availableModes.map(\.id).filter { selectedModeIDs.contains($0) }
+  }
+
   private func submit() {
     guard canSubmit else { return }
+    let modeIDs = orderedSelectedModeIDs
     if let existing {
-      if store.updateEntry(id: existing.id, word: trimmed, aliases: parsedAliases) {
+      if store.updateEntry(
+        id: existing.id, word: trimmed, aliases: parsedAliases, modeIDs: modeIDs)
+      {
         dismiss()
       }
-    } else if store.add(trimmed, aliases: parsedAliases, source: .manual) {
+    } else if store.add(trimmed, aliases: parsedAliases, source: .manual, modeIDs: modeIDs) {
       dismiss()
     }
   }
@@ -81,6 +107,37 @@ struct WordEditorSheet: View {
           .controlSize(.regular)
           .onSubmit(submit)
 
+        if availableModes.count > 1 {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("适用模式")
+              .font(.caption.weight(.medium))
+              .foregroundStyle(.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+              HStack(spacing: 6) {
+                modeChip(title: "全部模式", symbol: "globe", selected: selectedModeIDs.isEmpty) {
+                  selectedModeIDs.removeAll()
+                }
+                ForEach(availableModes) { mode in
+                  let isSelected = selectedModeIDs.contains(mode.id)
+                  modeChip(
+                    title: mode.name.isEmpty ? "未命名模式" : mode.name,
+                    symbol: mode.symbol,
+                    selected: isSelected
+                  ) {
+                    if isSelected {
+                      selectedModeIDs.remove(mode.id)
+                    } else {
+                      selectedModeIDs.insert(mode.id)
+                    }
+                  }
+                }
+              }
+              .padding(.vertical, 1)
+            }
+          }
+          .padding(.top, 2)
+        }
+
         if let importMessage {
           Text(importMessage)
             .font(.caption)
@@ -90,11 +147,15 @@ struct WordEditorSheet: View {
             .font(.caption)
             .foregroundStyle(.orange)
         } else if !isEditing && store.contains(trimmed) {
-          Text(parsedAliases.isEmpty ? "该词汇已在词典中，可填写误识别词补充替换规则" : "将为已有词条补充替换规则")
-            .font(.caption)
-            .foregroundStyle(parsedAliases.isEmpty ? .orange : .secondary)
+          Text(
+            canSubmit
+              ? "将为已有词条补充替换规则或适用模式"
+              : "该词汇已在词典中，可填写误识别词或指定适用模式"
+          )
+          .font(.caption)
+          .foregroundStyle(canSubmit ? Color.secondary : Color.orange)
         } else {
-          Text("高频人名、项目名或术语会优先传给豆包识别；填写误识别词后也会在本地 0 延迟自动替换。")
+          Text("高频人名、项目名或术语会优先传给豆包识别；绑定模式后仅在对应模式提权与替换。")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
@@ -120,14 +181,46 @@ struct WordEditorSheet: View {
       }
     }
     .padding(24)
-    .frame(width: 420)
+    .frame(width: 440)
     .onAppear {
+      availableModes = ModeStoreModel.load().modes
       if let existing {
         input = existing.word
         aliasesInput = existing.aliases.joined(separator: ", ")
+        let validIDs = Set(availableModes.map(\.id))
+        selectedModeIDs = Set(existing.modeIDs).intersection(validIDs)
       }
       isFocused = true
     }
+  }
+
+  private func modeChip(
+    title: String, symbol: String, selected: Bool, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Image(systemName: symbol)
+          .font(.system(size: 10.5, weight: .semibold))
+        Text(title)
+          .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+          .lineLimit(1)
+      }
+      .foregroundStyle(selected ? Color.accentColor : .secondary)
+      .padding(.horizontal, 9)
+      .padding(.vertical, 4.5)
+      .background(
+        selected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor),
+        in: Capsule()
+      )
+      .overlay(
+        Capsule()
+          .strokeBorder(
+            selected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.10),
+            lineWidth: 0.75
+          )
+      )
+    }
+    .buttonStyle(.plain)
   }
 }
 
