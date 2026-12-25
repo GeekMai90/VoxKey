@@ -89,6 +89,33 @@ struct SpeechRecoveryTests {
     #expect(text == "正文")
   }
 
+  @Test("切段后不足 100ms 的极短尾段不拖垮前面已识别的长录音")
+  func shortTailSegmentIgnored() async throws {
+    let tinyAudibleTail = Data(repeating: 2, count: 1_600)
+    var iterator = AsyncStream<Data> { stream in
+      stream.yield(tinyAudibleTail)
+      stream.finish()
+    }.makeAsyncIterator()
+    let text = try await DoubaoSpeechProviderAdapter.recognizeStream(
+      firstChunk: Data(repeating: 1, count: 52 * 32_000), iterator: &iterator,
+      adaptive: true, onPartial: nil
+    ) { index, stream, _, _ in
+      for await _ in stream {}
+      if index == 0 { return "长录音正文" }
+      throw VoxError("录音时间太短，未检测到语音", retryable: false)
+    }
+    #expect(text == "长录音正文")
+  }
+
+  @Test("跨段拼接在英文/数字边界自动补空格，中文直接拼接")
+  func joinSegmentsSpacing() {
+    #expect(SpeechSegmentRecovery.joinSegments(["hello", "world"]) == "hello world")
+    #expect(SpeechSegmentRecovery.joinSegments(["VoxKey", "2.0"]) == "VoxKey 2.0")
+    #expect(SpeechSegmentRecovery.joinSegments(["第一段", "第二段"]) == "第一段第二段")
+    #expect(SpeechSegmentRecovery.joinSegments(["测试", "Swift"]) == "测试Swift")
+    #expect(SpeechSegmentRecovery.joinSegments(["v0.2.", "4"]) == "v0.2.4")
+  }
+
   @Test("恢复时取消，禁止继续上传和返回拼接结果")
   func cancel() async {
     let plan = SpeechSegmentRecovery(parts: [.missing(Data([1])), .missing(Data([2]))])

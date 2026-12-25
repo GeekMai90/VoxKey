@@ -124,9 +124,10 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
 }
 
 @MainActor final class Destination {
-  private static let prePasteDelay: Duration = .milliseconds(45)
+  private static let prePasteDelay: Duration = .milliseconds(15)
   private static let pasteShortcutEventDelay: Duration = .milliseconds(10)
   private(set) var insertionMethod = "辅助功能"
+  private var windowTitleAtInsertion: String?
   let pid: pid_t
   let bundle: String
   let isElectron: Bool
@@ -165,6 +166,7 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
       insertionLogger.error("Frontmost app changed for \(self.bundle, privacy: .public)")
       return .unavailable
     }
+    windowTitleAtInsertion = Self.focusedWindowTitle(pid)
     let targetElement = Self.focus(pid) ?? element
     if let targetElement, Self.isSecure(targetElement) {
       insertionLogger.error("Focused input target is secure for \(self.bundle, privacy: .public)")
@@ -174,13 +176,13 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
       // 微信 4.x 等自绘/跨平台应用不暴露 AXFocusedUIElement，直接降级到剪贴板粘贴并通过读取回执确认。
       insertionLogger.info(
         "No AX focused element for \(self.bundle, privacy: .public); trying paste fallback")
-      return await pasteFallback(text, in: nil)
+      return await pasteFallback(text, in: nil, previousValue: nil)
     }
-    let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: targetElement)
     // Codex 及 Electron 应用的编辑器常报告 AX 写入成功但不更新正文，直接走粘贴可省去 100ms 试探。
     if bundle == "com.openai.codex" || isElectron {
-      return await pasteFallback(text, in: targetElement)
+      return await pasteFallback(text, in: targetElement, previousValue: nil)
     }
+    let previousValue = Self.stringAttribute(kAXValueAttribute as CFString, of: targetElement)
     let axStatus = AXUIElementSetAttributeValue(
       targetElement, kAXSelectedTextAttribute as CFString, text as CFString)
     if axStatus == .success {
@@ -207,17 +209,17 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
       case .unchanged:
         insertionLogger.info(
           "AX made no text change; trying paste fallback for \(self.bundle, privacy: .public)")
-        return await pasteFallback(text, in: checkElement)
+        return await pasteFallback(text, in: checkElement, previousValue: previousValue)
       case .unknown:
         insertionLogger.info(
           "AX returned success with non-observable value for \(self.bundle, privacy: .public)")
         return .inserted
       }
     }
-    return await pasteFallback(text, in: targetElement)
+    return await pasteFallback(text, in: targetElement, previousValue: previousValue)
   }
   private func pasteFallback(
-    _ text: String, in element: AXUIElement?
+    _ text: String, in element: AXUIElement?, previousValue: String?
   ) async -> TextInsertionOutcome {
     if IsSecureEventInputEnabled() {
       insertionLogger.info(
@@ -236,10 +238,7 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
     }
     insertionMethod = "剪贴板粘贴"
     let board = NSPasteboard.general
-    let saved =
-      board.pasteboardItems?.map { item in
-        item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
-      } ?? []
+    let saved = Self.snapshotPasteboard(board)
     guard !Task.isCancelled, !IsSecureEventInputEnabled(),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     else { return .unavailable }
@@ -288,10 +287,53 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
       try? await Task.sleep(for: .milliseconds(1200))
       Self.restorePasteboard(saved, expectedChangeCount: change)
     }
+    if verdict == .readBeforeCommand {
+      // 剪贴板在 Cmd+V 发出前被提前读取（常见于剪贴板管理工具）：
+      // 若目标输入框支持 AX 正文观测，仅在明确未发生变化（.unchanged）时才报 unconfirmed；
+      // 对微信、Electron 等不暴露 AX 正文的应用，Cmd+V 已完整发出且焦点未变，直接视为已上屏，避免误弹窗打扰。
+      if let checkElement = Self.focus(pid) ?? element, previousValue != nil {
+        try? await Task.sleep(for: .milliseconds(60))
+        if !Task.isCancelled,
+          Self.verifyInsertion(text, previousValue: previousValue, in: checkElement) == .unchanged
+        {
+          insertionLogger.info(
+            "Pasteboard read before Cmd+V and AX value unchanged; marking unconfirmed for \(self.bundle, privacy: .public)"
+          )
+          return .unconfirmed
+        }
+      }
+      insertionLogger.info(
+        "Pasteboard read before Cmd+V; assuming pasted for \(self.bundle, privacy: .public)")
+      return .inserted
+    }
     insertionLogger.info(
       "Paste confirmed (\(verdict.rawValue, privacy: .public)) for \(self.bundle, privacy: .public)")
     return .inserted
   }
+  /// 备份剪贴板内容，设置 5 MB 体积上限以避免复制大图/PDF/幻灯片时阻塞主线程。
+  private static func snapshotPasteboard(
+    _ board: NSPasteboard, maxTotalBytes: Int = 5 * 1024 * 1024
+  ) -> [[(NSPasteboard.PasteboardType, Data)]] {
+    guard let items = board.pasteboardItems, !items.isEmpty else { return [] }
+    var totalBytes = 0
+    var snapshot: [[(NSPasteboard.PasteboardType, Data)]] = []
+    for item in items {
+      var entries: [(NSPasteboard.PasteboardType, Data)] = []
+      for type in item.types {
+        guard let data = item.data(forType: type) else { continue }
+        if totalBytes + data.count > maxTotalBytes {
+          continue
+        }
+        totalBytes += data.count
+        entries.append((type, data))
+      }
+      if !entries.isEmpty {
+        snapshot.append(entries)
+      }
+    }
+    return snapshot
+  }
+
   private static func restorePasteboard(
     _ saved: [[(NSPasteboard.PasteboardType, Data)]], expectedChangeCount: Int
   ) {
@@ -309,15 +351,30 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
   }
   func sendAutoKey(_ action: AutoSendAction) async {
     guard action != .none else { return }
-    guard AXIsProcessTrusted(),
+    guard !Task.isCancelled,
+      AXIsProcessTrusted(),
       NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
       !IsSecureEventInputEnabled()
     else { return }
     // 等待前一步文本写入/粘贴稳定后再发送回车键。
     try? await Task.sleep(for: .milliseconds(90))
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
-      !IsSecureEventInputEnabled(),
-      let source = CGEventSource(stateID: .privateState),
+    guard !Task.isCancelled,
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled()
+    else { return }
+    if let focused = Self.focus(pid), Self.isSecure(focused) {
+      insertionLogger.info("Auto-send aborted: focused target became secure")
+      return
+    }
+    if let initialTitle = windowTitleAtInsertion,
+      let currentTitle = Self.focusedWindowTitle(pid),
+      currentTitle != initialTitle
+    {
+      insertionLogger.info(
+        "Auto-send aborted: focused window changed within \(self.bundle, privacy: .public)")
+      return
+    }
+    guard let source = CGEventSource(stateID: .privateState),
       let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true),
       let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false)
     else { return }
@@ -325,9 +382,24 @@ private final class PasteReadWatcher: NSObject, NSPasteboardItemDataProvider, @u
       down.flags = .maskCommand
       up.flags = .maskCommand
     }
-    down.post(tap: .cgSessionEventTap)
-    up.post(tap: .cgSessionEventTap)
-    insertionLogger.info("Auto-send dispatched (\(action.rawValue, privacy: .public)) for \(self.bundle, privacy: .public)")
+    down.post(tap: .cghidEventTap)
+    up.post(tap: .cghidEventTap)
+    insertionLogger.info(
+      "Auto-send dispatched (\(action.rawValue, privacy: .public)) for \(self.bundle, privacy: .public)"
+    )
+  }
+
+  private static func focusedWindowTitle(_ pid: pid_t) -> String? {
+    guard pid != getpid(), AXIsProcessTrusted() else { return nil }
+    var windowRef: CFTypeRef?
+    guard
+      AXUIElementCopyAttributeValue(
+        AXUIElementCreateApplication(pid), kAXFocusedWindowAttribute as CFString, &windowRef)
+        == .success,
+      let windowRef, CFGetTypeID(windowRef) == AXUIElementGetTypeID()
+    else { return nil }
+    let window = windowRef as! AXUIElement
+    return stringAttribute(kAXTitleAttribute as CFString, of: window)
   }
 
   private static func isSecure(_ element: AXUIElement) -> Bool {

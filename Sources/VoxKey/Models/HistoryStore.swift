@@ -26,8 +26,12 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
   var audioURL: URL {
     URL.applicationSupportDirectory.appending(path: "VoxKey/Recordings/\(id.uuidString).wav")
   }
+  private var isUnconfirmedOrNotInserted: Bool {
+    insertion?.hasPrefix("未能确认") == true || insertion?.hasPrefix("未上屏") == true
+  }
+
   var needsRecovery: Bool {
-    failure != nil || output.isEmpty || insertion == "未能确认" || insertion == "未上屏"
+    failure != nil || output.isEmpty || isUnconfirmedOrNotInserted
   }
   var status: String {
     if failure != nil {
@@ -35,7 +39,7 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
       return original.isEmpty ? "转写失败" : "文本处理失败"
     }
     if output.isEmpty { return original.isEmpty ? "待转写" : "待处理" }
-    if insertion == "未能确认" || insertion == "未上屏" { return insertion! }
+    if isUnconfirmedOrNotInserted, let insertion { return insertion }
     if skipped == true { return "未润色" }
     return ""
   }
@@ -208,12 +212,67 @@ enum RecordingFile {
     save(immediate: entries[index].failure != nil)
   }
 
+  private static let maxRecordingsBytes: Int64 = 500 * 1024 * 1024
+
   func expire() {
     guard isLoaded else { return }
     let days = UserDefaults.standard.object(forKey: "recordingDays") as? Int ?? 7
-    guard days > 0 else { return }
-    let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
-    removeAudio(entries.filter { $0.date < cutoff && !$0.needsRecovery })
+    if days > 0 {
+      let cutoff = Date().addingTimeInterval(-Double(days) * 86400)
+      removeAudio(entries.filter { $0.date < cutoff && !$0.needsRecovery })
+    }
+    enforceStorageCapAndCleanOrphans()
+  }
+
+  /// 限制录音目录总磁盘占用（默认 500 MB），并清理没有对应历史记录的孤立 `.wav` 文件。
+  private func enforceStorageCapAndCleanOrphans() {
+    guard canSave else { return }
+    let recordingsDir = URL.applicationSupportDirectory.appending(path: "VoxKey/Recordings")
+    let validNames = Set(entries.map { "\($0.id.uuidString).wav" })
+    let busyNames = Set(busy.map { "\($0.uuidString).wav" })
+    let candidates = entries.filter { $0.audioSaved == true && !$0.needsRecovery && !busy.contains($0.id) }
+      .sorted { $0.date < $1.date }
+    let candidateNames = Set(candidates.map { "\($0.id.uuidString).wav" })
+    let cap = Self.maxRecordingsBytes
+
+    writer.async { [weak self] in
+      let fm = FileManager.default
+      guard
+        let urls = try? fm.contentsOfDirectory(
+          at: recordingsDir, includingPropertiesForKeys: [.fileSizeKey],
+          options: [.skipsHiddenFiles])
+      else { return }
+
+      var sizeByName: [String: Int64] = [:]
+      var totalBytes: Int64 = 0
+      for url in urls where url.pathExtension.lowercased() == "wav" {
+        let name = url.lastPathComponent
+        let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        if !validNames.contains(name) && !busyNames.contains(name) {
+          try? fm.removeItem(at: url)
+          continue
+        }
+        sizeByName[name] = size
+        totalBytes += size
+      }
+
+      guard totalBytes > cap else { return }
+      var toEvictIDs: [UUID] = []
+      for item in candidates {
+        guard totalBytes > cap else { break }
+        let name = "\(item.id.uuidString).wav"
+        guard candidateNames.contains(name), let size = sizeByName[name] else { continue }
+        toEvictIDs.append(item.id)
+        totalBytes -= size
+      }
+      guard !toEvictIDs.isEmpty else { return }
+      let evictSet = Set(toEvictIDs)
+      DispatchQueue.main.async {
+        guard let self else { return }
+        let evictEntries = self.entries.filter { evictSet.contains($0.id) && !$0.needsRecovery }
+        self.removeAudio(evictEntries)
+      }
+    }
   }
 
   func removeAudio(_ items: [HistoryEntry], clear: Bool = false) {
@@ -309,9 +368,12 @@ extension HistoryStore {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
           throw VoxError("没有识别到语音")
         }
+        let formattedOutput =
+          entry.action == .dictation
+          ? CJKSpacing.apply(DictionaryStore.shared.applyReplacements(to: text)) : ""
         update(id) {
           $0.original = text
-          $0.output = entry.action == .dictation ? text : ""
+          $0.output = formattedOutput
           $0.speechModel = name
           $0.speechTime = Date().timeIntervalSince(start)
           $0.textTime = nil
@@ -327,8 +389,11 @@ extension HistoryStore {
       case .text(let service, let skill, let prompt):
         let result = try await entry.action.process(
           entry.original, promptText: prompt, service: service)
+        let formattedOutput =
+          entry.action == .dictation
+          ? CJKSpacing.apply(DictionaryStore.shared.applyReplacements(to: result)) : result
         update(id) {
-          $0.output = result
+          $0.output = formattedOutput
           $0.textModel = service.model
           $0.skill = skill
           $0.skipped = false

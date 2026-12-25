@@ -438,15 +438,28 @@ struct ModeStoreModel: Codable, Equatable, Sendable {
     guard !candidates.isEmpty else { return nil }
     candidates.sort { $0.word.count > $1.word.count }
 
-    let lowerTrimmed = trimmed.lowercased()
     for candidate in candidates {
-      let lowerWord = candidate.word.lowercased()
-      if lowerTrimmed.hasPrefix(lowerWord) {
-        let dropIndex = trimmed.index(trimmed.startIndex, offsetBy: candidate.word.count)
-        let remainder = trimmed[dropIndex...]
-        let cleaned = stripLeadingSeparators(String(remainder))
-        return (candidate.mode, cleaned.isEmpty ? trimmed : cleaned)
+      guard
+        let range = trimmed.range(of: candidate.word, options: [.anchored, .caseInsensitive])
+      else { continue }
+      // 英文/数字触发词要求后接非词字符边界，避免 "code" 误匹配 "codebase"。
+      if let lastChar = candidate.word.last,
+        let lastScalar = lastChar.unicodeScalars.first, lastChar.unicodeScalars.count == 1,
+        lastScalar.isASCII && CharacterSet.alphanumerics.contains(lastScalar),
+        range.upperBound < trimmed.endIndex
+      {
+        let nextChar = trimmed[range.upperBound]
+        if let nextScalar = nextChar.unicodeScalars.first, nextChar.unicodeScalars.count == 1,
+          nextScalar.isASCII
+            && (CharacterSet.alphanumerics.contains(nextScalar) || nextScalar == "_"
+              || nextScalar == "-")
+        {
+          continue
+        }
       }
+      let remainder = trimmed[range.upperBound...]
+      let cleaned = stripLeadingSeparators(String(remainder))
+      return (candidate.mode, cleaned.isEmpty ? trimmed : cleaned)
     }
     return nil
   }

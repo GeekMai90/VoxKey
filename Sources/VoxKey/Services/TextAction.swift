@@ -202,6 +202,29 @@ extension TextProcessingProviderAdapter {
 typealias DeepSeekTextProviderAdapter = OpenAICompatibleTextProviderAdapter
 
 struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
+  private struct CompatibilityFlags: Sendable {
+    var disableThinkingUnsupported = false
+    var fastTierUnsupported = false
+    var jsonObjectUnsupported = false
+  }
+
+  private static let compatibilityLock = NSLock()
+  private nonisolated(unsafe) static var compatibilityCache: [String: CompatibilityFlags] = [:]
+
+  private static func compatibilityFlags(for key: String) -> CompatibilityFlags {
+    compatibilityLock.withLock { compatibilityCache[key] ?? CompatibilityFlags() }
+  }
+
+  private static func updateCompatibilityFlags(
+    for key: String, mutate: (inout CompatibilityFlags) -> Void
+  ) {
+    compatibilityLock.withLock {
+      var flags = compatibilityCache[key] ?? CompatibilityFlags()
+      mutate(&flags)
+      compatibilityCache[key] = flags
+    }
+  }
+
   /// 国内直连服务（DeepSeek、火山方舟、本地端点）绕过本地 HTTP 代理，减少一跳开销并提升长连接稳定性。
   private static let directSession: URLSession = {
     let config = URLSessionConfiguration.ephemeral
@@ -485,20 +508,49 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
       return (data, http)
     }
 
-    let initialThinking = service.provider.sendsDisabledThinking
-    let initialFastTier = service.provider == .doubaoArk && service.enableFastTier
+    let cacheKey = "\(url.absoluteString)|\(model)"
+    let cachedFlags = Self.compatibilityFlags(for: cacheKey)
+    let wantThinking = service.provider.sendsDisabledThinking && !cachedFlags.disableThinkingUnsupported
+    let wantFastTier =
+      service.provider == .doubaoArk && service.enableFastTier && !cachedFlags.fastTierUnsupported
+    let wantJSONObject = options.jsonObject && !cachedFlags.jsonObjectUnsupported
+
     var (data, http) = try await sendRequest(
-      useJSONObject: options.jsonObject,
-      useDisabledThinking: initialThinking,
-      useFastTier: initialFastTier
+      useJSONObject: wantJSONObject,
+      useDisabledThinking: wantThinking,
+      useFastTier: wantFastTier
     )
-    // 部分模型不支持 thinking、service_tier=fast 或 response_format=json_object，遇到 400 自动降级重试。
-    if http.statusCode == 400 && (options.jsonObject || initialThinking || initialFastTier) {
-      (data, http) = try await sendRequest(
+    // 部分模型不支持 thinking、service_tier=fast 或 response_format=json_object，遇到 400 分步降级并缓存，优先保留 json_object。
+    if http.statusCode == 400 && (wantThinking || wantFastTier) {
+      let (retryData, retryHTTP) = try await sendRequest(
+        useJSONObject: wantJSONObject,
+        useDisabledThinking: false,
+        useFastTier: false
+      )
+      data = retryData
+      http = retryHTTP
+      if (200..<300).contains(http.statusCode) {
+        Self.updateCompatibilityFlags(for: cacheKey) {
+          if wantThinking { $0.disableThinkingUnsupported = true }
+          if wantFastTier { $0.fastTierUnsupported = true }
+        }
+      }
+    }
+    if http.statusCode == 400 && wantJSONObject {
+      let (retryData, retryHTTP) = try await sendRequest(
         useJSONObject: false,
         useDisabledThinking: false,
         useFastTier: false
       )
+      data = retryData
+      http = retryHTTP
+      if (200..<300).contains(http.statusCode) {
+        Self.updateCompatibilityFlags(for: cacheKey) {
+          if wantThinking { $0.disableThinkingUnsupported = true }
+          if wantFastTier { $0.fastTierUnsupported = true }
+          $0.jsonObjectUnsupported = true
+        }
+      }
     }
 
     guard (200..<300).contains(http.statusCode) else {

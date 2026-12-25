@@ -206,6 +206,7 @@ final class Capture: NSObject, @unchecked Sendable {
   private var configObserver: NSObjectProtocol?
   private var disconnectObserver: NSObjectProtocol?
   private var isRecovering = false
+  private let pendingRecovery = Atomic<Bool>(false)
   private let stopped = Atomic(false)
   private let channel = AsyncStream<Data>.makeStream()
   var diagnostics: SpeechDiagnostics?
@@ -398,9 +399,16 @@ final class Capture: NSObject, @unchecked Sendable {
 
   private func scheduleRecovery(reason: String) {
     guard !stopped.load(ordering: .relaxed) else { return }
+    // 合并毫秒内叠加触发的 AVAudioEngineConfigurationChange 与 wasDisconnectedNotification，避免连续重建两次引擎。
+    guard
+      pendingRecovery.compareExchange(expected: false, desired: true, ordering: .acquiringAndReleasing)
+        .exchanged
+    else { return }
     // 绝不在通知回调线程同步拆建引擎，避免 CoreAudio 死锁；稍作防抖后在串行队列平滑重建。
     queue.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
-      guard let self, !self.stopped.load(ordering: .relaxed), !self.isRecovering else { return }
+      guard let self else { return }
+      defer { self.pendingRecovery.store(false, ordering: .releasing) }
+      guard !self.stopped.load(ordering: .relaxed), !self.isRecovering else { return }
       self.isRecovering = true
       defer { self.isRecovering = false }
       Self.logger.info("Recovering audio engine (\(reason, privacy: .public))")

@@ -3,11 +3,18 @@ import Foundation
 protocol QuickAskProviderAdapter: Sendable {
   func warmUp(service: QuickAskService)
   func validate(service: QuickAskService) async throws -> String
-  func ask(service: QuickAskService, question: String) async throws -> String
+  func ask(
+    service: QuickAskService,
+    question: String,
+    onDelta: (@Sendable (String) -> Void)?
+  ) async throws -> String
 }
 
 extension QuickAskProviderAdapter {
   func warmUp(service: QuickAskService) {}
+  func ask(service: QuickAskService, question: String) async throws -> String {
+    try await ask(service: service, question: question, onDelta: nil)
+  }
 }
 
 enum QuickAskPrompts {
@@ -211,13 +218,18 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     return "连接成功 · \(service.model)\(suffix)"
   }
 
-  func ask(service: QuickAskService, question: String) async throws -> String {
+  func ask(
+    service: QuickAskService,
+    question: String,
+    onDelta: (@Sendable (String) -> Void)?
+  ) async throws -> String {
     try await send(
       service: service,
       instructions: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
       userText: QuickAskPrompts.userPrompt(for: question),
       useWebSearch: service.enableWebSearch,
-      reasoningEffort: service.reasoningEffort)
+      reasoningEffort: service.reasoningEffort,
+      onDelta: onDelta)
   }
 
   private func send(
@@ -225,7 +237,8 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     instructions: String,
     userText: String,
     useWebSearch: Bool,
-    reasoningEffort: ChatGPTReasoningEffort
+    reasoningEffort: ChatGPTReasoningEffort,
+    onDelta: (@Sendable (String) -> Void)? = nil
   ) async throws -> String {
     let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else { throw VoxError("请填写 ChatGPT 模型名称") }
@@ -240,7 +253,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       return try await executeRequest(
         auth: auth, model: model, instructions: instructions, userText: userText,
         useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
-        enableFastMode: service.enableFastMode)
+        enableFastMode: service.enableFastMode, onDelta: onDelta)
     } catch let error as ChatGPTHTTPUnauthorized {
       guard !auth.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         throw VoxError(error.message)
@@ -249,7 +262,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       return try await executeRequest(
         auth: auth, model: model, instructions: instructions, userText: userText,
         useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
-        enableFastMode: service.enableFastMode)
+        enableFastMode: service.enableFastMode, onDelta: onDelta)
     }
   }
 
@@ -264,9 +277,10 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     userText: String,
     useWebSearch: Bool,
     reasoningEffort: ChatGPTReasoningEffort,
-    enableFastMode: Bool
+    enableFastMode: Bool,
+    onDelta: (@Sendable (String) -> Void)? = nil
   ) async throws -> String {
-    func perform(effort: String?, serviceTier: String?) async throws -> (Data, HTTPURLResponse) {
+    func buildRequest(effort: String?, serviceTier: String?) throws -> URLRequest {
       var request = URLRequest(url: Self.endpoint, timeoutInterval: 120)
       request.httpMethod = "POST"
       request.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
@@ -289,21 +303,38 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
         serviceTier: serviceTier
       )
       request.httpBody = try JSONEncoder().encode(body)
+      return request
+    }
 
+    func perform(effort: String?, serviceTier: String?) async throws
+      -> (URLSession.AsyncBytes, HTTPURLResponse)
+    {
+      let request = try buildRequest(effort: effort, serviceTier: serviceTier)
       try Task.checkCancellation()
-      let (data, response) = try await Self.session.data(for: request)
+      let (bytes, response) = try await Self.session.bytes(for: request)
       try Task.checkCancellation()
-
       guard let http = response as? HTTPURLResponse else {
         throw VoxError("ChatGPT 返回了无效响应")
       }
-      return (data, http)
+      return (bytes, http)
+    }
+
+    func collectBytes(_ bytes: URLSession.AsyncBytes) async throws -> Data {
+      var data = Data()
+      for try await byte in bytes {
+        data.append(byte)
+      }
+      return data
     }
 
     let initialTier: String? = enableFastMode ? "priority" : nil
-    var (data, http) = try await perform(effort: reasoningEffort.rawValue, serviceTier: initialTier)
+    var (bytes, http) = try await perform(
+      effort: reasoningEffort.rawValue, serviceTier: initialTier)
+    var errorData: Data?
     // 部分模型不支持 "none" 思考强度或 service_tier=priority，遇到 400 自动降级重试。
     if http.statusCode == 400 {
+      let data = try await collectBytes(bytes)
+      errorData = data
       let detailLower = (extractErrorMessage(from: data) ?? "").lowercased()
       let tierRejected = detailLower.contains("service_tier") || detailLower.contains("priority")
       let reasoningRejected = detailLower.contains("reasoning") || detailLower.contains("effort")
@@ -311,10 +342,17 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
         let fallbackEffort: String? =
           reasoningRejected ? (reasoningEffort == .none ? "low" : nil) : reasoningEffort.rawValue
         let fallbackTier: String? = tierRejected ? nil : initialTier
-        (data, http) = try await perform(effort: fallbackEffort, serviceTier: fallbackTier)
+        (bytes, http) = try await perform(effort: fallbackEffort, serviceTier: fallbackTier)
+        errorData = nil
       }
     }
     guard (200..<300).contains(http.statusCode) else {
+      let data: Data
+      if let existing = errorData {
+        data = existing
+      } else {
+        data = try await collectBytes(bytes)
+      }
       let detail = extractErrorMessage(from: data)
       if http.statusCode == 401 {
         throw ChatGPTHTTPUnauthorized(
@@ -331,24 +369,29 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       }
     }
 
-    let text = try parseSSEResponse(data)
+    let text = try await parseSSEStream(bytes, onDelta: onDelta)
     guard !text.isEmpty else {
       throw VoxError("ChatGPT 没有返回回答内容")
     }
     return text
   }
 
-  private func parseSSEResponse(_ data: Data) throws -> String {
-    guard let raw = String(data: data, encoding: .utf8) else {
-      throw VoxError("无法解析 ChatGPT 响应内容")
-    }
-
+  private func parseSSEStream(
+    _ bytes: URLSession.AsyncBytes,
+    onDelta: (@Sendable (String) -> Void)?
+  ) async throws -> String {
     var deltaText = ""
     var fallbackText = ""
+    var rawLines: [String] = []
 
-    for line in raw.split(whereSeparator: \.isNewline) {
+    for try await line in bytes.lines {
+      try Task.checkCancellation()
       let trimmed = line.trimmingCharacters(in: .whitespaces)
-      guard trimmed.hasPrefix("data:") else { continue }
+      guard !trimmed.isEmpty else { continue }
+      if !trimmed.hasPrefix("data:") {
+        if rawLines.count < 64 { rawLines.append(trimmed) }
+        continue
+      }
       let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
       if payload.isEmpty || payload == "[DONE]" { continue }
 
@@ -359,12 +402,16 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       let eventType = obj["type"] as? String ?? ""
       switch eventType {
       case "response.output_text.delta":
-        if let delta = obj["delta"] as? String {
+        if let delta = obj["delta"] as? String, !delta.isEmpty {
           deltaText += delta
+          onDelta?(deltaText)
         }
       case "response.output_text.done":
         if let text = obj["text"] as? String, !text.isEmpty {
           fallbackText = text
+          if deltaText.isEmpty {
+            onDelta?(text)
+          }
         }
       case "response.completed":
         if let responseObj = obj["response"] as? [String: Any],
@@ -399,7 +446,9 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     if !final.isEmpty { return final }
 
     // 兜底：若返回的是非流式 JSON 对象
-    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+    let rawJoined = rawLines.joined(separator: "\n")
+    if let data = rawJoined.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
       let extracted = extractText(fromCompletedResponse: obj), !extracted.isEmpty
     {
       return extracted.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -469,7 +518,7 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
   private struct Request: Encodable {
     let model: String
     let messages: [Message]
-    let stream = false
+    let stream: Bool
     let thinking = Thinking()
     let temperature: Double
     let maxTokens: Int
@@ -479,6 +528,16 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
       case model, messages, stream, thinking, temperature, tools
       case maxTokens = "max_tokens"
     }
+  }
+
+  private struct StreamChunk: Decodable {
+    struct Choice: Decodable {
+      struct Delta: Decodable {
+        let content: String?
+      }
+      let delta: Delta?
+    }
+    let choices: [Choice]
   }
 
   private struct Response: Decodable {
@@ -496,30 +555,46 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
     let error: Detail?
   }
 
+  func warmUp(service: QuickAskService) {
+    let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return }
+    var request = URLRequest(url: Self.baseURL.appending(path: "models"), timeoutInterval: 10)
+    request.httpMethod = "HEAD"
+    request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+    Self.session.dataTask(with: request).resume()
+  }
+
   func validate(service: QuickAskService) async throws -> String {
     let result = try await complete(
       service: service,
       systemPrompt: "你是连接测试助手。",
       userText: "只回复 OK。",
-      useWebSearch: false)
+      useWebSearch: false,
+      onDelta: nil)
     guard !result.isEmpty else { throw VoxError("DeepSeek 没有返回测试结果") }
     let suffix = service.enableWebSearch ? "（已开启联网搜索）" : ""
     return "连接成功 · \(service.model)\(suffix)"
   }
 
-  func ask(service: QuickAskService, question: String) async throws -> String {
+  func ask(
+    service: QuickAskService,
+    question: String,
+    onDelta: (@Sendable (String) -> Void)?
+  ) async throws -> String {
     try await complete(
       service: service,
       systemPrompt: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
       userText: QuickAskPrompts.userPrompt(for: question),
-      useWebSearch: service.enableWebSearch)
+      useWebSearch: service.enableWebSearch,
+      onDelta: onDelta)
   }
 
   private func complete(
     service: QuickAskService,
     systemPrompt: String,
     userText: String,
-    useWebSearch: Bool
+    useWebSearch: Bool,
+    onDelta: (@Sendable (String) -> Void)?
   ) async throws -> String {
     let key = service.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty else { throw VoxError("请先在模型服务中保存 DeepSeek 联网问答 API Key") }
@@ -533,12 +608,16 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
         BuiltinTool(type: "deepseek_read_url", name: "deepseek_read_url"),
       ]
       : nil
+    let shouldStream = onDelta != nil
 
     var request = URLRequest(
       url: Self.baseURL.appending(path: "chat/completions"), timeoutInterval: 120)
     request.httpMethod = "POST"
     request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    if shouldStream {
+      request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+    }
     request.httpBody = try JSONEncoder().encode(
       Request(
         model: model,
@@ -546,11 +625,43 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
           Message(role: "system", content: systemPrompt),
           Message(role: "user", content: userText),
         ],
+        stream: shouldStream,
         temperature: 0.3,
         maxTokens: 4096,
         tools: tools))
 
     try Task.checkCancellation()
+    if shouldStream {
+      let (bytes, response) = try await Self.session.bytes(for: request)
+      try Task.checkCancellation()
+      guard let http = response as? HTTPURLResponse else {
+        throw VoxError("DeepSeek 返回了无效响应")
+      }
+      guard (200..<300).contains(http.statusCode) else {
+        var data = Data()
+        for try await byte in bytes { data.append(byte) }
+        throw Self.httpError(statusCode: http.statusCode, data: data)
+      }
+      var accumulated = ""
+      for try await line in bytes.lines {
+        try Task.checkCancellation()
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("data:") else { continue }
+        let payload = String(trimmed.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        if payload.isEmpty || payload == "[DONE]" { continue }
+        if let jsonData = payload.data(using: .utf8),
+          let chunk = try? JSONDecoder().decode(StreamChunk.self, from: jsonData),
+          let piece = chunk.choices.first?.delta?.content, !piece.isEmpty
+        {
+          accumulated += piece
+          onDelta?(accumulated)
+        }
+      }
+      let final = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !final.isEmpty else { throw VoxError("DeepSeek 没有返回回答内容") }
+      return final
+    }
+
     let (data, response) = try await Self.session.data(for: request)
     try Task.checkCancellation()
 
@@ -558,14 +669,7 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
       throw VoxError("DeepSeek 返回了无效响应")
     }
     guard (200..<300).contains(http.statusCode) else {
-      let detail = (try? JSONDecoder().decode(ErrorResponse.self, from: data).error?.message)
-      switch http.statusCode {
-      case 401, 403: throw VoxError("DeepSeek API Key 无效或没有调用权限（\(http.statusCode)）")
-      case 402: throw VoxError("DeepSeek 账户额度不足（402）")
-      case 429: throw VoxError("DeepSeek 请求过多，请稍后重试（429）")
-      default:
-        throw VoxError("DeepSeek 请求失败（\(http.statusCode)）" + (detail.map { "：\($0)" } ?? ""))
-      }
+      throw Self.httpError(statusCode: http.statusCode, data: data)
     }
 
     let decoded = try JSONDecoder().decode(Response.self, from: data)
@@ -574,5 +678,16 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
         in: .whitespacesAndNewlines), !result.isEmpty
     else { throw VoxError("DeepSeek 没有返回回答内容") }
     return result
+  }
+
+  private static func httpError(statusCode: Int, data: Data) -> VoxError {
+    let detail = (try? JSONDecoder().decode(ErrorResponse.self, from: data).error?.message)
+    switch statusCode {
+    case 401, 403: return VoxError("DeepSeek API Key 无效或没有调用权限（\(statusCode)）")
+    case 402: return VoxError("DeepSeek 账户额度不足（402）")
+    case 429: return VoxError("DeepSeek 请求过多，请稍后重试（429）")
+    default:
+      return VoxError("DeepSeek 请求失败（\(statusCode)）" + (detail.map { "：\($0)" } ?? ""))
+    }
   }
 }

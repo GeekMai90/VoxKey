@@ -60,12 +60,30 @@ public struct SpeechSegmentRecovery: LocalizedError, Sendable {
     return try completed.merged()
   }
 
-  func merged() throws -> String {
+  /// 拼接跨段识别文本；若相邻段首尾均为 ASCII 字母/数字，自动补一个空格避免英文单词或数字黏连。
+  public static func joinSegments(_ parts: [String]) -> String {
     var result = ""
+    for raw in parts {
+      guard !raw.isEmpty else { continue }
+      if let prev = result.last, let next = raw.first,
+        prev.isASCII && (prev.isLetter || prev.isNumber),
+        next.isASCII && (next.isLetter || next.isNumber)
+      {
+        result.append(" ")
+      }
+      result += raw
+    }
+    return result
+  }
+
+  func merged() throws -> String {
+    var texts: [String] = []
+    texts.reserveCapacity(parts.count)
     for part in parts {
       guard case .final(let text) = part else { throw self }
-      result += text
+      texts.append(text)
     }
+    let result = Self.joinSegments(texts)
     guard !result.isEmpty else { throw VoxError("未检测到语音，请重试", retryable: false) }
     return result
   }

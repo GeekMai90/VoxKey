@@ -197,11 +197,19 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       }
       let segments = SpeechAudio.splitAtSilence(
         fullAudio, sampleRate: sampleRate, maxSegmentBytes: maxBatchSegmentBytes)
-      logger.info("Batch ASR splitting \(fullAudio.count) bytes into \(segments.count) concurrent segments")
+      let maxConcurrentSegments = 3
+      logger.info(
+        "Batch ASR splitting \(fullAudio.count) bytes into \(segments.count) segments (max concurrency \(maxConcurrentSegments))"
+      )
       let orderedParts: [(Int, String)] = try await withThrowingTaskGroup(
         of: (Int, String).self
       ) { group in
-        for (index, segment) in segments.enumerated() {
+        var nextIndex = 0
+        func enqueueNext() {
+          guard nextIndex < segments.count else { return }
+          let index = nextIndex
+          let segment = segments[index]
+          nextIndex += 1
           group.addTask {
             do {
               var emptyIt = AsyncStream<Data> { $0.finish() }.makeAsyncIterator()
@@ -216,13 +224,20 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
             }
           }
         }
+        for _ in 0..<min(maxConcurrentSegments, segments.count) {
+          enqueueNext()
+        }
         var results: [(Int, String)] = []
+        results.reserveCapacity(segments.count)
         for try await item in group {
           results.append(item)
+          enqueueNext()
         }
         return results
       }
-      let merged = orderedParts.sorted { $0.0 < $1.0 }.map(\.1).filter { !$0.isEmpty }.joined()
+      let merged = SpeechSegmentRecovery.joinSegments(
+        orderedParts.sorted { $0.0 < $1.0 }.map(\.1)
+      )
       guard !merged.isEmpty else {
         throw VoxError("未检测到语音，请重试", retryable: false)
       }
@@ -281,7 +296,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         }
         lock.unlock()
         return SpeechPartialTranscript(
-          confirmed: confirmedParts.joined(),
+          confirmed: SpeechSegmentRecovery.joinSegments(confirmedParts),
           interim: interimText
         )
       }
@@ -372,7 +387,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         logger.info(
           "Rolling cloud ASR segment at \(sessionBytes / bytesPerSecond)s (reason: \(reason, privacy: .public), silence \(trailingSilenceBytes)B)"
         )
-        lastCutAtSilence = atSilenceFallback
+        lastCutAtSilence = atDefiniteGap || atSilenceFallback
         sealSegment()
         segmentIndex += 1
         current = launchSegmentStream(index: segmentIndex)
@@ -385,7 +400,8 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
     }
     sealSegment()
     var recovery = SpeechSegmentRecovery()
-    for (index, segment) in segments.enumerated() {
+    for index in segments.indices {
+      let segment = segments[index]
       try Task.checkCancellation()
       do {
         let text = try await withTaskCancellationHandler {
@@ -396,11 +412,16 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         }
         guard !text.isEmpty else { throw VoxError("未检测到语音", retryable: false) }
         recovery.parts.append(.final(text))
+        segments[index].pcm = Data()
       } catch {
         try Task.checkCancellation()
         guard segments.count > 1 else { throw error }
         if segment.pcm.isEmpty { continue }
         if let failure = error as? VoxError, !failure.retryable {
+          // 滚动切段后若最后一段不足 100ms（< 3_200B），复传必然失败；直接忽略以免拖垮前面已识别的长录音。
+          if index == segments.count - 1 && index > 0 && segment.pcm.count < 3_200 {
+            continue
+          }
           guard SpeechAudio.hasAudibleAudio(segment.pcm) else { continue }
           recovery.checkQuietTail = index == segments.count - 1 && index > 0
             && lastCutAtSilence && failure == .emptyTranscript && recovery.missingCount == 0
@@ -568,7 +589,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
         uploadBuffer.append(chunk)
 
         let needsPacing = pacedBatch || uploadBuffer.count > packetBytes * 4
-        while uploadBuffer.count > packetBytes {
+        while uploadBuffer.count >= packetBytes {
           try Task.checkCancellation()
           if let err = receiverFailure.error {
             throw err

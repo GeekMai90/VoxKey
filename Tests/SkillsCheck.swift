@@ -120,6 +120,63 @@ import Foundation
     )
     precondition(replaced == "我今天用了VoxKey 输入法和DeepSeek，VoxKey 很好用。")
 
+    // 8b. 验证词典防止链式二次替换与下划线/连字符 ASCII 词边界
+    let chainRules = [
+      ReplacementRule(from: "alpha", to: "beta", enabled: true),
+      ReplacementRule(from: "beta", to: "gamma", enabled: true),
+      ReplacementRule(from: "id", to: "ID", enabled: true),
+    ]
+    let chainReplaced = DictionaryStore.applyReplacements(
+      to: "alpha user_id my-id id",
+      entries: [],
+      rules: chainRules
+    )
+    precondition(chainReplaced == "beta user_id my-id ID")
+
+    // 8c. 验证英文触发词边界不误切单词，以及带“已复制”后缀的历史记录仍需要恢复
+    var triggerStore = ModeStoreModel()
+    var codeMode = DictationMode(name: "编程", triggerWords: ["code"])
+    codeMode.enabled = true
+    triggerStore.modes.append(codeMode)
+    precondition(triggerStore.matchTriggerWord(in: "codebase 排查") == nil)
+    let matchedTrigger = triggerStore.matchTriggerWord(in: "code 帮我排查")
+    precondition(matchedTrigger?.mode.id == codeMode.id && matchedTrigger?.stripped == "帮我排查")
+
+    var copiedHistory = HistoryEntry(action: .dictation, original: "测试", output: "测试")
+    copiedHistory.insertion = "未能确认（已复制）"
+    precondition(copiedHistory.needsRecovery == true && copiedHistory.status == "未能确认（已复制）")
+
+    // 8d. 验证词典按模式过滤、置顶/上下文/近期频次衰减与新词保护、旧数据兼容解码
+    let codingModeID = UUID()
+    let chatModeID = UUID()
+    let now = Date()
+    let oldDate = now.addingTimeInterval(-90 * 86_400)
+    let recentDate = now.addingTimeInterval(-1 * 86_400)
+    let scopedEntries = [
+      DictionaryEntry(word: "OldUnused", createdAt: oldDate, useCount: 0),
+      DictionaryEntry(word: "OldFrequent", createdAt: oldDate, useCount: 10, lastUsedAt: oldDate),
+      DictionaryEntry(word: "RecentFrequent", createdAt: oldDate, useCount: 6, lastUsedAt: recentDate),
+      DictionaryEntry(word: "FreshWord", createdAt: recentDate, useCount: 0),
+      DictionaryEntry(word: "PinnedWord", createdAt: oldDate, pinned: true, useCount: 0),
+      DictionaryEntry(word: "SwiftUI", createdAt: oldDate, modeIDs: [codingModeID], useCount: 3, lastUsedAt: recentDate),
+      DictionaryEntry(word: "ChatOnly", createdAt: recentDate, modeIDs: [chatModeID], useCount: 5, lastUsedAt: recentDate),
+    ]
+    let codingRanked = DictionaryStore.prioritizedEntries(
+      from: scopedEntries,
+      forMode: codingModeID,
+      matchingContext: ["正在编辑 OldUnused 文件"],
+      now: now
+    ).map(\.word)
+    precondition(!codingRanked.contains("ChatOnly"))
+    precondition(codingRanked.first == "PinnedWord")
+    precondition(codingRanked[1] == "OldUnused")
+    precondition(codingRanked.firstIndex(of: "RecentFrequent")! < codingRanked.firstIndex(of: "OldFrequent")!)
+    precondition(codingRanked.firstIndex(of: "FreshWord")! < codingRanked.firstIndex(of: "OldFrequent")!)
+
+    let legacyEntryJSON = #"{"word":"LegacyTerm"}"#.data(using: .utf8)!
+    let decodedLegacy = try! JSONDecoder().decode(DictionaryEntry.self, from: legacyEntryJSON)
+    precondition(decodedLegacy.word == "LegacyTerm" && !decodedLegacy.pinned && decodedLegacy.modeIDs.isEmpty && decodedLegacy.useCount == 0)
+
     // 9. 验证 OverviewStats 统计、跨天连续天数与断档最长连续天数
     let cal = Calendar.current
     let baseToday = cal.startOfDay(for: Date())

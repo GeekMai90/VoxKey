@@ -778,6 +778,8 @@ import SwiftUI
   private func handleTapDisabled() {
     pressedSingleModifiers.removeAll()
     chordedSingleModifiers.removeAll()
+    downSlots.removeAll()
+    activeFnComboSlots.removeAll()
     isFnPhysicallyDown = false
     if let tap = eventTap {
       CGEvent.tapEnable(tap: tap, enable: true)
@@ -818,6 +820,8 @@ import SwiftUI
     guard !IsSecureEventInputEnabled() else { return }
     pressedSingleModifiers.removeAll()
     chordedSingleModifiers.removeAll()
+    downSlots.removeAll()
+    activeFnComboSlots.removeAll()
     isFnPhysicallyDown = false
 
     CGEvent.tapEnable(tap: tap, enable: true)
@@ -1111,12 +1115,13 @@ import SwiftUI
       guard pressedSingleModifiers.insert(changedMod).inserted else { return }
       chordedSingleModifiers.remove(changedMod)
 
-      if changedMod == .fn && !wasFnDown && !fnComboBindings.isEmpty {
-        // 同时绑定了单键 Fn 与 Fn+组合键时，等待 160ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
+      if changedMod == .fn && !wasFnDown && !fnComboBindings.isEmpty && Voice.shared.active == nil {
+        // 同时绑定了单键 Fn 与 Fn+组合键时，提前预热音频并等待 110ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
+        Capture.warmUp()
         cancelPendingSoloFn()
         pendingSoloFnSlot = slot
         pendingSoloFnTask = Task { @MainActor [weak self] in
-          try? await Task.sleep(for: .milliseconds(160))
+          try? await Task.sleep(for: .milliseconds(110))
           guard let self, !Task.isCancelled, self.pendingSoloFnSlot == slot else { return }
           self.pendingSoloFnSlot = nil
           self.pendingSoloFnTask = nil

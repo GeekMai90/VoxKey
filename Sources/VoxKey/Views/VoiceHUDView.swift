@@ -29,7 +29,7 @@ struct VoiceHUD: View {
   }
 
   private var isExpanded: Bool {
-    voice.active == nil && voice.hudExpanded
+    (voice.active == nil || voice.isAskStreaming) && voice.hudExpanded
   }
 
   private var isLivePreviewExpanded: Bool {
@@ -99,6 +99,27 @@ struct VoiceHUD: View {
         .background(Color.black.opacity(0.88), in: Capsule())
         .overlay(Capsule().strokeBorder(Color.orange.opacity(0.45), lineWidth: 0.75))
         .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      } else if !isExpanded, voice.active != nil, voice.canUseOriginalDuringPolish {
+        Button {
+          voice.useOriginalNow()
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: "doc.text")
+              .font(.system(size: 10, weight: .semibold))
+            Text("立即使用原文")
+              .font(.system(size: 11, weight: .semibold))
+              .lineLimit(1)
+          }
+          .foregroundStyle(.white.opacity(0.95))
+          .padding(.horizontal, 11)
+          .padding(.vertical, 5)
+          .background(Color.black.opacity(0.88), in: Capsule())
+          .overlay(Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: 0.75))
+          .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .help("取消当前 AI 润色，直接上屏转写原文")
         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
       } else if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
         HStack(spacing: 5) {
@@ -354,62 +375,87 @@ struct VoiceHUD: View {
             Image(systemName: "sparkles")
               .font(.system(size: 11, weight: .semibold))
               .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
-            Text("回答")
+            Text(voice.isAskStreaming ? "正在生成…" : "回答")
               .font(.system(size: 11.5, weight: .medium))
               .foregroundStyle(Color.white.opacity(0.56))
             Spacer(minLength: 0)
 
-            Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(voice.result, forType: .string)
-              copyResetTask?.cancel()
-              withAnimation(.easeOut(duration: 0.18)) {
-                askCopied = true
-              }
-              copyResetTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                  askCopied = false
-                }
-              }
-            } label: {
-              HStack(spacing: 4) {
-                Image(systemName: askCopied ? "checkmark" : "doc.on.doc")
-                  .font(.system(size: 11.5, weight: .semibold))
-                if askCopied {
-                  Text("已复制")
+            if voice.isAskStreaming {
+              Button {
+                voice.stopAskGeneration()
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: "stop.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                  Text("停止")
                     .font(.system(size: 11, weight: .medium))
                 }
+                .foregroundStyle(Color.white.opacity(0.92))
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(Color.red.opacity(0.24), in: Capsule())
+                .overlay(
+                  Capsule()
+                    .strokeBorder(Color.red.opacity(0.45), lineWidth: 0.75)
+                )
+                .contentShape(Capsule())
               }
-              .foregroundStyle(
-                askCopied
-                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
-                  : Color.white.opacity(copyHover ? 0.96 : 0.72)
-              )
-              .frame(minWidth: 26, minHeight: 26)
-              .padding(.horizontal, askCopied ? 10 : 0)
-              .background(
-                askCopied
-                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
-                  : Color.white.opacity(copyHover ? 0.16 : 0.08),
-                in: Capsule()
-              )
-              .overlay(
-                Capsule()
-                  .strokeBorder(
-                    askCopied
-                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
-                      : Color.white.opacity(0.10),
-                    lineWidth: 0.75
-                  )
-              )
-              .contentShape(Capsule())
+              .buttonStyle(.plain)
+              .help("停止生成并保留当前内容")
+              .accessibilityLabel("停止生成")
+            } else {
+              Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(voice.result, forType: .string)
+                copyResetTask?.cancel()
+                withAnimation(.easeOut(duration: 0.18)) {
+                  askCopied = true
+                }
+                copyResetTask = Task { @MainActor in
+                  try? await Task.sleep(for: .milliseconds(1500))
+                  guard !Task.isCancelled else { return }
+                  withAnimation(.easeOut(duration: 0.2)) {
+                    askCopied = false
+                  }
+                }
+              } label: {
+                HStack(spacing: 4) {
+                  Image(systemName: askCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 11.5, weight: .semibold))
+                  if askCopied {
+                    Text("已复制")
+                      .font(.system(size: 11, weight: .medium))
+                  }
+                }
+                .foregroundStyle(
+                  askCopied
+                    ? Color(red: 0.36, green: 0.88, blue: 0.56)
+                    : Color.white.opacity(copyHover ? 0.96 : 0.72)
+                )
+                .frame(minWidth: 26, minHeight: 26)
+                .padding(.horizontal, askCopied ? 10 : 0)
+                .background(
+                  askCopied
+                    ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+                    : Color.white.opacity(copyHover ? 0.16 : 0.08),
+                  in: Capsule()
+                )
+                .overlay(
+                  Capsule()
+                    .strokeBorder(
+                      askCopied
+                        ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+                        : Color.white.opacity(0.10),
+                      lineWidth: 0.75
+                    )
+                )
+                .contentShape(Capsule())
+              }
+              .buttonStyle(.plain)
+              .onHover { copyHover = $0 }
+              .help("复制回答")
+              .accessibilityLabel("复制回答")
             }
-            .buttonStyle(.plain)
-            .onHover { copyHover = $0 }
-            .help("复制回答")
-            .accessibilityLabel("复制回答")
 
             if voice.original.isEmpty {
               askCloseButton
@@ -742,13 +788,14 @@ struct VoiceHUD: View {
   private var modeIndicatorButton: some View {
     switch voice.active {
     case .dictation:
-      let modes = ModeStoreModel.load().modes
-      let current = voice.activeMode ?? modes.first
+      let current = voice.activeMode
       let symbol = current?.symbol ?? "waveform"
       let modeName = (current?.name.isEmpty == false ? current?.name : nil) ?? "默认模式"
 
       Button {
-        presentModeMenu(modes: modes, currentID: current?.id)
+        let modes = ModeStoreModel.load().modes
+        let activeID = current?.id ?? modes.first?.id
+        presentModeMenu(modes: modes, currentID: activeID)
       } label: {
         modeBadge(symbol: symbol)
       }
