@@ -81,8 +81,15 @@ import SwiftUI
   }
 }
 
+final class VoxKeyAppDelegate: NSObject, NSApplicationDelegate {
+  func applicationWillFinishLaunching(_ notification: Notification) {
+    AppDockIcon.applyStored()
+  }
+}
+
 @main
 struct VoxKeyApp: App {
+  @NSApplicationDelegateAdaptor(VoxKeyAppDelegate.self) private var appDelegate
   @Environment(\.openWindow) var openWindow
   @State private var selection: SettingsSection? = .overview
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue

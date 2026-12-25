@@ -1,5 +1,6 @@
 import AVFoundation
 import AppKit
+import Carbon
 import ServiceManagement
 import SwiftUI
 
@@ -17,11 +18,13 @@ struct SettingsView: View {
   @AppStorage(SoundFeedback.stopVolumeKey) private var stopSoundVolume =
     SoundFeedback.defaultVolume
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
+  @AppStorage(AppDockIcon.storageKey) private var showDockIcon = AppDockIcon.defaultValue
   @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
   @State private var launchAtLoginError: String?
   @State private var showingStartVolume = false
   @State private var showingStopVolume = false
   @State private var showingFailureLog = false
+  @State private var showingDiagnostics = false
 
   private func speakerSymbol(for volume: Double) -> String {
     if volume <= 0.01 { return "speaker.slash.fill" }
@@ -159,6 +162,23 @@ struct SettingsView: View {
           Divider().padding(.leading, 16)
           SettingsRow {
             HStack(spacing: 5) {
+              Text("Dock栏图标显示")
+              InfoPopoverButton(
+                "关闭后将隐藏程序坞中的 VoxKey 图标，仅保留顶部菜单栏图标。",
+                title: "Dock栏图标显示"
+              )
+            }
+          } control: {
+            Toggle("", isOn: $showDockIcon)
+              .labelsHidden()
+              .toggleStyle(.switch)
+              .onChange(of: showDockIcon) { _, newValue in
+                AppDockIcon.apply(visible: newValue)
+              }
+          }
+          Divider().padding(.leading, 16)
+          SettingsRow {
+            HStack(spacing: 5) {
               Text("胶囊位置")
               InfoPopoverButton(
                 "拖动胶囊后，每台显示器会分别记住位置。重置后，所有显示器上的胶囊都会回到底部居中。",
@@ -278,15 +298,20 @@ struct SettingsView: View {
           HStack(spacing: 5) {
             Text("故障日志")
             InfoPopoverButton(
-              "记录语音转写或文本润色失败时的诊断信息。",
+              "记录语音转写或文本润色失败时的诊断信息，支持一键生成脱敏环境诊断报告。",
               title: "故障日志"
             )
           }
         } content: {
           SettingsRow("诊断信息") {
-            Button("查看错误日志") { showingFailureLog = true }
+            HStack(spacing: 8) {
+              Button("一键诊断") { showingDiagnostics = true }
+              Button("查看错误日志") { showingFailureLog = true }
+            }
           }
         }
+
+        AboutSettingsCard()
       }
       .padding(.horizontal, PageLayout.horizontalPadding)
       .padding(.top, 20)
@@ -303,6 +328,7 @@ struct SettingsView: View {
       refreshLaunchAtLogin()
     }
     .sheet(isPresented: $showingFailureLog) { FailureLogView() }
+    .sheet(isPresented: $showingDiagnostics) { DiagnosticsSheetView() }
   }
 }
 
@@ -485,6 +511,147 @@ struct SoftwareUpdateCard: View {
   }
 }
 
+
+private struct AboutSettingsCard: View {
+  private static let repositoryURL = URL(string: "https://github.com/\(Updater.repo)")!
+
+  var body: some View {
+    SettingsCard("关于") {
+      SettingsRow("作者") {
+        Text("麦先生")
+          .font(.system(size: 13))
+          .foregroundStyle(.secondary)
+      }
+      Divider().padding(.leading, 16)
+      SettingsRow("GitHub") {
+        Link(destination: Self.repositoryURL) {
+          HStack(spacing: 4) {
+            Text("github.com/\(Updater.repo)")
+              .font(.system(size: 13))
+            Image(systemName: "arrow.up.right")
+              .font(.system(size: 10, weight: .semibold))
+          }
+        }
+      }
+    }
+  }
+}
+
+private struct DiagnosticsSheetView: View {
+  @Environment(\.dismiss) private var dismiss
+  @State private var report = Self.buildReport()
+  @State private var copied = false
+
+  private static func buildReport() -> String {
+    let micStatus: String = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: "已授权"
+    case .denied: "已拒绝"
+    case .restricted: "受限"
+    case .notDetermined: "未请求"
+    @unknown default: "未知"
+    }
+    let axStatus = AXIsProcessTrusted() ? "已授权" : "未授权"
+    let secureInput = IsSecureEventInputEnabled() ? "开启（系统会拦截全局键鼠事件）" : "未开启"
+
+    let audio = AudioDeviceManager.shared
+    let activeMic =
+      audio.selectedUID.isEmpty
+      ? audio.defaultOptionTitle
+      : (audio.devices.first { $0.uid == audio.selectedUID }?.name
+        ?? audio.disconnectedSelection.map { "\($0.name)（未连接）" }
+        ?? "未知设备")
+
+    let hotKeys = HotKeys.shared
+    let primaryKey = hotKeys.key(for: .primaryDictation) ?? "未设置"
+    let primaryMode = hotKeys.mode(for: .primaryDictation).title
+
+    let aiSummary: String
+    if let settings = try? AIServiceStore.load() {
+      let speech = settings.activeSpeechService?.name ?? "未配置"
+      let text = settings.activeTextService?.name ?? "未配置"
+      let ask = settings.activeQuickAskService?.displayTitle ?? "未配置"
+      aiSummary = "语音转写：\(speech) | 文本润色：\(text) | 快速问答：\(ask)"
+    } else {
+      aiSummary = "读取服务配置失败"
+    }
+
+    let entries = HistoryStore.shared.entries
+    let pendingRecovery = entries.filter(\.needsRecovery).count
+    let recordingsSize = Self.recordingsDirectorySizeString()
+    let dictCount = DictionaryStore.shared.entries.count
+    let pinnedCount = DictionaryStore.shared.entries.filter(\.pinned).count
+    let rulesCount = DictionaryStore.shared.replacementRules.filter(\.enabled).count
+
+    return """
+      VoxKey 环境诊断报告（已排除密钥、转写正文与录音内容）
+      ==================================================
+      应用版本：\(AppUpdater.shared.displayVersion)
+      系统版本：\(ProcessInfo.processInfo.operatingSystemVersionString)
+      Dock 图标：\(AppDockIcon.isVisible() ? "显示" : "隐藏")
+
+      [权限与输入安全]
+      - 麦克风权限：\(micStatus)
+      - 辅助功能权限：\(axStatus)
+      - 安全键盘输入：\(secureInput)
+
+      [音频与快捷键]
+      - 当前麦克风：\(activeMic)（可用输入设备 \(audio.devices.count) 台）
+      - 主听写快捷键：\(primaryKey)（\(primaryMode)）
+      - 窗口上下文增强：\(ContextCapture.isEnabled ? "开启" : "关闭")
+      - 录音时系统音频：\(SystemMuter.mode.title)
+
+      [模型服务（仅名称，不含密钥）]
+      - \(aiSummary)
+
+      [本地数据与词典]
+      - 历史记录：\(entries.count) 条（待恢复 \(pendingRecovery) 条）
+      - 录音目录占用：\(recordingsSize)
+      - 词典词条：\(dictCount) 条（置顶 \(pinnedCount) 条），启用替换规则 \(rulesCount) 条
+      """
+  }
+
+  private static func recordingsDirectorySizeString() -> String {
+    let dir = URL.applicationSupportDirectory.appending(path: "VoxKey/Recordings")
+    guard
+      let files = try? FileManager.default.contentsOfDirectory(
+        at: dir, includingPropertiesForKeys: [.fileSizeKey], options: [.skipsHiddenFiles])
+    else { return "0 MB" }
+    let totalBytes = files.reduce(Int64(0)) { sum, url in
+      let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+      return sum + Int64(size)
+    }
+    return ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 12) {
+      HStack {
+        Text("一键诊断").font(.title2)
+        Spacer()
+        Text("仅本地检测，不含密钥与正文")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      TextEditor(text: .constant(report))
+        .font(.system(.body, design: .monospaced))
+        .frame(minWidth: 620, minHeight: 360)
+      HStack {
+        Button("刷新") {
+          report = Self.buildReport()
+          copied = false
+        }
+        Button(copied ? "已复制" : "复制诊断报告") {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(report, forType: .string)
+          copied = true
+        }
+        Spacer()
+        Button("关闭") { dismiss() }
+      }
+    }
+    .padding(20)
+  }
+}
 
 private struct FailureLogView: View {
   @Environment(\.dismiss) private var dismiss

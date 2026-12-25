@@ -46,6 +46,40 @@ enum AppAppearance: String, CaseIterable, Identifiable, Sendable {
   }
 }
 
+enum AppDockIcon {
+  static let storageKey = "app.showDockIcon"
+  static let defaultValue = true
+
+  static func isVisible(store: UserDefaults = .standard) -> Bool {
+    if store.object(forKey: storageKey) == nil {
+      return defaultValue
+    }
+    return store.bool(forKey: storageKey)
+  }
+
+  @MainActor
+  static func apply(visible: Bool, preserveKeyWindow: Bool = true) {
+    guard let app = NSApp else { return }
+    let targetPolicy: NSApplication.ActivationPolicy = visible ? .regular : .accessory
+    guard app.activationPolicy() != targetPolicy else { return }
+
+    let keyWindow = preserveKeyWindow ? app.keyWindow : nil
+    app.setActivationPolicy(targetPolicy)
+
+    if let keyWindow {
+      Task { @MainActor in
+        app.activate()
+        keyWindow.makeKeyAndOrderFront(nil)
+      }
+    }
+  }
+
+  @MainActor
+  static func applyStored(store: UserDefaults = .standard) {
+    apply(visible: isVisible(store: store), preserveKeyWindow: false)
+  }
+}
+
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"
   case modes = "模式"
