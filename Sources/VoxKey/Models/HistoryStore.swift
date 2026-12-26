@@ -387,8 +387,14 @@ extension HistoryStore {
           $0.retryTime = $0.speechTime
         }
       case .text(let service, let skill, let prompt):
+        let protectedTerms =
+          entry.action == .dictation ? DictionaryStore.shared.prioritizedWords() : []
         let result = try await entry.action.process(
-          entry.original, promptText: prompt, service: service)
+          entry.original,
+          promptText: prompt,
+          service: service,
+          protectedTerms: protectedTerms
+        )
         let formattedOutput =
           entry.action == .dictation
           ? CJKSpacing.apply(DictionaryStore.shared.applyReplacements(to: result)) : result

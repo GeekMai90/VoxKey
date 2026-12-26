@@ -88,6 +88,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
   var promptID: UUID?
   var prompt = VoiceAction.standard
   var shortDictationThreshold = ShortDictation.defaultThreshold
+  var smartPolishSkipEnabled = false
+  var polishGuardEnabled = true
 
   // 排版与高级
   var cjkSpacingEnabled = true
@@ -104,6 +106,7 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     case speechServiceID, speechLanguage, livePreviewEnabled
     case speechMode  // 兼容旧版 modes.v1
     case llmPolishEnabled, textServiceID, promptID, prompt, shortDictationThreshold
+    case smartPolishSkipEnabled, polishGuardEnabled
     case cjkSpacingEnabled, trimTrailingPeriod, autoSend
   }
 
@@ -126,6 +129,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     promptID: UUID? = nil,
     prompt: String = VoiceAction.standard,
     shortDictationThreshold: Int = ShortDictation.defaultThreshold,
+    smartPolishSkipEnabled: Bool = false,
+    polishGuardEnabled: Bool = true,
     cjkSpacingEnabled: Bool = true,
     trimTrailingPeriod: Bool = true,
     autoSend: AutoSendAction = .none
@@ -148,6 +153,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     self.promptID = promptID
     self.prompt = prompt
     self.shortDictationThreshold = shortDictationThreshold
+    self.smartPolishSkipEnabled = smartPolishSkipEnabled
+    self.polishGuardEnabled = polishGuardEnabled
     self.cjkSpacingEnabled = cjkSpacingEnabled
     self.trimTrailingPeriod = trimTrailingPeriod
     self.autoSend = autoSend
@@ -184,6 +191,10 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     shortDictationThreshold =
       try c.decodeIfPresent(Int.self, forKey: .shortDictationThreshold)
       ?? ShortDictation.defaultThreshold
+    smartPolishSkipEnabled =
+      try c.decodeIfPresent(Bool.self, forKey: .smartPolishSkipEnabled)
+      ?? (isDefault && shortDictationThreshold > 0)
+    polishGuardEnabled = try c.decodeIfPresent(Bool.self, forKey: .polishGuardEnabled) ?? true
     cjkSpacingEnabled = try c.decodeIfPresent(Bool.self, forKey: .cjkSpacingEnabled) ?? true
     trimTrailingPeriod = try c.decodeIfPresent(Bool.self, forKey: .trimTrailingPeriod) ?? true
     autoSend = try c.decodeIfPresent(AutoSendAction.self, forKey: .autoSend) ?? .none
@@ -209,6 +220,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     try c.encodeIfPresent(promptID, forKey: .promptID)
     try c.encode(prompt, forKey: .prompt)
     try c.encode(shortDictationThreshold, forKey: .shortDictationThreshold)
+    try c.encode(smartPolishSkipEnabled, forKey: .smartPolishSkipEnabled)
+    try c.encode(polishGuardEnabled, forKey: .polishGuardEnabled)
     try c.encode(cjkSpacingEnabled, forKey: .cjkSpacingEnabled)
     try c.encode(trimTrailingPeriod, forKey: .trimTrailingPeriod)
     try c.encode(autoSend, forKey: .autoSend)
@@ -241,6 +254,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
     prompt: String = VoiceAction.standard,
     llmPolishEnabled: Bool = true,
     shortDictationThreshold: Int = ShortDictation.defaultThreshold,
+    smartPolishSkipEnabled: Bool? = nil,
+    polishGuardEnabled: Bool = true,
     cjkSpacingEnabled: Bool = true,
     trimTrailingPeriod: Bool = true
   ) -> DictationMode {
@@ -252,6 +267,8 @@ struct DictationMode: Codable, Equatable, Identifiable, Sendable {
       llmPolishEnabled: llmPolishEnabled,
       prompt: prompt,
       shortDictationThreshold: shortDictationThreshold,
+      smartPolishSkipEnabled: smartPolishSkipEnabled ?? (shortDictationThreshold > 0),
+      polishGuardEnabled: polishGuardEnabled,
       cjkSpacingEnabled: cjkSpacingEnabled,
       trimTrailingPeriod: trimTrailingPeriod
     )
@@ -645,6 +662,7 @@ struct ModeStoreModel: Codable, Equatable, Sendable {
           llmPolishEnabled: globalPolish,
           prompt: oldPrompts[app] ?? VoiceAction.standard,
           shortDictationThreshold: threshold,
+          smartPolishSkipEnabled: app == "com.tencent.xinWeChat" && threshold > 0,
           cjkSpacingEnabled: cjkSpacing,
           trimTrailingPeriod: trimPeriod
         )

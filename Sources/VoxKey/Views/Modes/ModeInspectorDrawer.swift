@@ -459,6 +459,36 @@ struct ModeInspectorDrawer: View {
                 .fixedSize()
               }
               Divider().padding(.leading, 14)
+              inspectorRow {
+                HStack(spacing: 5) {
+                  Text("智能跳过润色")
+                  InfoPopoverButton(
+                    "开启后，对无口头禅、无改口、无口吃重复和无排版指令的较短干净语句（32 字以内）直接跳过大模型润色，更快上屏并节省额度。邮件、汇报等结构化改写模式建议关闭。",
+                    title: "智能跳过润色"
+                  )
+                }
+              } control: {
+                Toggle("", isOn: $mode.smartPolishSkipEnabled)
+                  .labelsHidden()
+                  .toggleStyle(.switch)
+                  .controlSize(.small)
+              }
+              Divider().padding(.leading, 14)
+              inspectorRow {
+                HStack(spacing: 5) {
+                  Text("防篡改保护")
+                  InfoPopoverButton(
+                    "自动核对润色前后的数字、金额、百分比、版本号、网址、邮箱、否定词与词典专名；若模型改错关键信息，将自动回退转写原文。翻译或大幅摘要类自定义提示词可按需关闭。",
+                    title: "防篡改保护"
+                  )
+                }
+              } control: {
+                Toggle("", isOn: $mode.polishGuardEnabled)
+                  .labelsHidden()
+                  .toggleStyle(.switch)
+                  .controlSize(.small)
+              }
+              Divider().padding(.leading, 14)
               inspectorRow("提示词") {
                 let currentPrompt =
                   mode.resolvedPrompt(in: promptLibrary) ?? promptLibrary.defaultPrompt

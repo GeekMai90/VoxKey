@@ -1,4 +1,8 @@
 import Foundation
+import OSLog
+
+private let textActionLogger = Logger(
+  subsystem: "com.geekmai.VoxKey", category: "voice-performance")
 
 enum DictationPolish {
   static let enabledKey = "dictation.llmPolishEnabled"
@@ -16,14 +20,26 @@ enum ShortDictation {
   static let defaultThreshold = 5
   static let range = 0...50
 
+  static func evaluateSkip(
+    _ action: VoiceAction,
+    text: String,
+    threshold: Int,
+    smartSkipEnabled: Bool
+  ) -> SmartPolishDecision {
+    guard action == .dictation else {
+      return SmartPolishDecision(shouldSkip: false, reason: .smartSkipDisabled)
+    }
+    return DictationPolishAdvisor.evaluate(
+      text: text,
+      shortThreshold: threshold,
+      smartSkipEnabled: smartSkipEnabled
+    )
+  }
+
   static func shouldSkip(
     _ action: VoiceAction, text: String, threshold: Int
   ) -> Bool {
-    guard action == .dictation else { return false }
-    guard threshold > 0 else { return false }
-    // 排除识别服务自动添加的标点和空格，仅计数，不改动上屏原文。
-    return text.lazy.filter { !$0.isWhitespace && !$0.isPunctuation }
-      .prefix(threshold).count < threshold
+    evaluateSkip(action, text: text, threshold: threshold, smartSkipEnabled: false).shouldSkip
   }
 
   static func shouldSkip(_ action: VoiceAction, text: String, store: UserDefaults = .standard)
@@ -75,7 +91,9 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
     promptText: String?,
     service: TextModelService,
     promptItem: PromptItem? = nil,
-    promptContext: PromptContextSnapshot? = nil
+    promptContext: PromptContextSnapshot? = nil,
+    protectedTerms: [String] = [],
+    polishGuardEnabled: Bool = true
   ) async throws -> String {
     let systemPrompt: String
     let userText: String
@@ -171,7 +189,17 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
       if transformsExternal {
         return extracted.isEmpty ? text : extracted
       }
-      return DictationGuard.sanitize(polished: extracted, original: text)
+      let evaluation = DictationGuard.evaluate(
+        polished: extracted,
+        original: text,
+        protectedTerms: protectedTerms,
+        enableIntegrityGuard: polishGuardEnabled
+      )
+      if let violation = evaluation.violation {
+        textActionLogger.notice(
+          "DictationGuard fallback triggered: reason=\(violation.rawValue, privacy: .public)")
+      }
+      return evaluation.text
     }
     return raw
   }

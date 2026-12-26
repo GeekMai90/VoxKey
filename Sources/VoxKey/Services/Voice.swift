@@ -909,11 +909,20 @@ struct HUDNotice: Equatable {
           throw VoxError("请先选中需要改写的文本，再使用此模式", retryable: false)
         }
         let llmPolishDisabled = action == .dictation && resolvedPromptItem == nil
-        let skipShort =
-          action == .dictation && !llmPolishDisabled
-          && !(resolvedPromptItem?.transformsExternalText ?? false)
-          && ShortDictation.shouldSkip(
-            action, text: workingOriginal, threshold: resolvedMode.shortDictationThreshold)
+        let skipDecision: SmartPolishDecision =
+          if action == .dictation && !llmPolishDisabled
+            && !(resolvedPromptItem?.transformsExternalText ?? false)
+          {
+            ShortDictation.evaluateSkip(
+              action,
+              text: workingOriginal,
+              threshold: resolvedMode.shortDictationThreshold,
+              smartSkipEnabled: resolvedMode.smartPolishSkipEnabled
+            )
+          } else {
+            SmartPolishDecision(shouldSkip: false, reason: .smartSkipDisabled)
+          }
+        let skipShort = skipDecision.shouldSkip
         let shouldPolish = action == .dictation && !llmPolishDisabled && !skipShort && !useOriginal
         let modeDisplayName = resolvedMode.name.isEmpty ? "默认模式" : resolvedMode.name
 
@@ -928,7 +937,9 @@ struct HUDNotice: Equatable {
         if llmPolishDisabled {
           performanceLogger.info("Mode LLM polish disabled (\(modeDisplayName, privacy: .public)): outputting ASR transcript directly")
         } else if skipShort {
-          performanceLogger.info("Short dictation: skipped polishing in mode \(modeDisplayName, privacy: .public)")
+          performanceLogger.info(
+            "Skipped polishing (\(skipDecision.reason.rawValue, privacy: .public)) in mode \(modeDisplayName, privacy: .public)"
+          )
         }
         if action == .dictation && !shouldPolish {
           rawOutputText = workingOriginal
@@ -1070,6 +1081,8 @@ struct HUDNotice: Equatable {
           let promptText = action == .dictation ? resolvedPromptItem?.trimmedContent : nil
           let promptItemArg = action == .dictation ? resolvedPromptItem : nil
           let promptContextArg = action == .dictation ? promptContext : nil
+          let protectedTermsArg = action == .dictation ? promptContext.vocabulary : []
+          let polishGuardEnabledArg = action == .dictation ? resolvedMode.polishGuardEnabled : true
           let currentOriginal = workingOriginal
           let currentPolishTask = Task<String, Error> {
             try await action.process(
@@ -1077,7 +1090,9 @@ struct HUDNotice: Equatable {
               promptText: promptText,
               service: textService,
               promptItem: promptItemArg,
-              promptContext: promptContextArg
+              promptContext: promptContextArg,
+              protectedTerms: protectedTermsArg,
+              polishGuardEnabled: polishGuardEnabledArg
             )
           }
           polishTask = currentPolishTask

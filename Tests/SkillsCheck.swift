@@ -76,6 +76,32 @@ import Foundation
         polished: "帮我看一下为什么这个接口老是报 500 错误？",
         original: "那个帮我看一下为什么这个接口老是报 500 错误啊")
         == "帮我看一下为什么这个接口老是报 500 错误？")
+    precondition(
+      DictationGuard.sanitize(
+        polished: "这个项目预算 600 元。",
+        original: "这个项目预算 5000 元")
+        == "这个项目预算 5000 元")
+    precondition(
+      ShortDictation.evaluateSkip(
+        .dictation, text: "收到，我马上处理。", threshold: 5, smartSkipEnabled: true
+      ).shouldSkip == true)
+    precondition(
+      ShortDictation.evaluateSkip(
+        .dictation, text: "那个，帮我看一下接口报错", threshold: 5, smartSkipEnabled: true
+      ).shouldSkip == false)
+    // 验证旧版 DictationMode JSON 缺省 smartPolishSkipEnabled / polishGuardEnabled 时无损向后兼容
+    let legacyDefaultModeJSON =
+      #"{"name":"默认模式","isDefault":true,"shortDictationThreshold":5}"#.data(using: .utf8)!
+    let decodedDefaultMode = try! JSONDecoder().decode(DictationMode.self, from: legacyDefaultModeJSON)
+    precondition(decodedDefaultMode.smartPolishSkipEnabled == true && decodedDefaultMode.polishGuardEnabled == true)
+    let legacyZeroThresholdJSON =
+      #"{"name":"默认模式","isDefault":true,"shortDictationThreshold":0}"#.data(using: .utf8)!
+    let decodedZeroMode = try! JSONDecoder().decode(DictationMode.self, from: legacyZeroThresholdJSON)
+    precondition(decodedZeroMode.smartPolishSkipEnabled == false && decodedZeroMode.polishGuardEnabled == true)
+    let legacyCustomModeJSON =
+      #"{"name":"商务邮件","isDefault":false,"shortDictationThreshold":5}"#.data(using: .utf8)!
+    let decodedCustomMode = try! JSONDecoder().decode(DictationMode.self, from: legacyCustomModeJSON)
+    precondition(decodedCustomMode.smartPolishSkipEnabled == false && decodedCustomMode.polishGuardEnabled == true)
 
     // 6. 验证 PromptVariable 占位符解析、标签替换与 XML 隔离装盒
     let sampleTemplate = "请整理 {{transcript}}，参考 {{screen_context}} 与 {{vocabulary}}。"
