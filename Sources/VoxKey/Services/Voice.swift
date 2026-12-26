@@ -67,11 +67,32 @@ struct HUDNotice: Equatable {
   private(set) var slowProcessing = false
   private(set) var canUseOriginalDuringPolish = false
   var isAskStreaming = false
+  var askTurns: [QuickAskTurn] = []
+  var isAskPinned = false
+  var isAskFollowUpRecording = false
+  var isAskFollowUpTranscribing = false
+  /// 当前是否正在进行主流程或快速问答追问的录音/转写，供 HotKeys 协调按键起停。
+  var isCapturingOrProcessing: Bool {
+    active != nil || isAskFollowUpRecording || isAskFollowUpTranscribing
+  }
+  var askFollowUpDraft = ""
+  var askActiveModelLabel = ""
+  var askInsertFeedback: (turnID: UUID, message: String, inserted: Bool)?
   private var recoveringSpeech = false
   private var delayTask: Task<Void, Never>?
   private var polishSlowTask: Task<Void, Never>?
   private var polishTask: Task<String, Error>?
   private var askTask: Task<String, Error>?
+  private var askFollowUpTask: Task<Void, Never>?
+  private var askFollowUpCapture: Capture?
+  private var askFollowUpTailTask: Task<Void, Never>?
+  private var askFollowUpMuteTask: Task<Void, Never>?
+  private var askFollowUpLimitTask: Task<Void, Never>?
+  private var askFollowUpHeld = false
+  private var askFollowUpGeneration = UUID()
+  private var askFollowUpLastAudibleProvider: (@Sendable () -> ContinuousClock.Instant?)?
+  private var askInsertFeedbackTask: Task<Void, Never>?
+  private var lastExternalApp: NSRunningApplication?
   private var usedOriginalEarly = false
   private var askStoppedByUser = false
   var processingLabel: String {
@@ -148,7 +169,25 @@ struct HUDNotice: Equatable {
   private var generation = UUID()
   private var demoMode = false
   private var historyID = UUID()
-  private init() {}
+  private init() {
+    if let front = NSWorkspace.shared.frontmostApplication,
+      front.processIdentifier != getpid()
+    {
+      lastExternalApp = front
+    }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didActivateApplicationNotification,
+      object: nil,
+      queue: .main
+    ) { notification in
+      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+      MainActor.assumeIsolated {
+        if let app, app.processIdentifier != getpid() {
+          Voice.shared.lastExternalApp = app
+        }
+      }
+    }
+  }
 
   func demo() {
     guard active == nil else { return }
@@ -171,6 +210,25 @@ struct HUDNotice: Equatable {
   }
   func trigger(_ action: VoiceAction, held: Bool = false, forcedModeID: UUID? = nil) {
     let triggeredAt = CACurrentMediaTime()
+    if isAskFollowUpRecording {
+      if (action == .ask || (action == .dictation && forcedModeID == nil)) && !askFollowUpHeld {
+        stopAskFollowUpVoice()
+      } else {
+        NSSound.beep()
+      }
+      return
+    }
+    if isAskFollowUpTranscribing {
+      NSSound.beep()
+      return
+    }
+    // 快速问答浮窗已展示结果时，同时支持快速问答快捷键（如 Fn+空格）与主听写键（如单按 Fn）直接开始语音追问。
+    if active == nil && isAskResult && !askTurns.isEmpty && !isAskStreaming
+      && (action == .ask || (action == .dictation && forcedModeID == nil))
+    {
+      startAskFollowUpVoice(held: held)
+      return
+    }
     if let active {
       if active == action && !self.held { stop() } else { NSSound.beep() }
       return
@@ -190,9 +248,17 @@ struct HUDNotice: Equatable {
     start(action, replay: false, triggeredAt: triggeredAt, forcedModeID: forcedModeID)
   }
   func release(_ action: VoiceAction) {
+    if isAskFollowUpRecording && (action == .ask || action == .dictation) && askFollowUpHeld {
+      stopAskFollowUpVoice()
+      return
+    }
     if active == action && held { stop() }
   }
   func stop() {
+    if isAskFollowUpRecording {
+      stopAskFollowUpVoice()
+      return
+    }
     guard let mic else { return }
     if phase == .processing {
       return
@@ -252,11 +318,34 @@ struct HUDNotice: Equatable {
   /// 仅在仍在录音或麦克风启动阶段静默丢弃（用于按住模式 < 200ms 误触或单修饰键组合键误触），
   /// 绝不误杀已松手进入识别/润色阶段的会话。
   func discardIfListening() {
+    if isAskFollowUpRecording {
+      cancelAskFollowUp()
+      return
+    }
     guard active != nil, recording || phase == .preparingMicrophone else { return }
     cancel()
   }
   func handleEscapePress() {
     if notice != nil { cancel(); return }
+    if isAskFollowUpRecording || isAskFollowUpTranscribing {
+      if escapeConfirmToast {
+        cancelAskFollowUp()
+        return
+      }
+      escapeConfirmTask?.cancel()
+      escapeConfirmToast = true
+      let currentGen = askFollowUpGeneration
+      escapeConfirmTask = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .milliseconds(Self.escapeConfirmWindowMilliseconds))
+        guard let self, !Task.isCancelled, self.askFollowUpGeneration == currentGen else { return }
+        self.escapeConfirmToast = false
+        self.escapeConfirmTask = nil
+      }
+      return
+    }
+    if active == nil && isAskResult && isAskPinned {
+      return
+    }
     guard active != nil || isAskResult else { return }
     if escapeConfirmToast {
       cancel()
@@ -298,10 +387,31 @@ struct HUDNotice: Equatable {
     polishTask = nil
     askTask?.cancel()
     askTask = nil
+    askFollowUpTask?.cancel()
+    askFollowUpTask = nil
+    askFollowUpTailTask?.cancel()
+    askFollowUpTailTask = nil
+    askFollowUpMuteTask?.cancel()
+    askFollowUpMuteTask = nil
+    askFollowUpLimitTask?.cancel()
+    askFollowUpLimitTask = nil
+    askFollowUpCapture?.stop()
+    askFollowUpCapture = nil
+    askFollowUpHeld = false
+    askFollowUpGeneration = UUID()
+    askInsertFeedbackTask?.cancel()
+    askInsertFeedbackTask = nil
+    askInsertFeedback = nil
     canUseOriginalDuringPolish = false
     usedOriginalEarly = false
     isAskStreaming = false
     askStoppedByUser = false
+    isAskFollowUpRecording = false
+    isAskFollowUpTranscribing = false
+    askTurns = []
+    isAskPinned = false
+    askFollowUpDraft = ""
+    askActiveModelLabel = ""
     notice = nil
     slowProcessing = false
     recoveringSpeech = false
@@ -336,6 +446,15 @@ struct HUDNotice: Equatable {
     retry = nil
     isError = false
     isAskResult = false
+    isAskPinned = false
+    isAskFollowUpRecording = false
+    isAskFollowUpTranscribing = false
+    askTurns = []
+    askFollowUpDraft = ""
+    askActiveModelLabel = ""
+    askInsertFeedbackTask?.cancel()
+    askInsertFeedbackTask = nil
+    askInsertFeedback = nil
     hudExpanded = false
     activeMode = nil
     modeSwitchToast = ""
@@ -430,6 +549,15 @@ struct HUDNotice: Equatable {
     retry = nil
     isError = false
     isAskResult = false
+    isAskPinned = false
+    isAskFollowUpRecording = false
+    isAskFollowUpTranscribing = false
+    askTurns = []
+    askFollowUpDraft = ""
+    askActiveModelLabel = ""
+    askInsertFeedbackTask?.cancel()
+    askInsertFeedbackTask = nil
+    askInsertFeedback = nil
     hudExpanded = false
     liveConfirmedTranscript = ""
     liveInterimTranscript = ""
@@ -955,6 +1083,7 @@ struct HUDNotice: Equatable {
           }
           phase = .processing
           status = quickAskService.displayTitle + " · 快速问答…"
+          askActiveModelLabel = quickAskService.displayTitle
           try Task.checkCancellation()
           history.update(recordID) { $0.textModel = quickAskService.historyModelName }
           let textProcessingStarted = Date()
@@ -962,6 +1091,8 @@ struct HUDNotice: Equatable {
           askStoppedByUser = false
           let askAdapter = quickAskService.provider.makeAdapter()
           let currentQuestion = original
+          let firstTurnID = UUID()
+          askTurns = [QuickAskTurn(id: firstTurnID, question: currentQuestion, answer: "", isStreaming: true)]
           @MainActor final class AskStreamThrottler {
             var lastRenderedAt: ContinuousClock.Instant?
             var pendingText: String?
@@ -973,6 +1104,10 @@ struct HUDNotice: Equatable {
             else { return }
             guard text.count >= self.result.count else { return }
             self.result = text
+            self.updateAskTurn(firstTurnID) {
+              $0.answer = text
+              $0.isStreaming = true
+            }
             if !self.isAskStreaming {
               self.isAskStreaming = true
               self.isAskResult = true
@@ -983,7 +1118,8 @@ struct HUDNotice: Equatable {
           let streamTask = Task<String, Error> {
             try await askAdapter.ask(
               service: quickAskService,
-              question: currentQuestion
+              messages: QuickAskPrompts.conversationMessages(
+                history: [], currentQuestion: currentQuestion, currentFromVoice: true)
             ) { accumulated in
               Task { @MainActor in
                 let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1041,6 +1177,11 @@ struct HUDNotice: Equatable {
           }
           let textProcessingElapsed = Date().timeIntervalSince(textProcessingStarted)
           if !askStoppedByUser { try Task.checkCancellation() }
+          updateAskTurn(firstTurnID) {
+            $0.answer = rawOutputText
+            $0.isStreaming = false
+            $0.error = nil
+          }
           history.update(recordID) { $0.textTime = textProcessingElapsed; $0.output = rawOutputText }
           performanceLogger.info(
             "Quick ask completed in \(textProcessingElapsed, format: .fixed(precision: 2), privacy: .public)s (stoppedByUser=\(self.askStoppedByUser))"
@@ -1284,12 +1425,14 @@ struct HUDNotice: Equatable {
       self?.handleEscapePress()
     }
     localEscapeMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      guard let self, self.active != nil else { return event }
+      guard let self,
+        self.active != nil || self.isAskFollowUpRecording || self.isAskFollowUpTranscribing
+      else { return event }
       if event.keyCode == 53 {
         self.handleEscapePress()
         return nil
       }
-      if let number = self.optionNumber(from: event) {
+      if self.active == .dictation, let number = self.optionNumber(from: event) {
         self.switchMode(optionNumber: number)
         return nil
       }
@@ -1345,6 +1488,8 @@ struct HUDNotice: Equatable {
     globalEscapeMonitor = nil
   }
   private func hidePanel() {
+    panel?.acceptsKeyInput = false
+    panel?.resignKey()
     panel?.orderOut(nil)
     hudPresented = false
     panel?.alphaValue = 1
@@ -1366,7 +1511,7 @@ struct HUDNotice: Equatable {
     }
   }
   var panelPlacement: VoicePanelPlacement {
-    if (active != nil && !isAskStreaming) || notice != nil {
+    if ((active != nil && !isAskStreaming && !isAskResult) || notice != nil) {
       // 保留额外的阴影空间，避免浅色背景下露出窗口的矩形边缘。
       let outset: CGFloat = 28
       return VoicePanelPlacement(
@@ -1390,7 +1535,8 @@ struct HUDNotice: Equatable {
       panel = window
     }
     guard let panel, let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.main else { return }
-    let alreadyExpandedAsk = isAskResult && hudExpanded && notice == nil && active == nil
+    let alreadyExpandedAsk = isAskResult && hudExpanded && notice == nil
+    panel.acceptsKeyInput = isAskResult && notice == nil
     hudPresented = true
     if !alreadyExpandedAsk {
       hudExpanded = false
@@ -1408,6 +1554,619 @@ struct HUDNotice: Equatable {
         else { return }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
           self.hudExpanded = true
+        }
+      }
+    }
+  }
+
+  // MARK: - Quick Ask Multi-Turn, Pin & Insert
+
+  private func updateAskTurn(_ turnID: UUID, _ mutate: (inout QuickAskTurn) -> Void) {
+    guard let idx = askTurns.firstIndex(where: { $0.id == turnID }) else { return }
+    mutate(&askTurns[idx])
+  }
+
+  func toggleAskPinned() {
+    guard isAskResult else { return }
+    isAskPinned.toggle()
+    if isAskPinned {
+      escapeConfirmTask?.cancel()
+      escapeConfirmTask = nil
+      escapeConfirmToast = false
+    }
+  }
+
+  func startFreshAskConversation() {
+    guard active == nil && !isAskStreaming && !isAskFollowUpRecording && !isAskFollowUpTranscribing
+    else { return }
+    cancel()
+    trigger(.ask, held: false)
+  }
+
+  func submitAskFollowUpText(_ rawText: String) {
+    let question = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !question.isEmpty, isAskResult, active == nil, !isAskStreaming,
+      !isAskFollowUpRecording, !isAskFollowUpTranscribing
+    else { return }
+    askFollowUpDraft = ""
+    runAskFollowUpTurn(question: question, fromVoice: false)
+  }
+
+  func retryAskTurn(_ turnID: UUID) {
+    guard isAskResult, active == nil, !isAskStreaming, !isAskFollowUpRecording,
+      !isAskFollowUpTranscribing,
+      let idx = askTurns.firstIndex(where: { $0.id == turnID })
+    else { return }
+    let question = askTurns[idx].question
+    let priorTurns = Array(askTurns.prefix(idx))
+    askTurns[idx].error = nil
+    askTurns[idx].answer = ""
+    askTurns[idx].isStreaming = true
+    runAskFollowUpTurn(
+      question: question, fromVoice: false, existingTurnID: turnID, explicitHistory: priorTurns)
+  }
+
+  func startAskFollowUpVoice(held: Bool = false) {
+    guard isAskResult, active == nil, !isAskStreaming, !isAskFollowUpRecording,
+      !isAskFollowUpTranscribing
+    else { return }
+    askFollowUpHeld = held
+    askFollowUpGeneration = UUID()
+    let followGen = askFollowUpGeneration
+    let sessionGen = generation
+    isAskFollowUpRecording = true
+    isAskFollowUpTranscribing = false
+    levels = RecordingWaveform.silence
+    liveConfirmedTranscript = ""
+    liveInterimTranscript = ""
+    lastAudibleAt = nil
+    monitorEscape()
+
+    let trace = SpeechDiagnostics()
+    let capture = Capture()
+    capture.diagnostics = trace
+    askFollowUpCapture = capture
+
+    askFollowUpTask = SpeechDiagnostics.$current.withValue(trace) { Task { @MainActor [weak self] in
+      guard let self else { return }
+      final class FollowUpAudioBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var audio = Data()
+        private var lastChunkAt = ContinuousClock.now
+        private var lastAudibleAt: ContinuousClock.Instant?
+        private var streamClosed = false
+
+        func append(_ data: Data, audible: Bool, now: ContinuousClock.Instant) -> Bool {
+          lock.lock()
+          defer { lock.unlock() }
+          audio.append(data)
+          lastChunkAt = now
+          if audible { lastAudibleAt = now }
+          return !streamClosed
+        }
+
+        func markStreamClosed() {
+          lock.lock()
+          streamClosed = true
+          lock.unlock()
+        }
+
+        func markKeepAliveSent(now: ContinuousClock.Instant) {
+          lock.lock()
+          lastChunkAt = now
+          lock.unlock()
+        }
+
+        func shouldSendKeepAlive(interval: Duration, now: ContinuousClock.Instant) -> Bool {
+          lock.lock()
+          defer { lock.unlock() }
+          return !streamClosed && (now - lastChunkAt >= interval)
+        }
+
+        func snapshot() -> (data: Data, lastAudible: ContinuousClock.Instant?) {
+          lock.lock()
+          defer { lock.unlock() }
+          return (audio, lastAudibleAt)
+        }
+      }
+      let audioBox = FollowUpAudioBox()
+      self.askFollowUpLastAudibleProvider = { audioBox.snapshot().lastAudible }
+      defer {
+        trace.finish(cancelled: Task.isCancelled)
+        capture.stop()
+        if self.askFollowUpGeneration == followGen {
+          self.askFollowUpLastAudibleProvider = nil
+          self.askFollowUpTailTask?.cancel()
+          self.askFollowUpTailTask = nil
+          self.askFollowUpMuteTask?.cancel()
+          self.askFollowUpMuteTask = nil
+          self.askFollowUpLimitTask?.cancel()
+          self.askFollowUpLimitTask = nil
+          self.askFollowUpCapture = nil
+          SystemMuter.shared.restore()
+        }
+      }
+
+      do {
+        let services = try AIServiceStore.load()
+        guard let speechService = services.activeSpeechService else {
+          throw VoxError("请先在模型服务中配置语音转写服务")
+        }
+        let speechAdapter = speechService.provider.makeAdapter()
+        let speechCaps = speechAdapter.capabilities(for: speechService)
+        if speechCaps.requiresAPIKey,
+          speechService.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+          throw VoxError("请先在模型服务中配置语音转写 API Key")
+        }
+        let prefs = UserDefaults.standard
+        let words = speechCaps.supportsHotwords ? DictionaryStore.shared.prioritizedWords() : []
+        let speechContext = SpeechContext(hotwords: words)
+        let warmupHandle = speechAdapter.warmUp(service: speechService, context: speechContext)
+        let pipe = AsyncStream<Data>.makeStream()
+        var forward: Task<Void, Never>?
+        var keepAlive: Task<Void, Never>?
+        defer {
+          audioBox.markStreamClosed()
+          warmupHandle?.cancelIfUnused()
+          keepAlive?.cancel()
+          forward?.cancel()
+          pipe.continuation.finish()
+        }
+
+        try await capture.start(
+          prefs.string(forKey: "mic") ?? "",
+          sampleRate: speechCaps.sampleRate
+        )
+        try Task.checkCancellation()
+        guard self.generation == sessionGen, self.askFollowUpGeneration == followGen else { return }
+
+        SoundFeedback.shared.playStart()
+        if SystemMuter.isEnabled {
+          let hasStartSound =
+            (prefs.string(forKey: SoundFeedback.startSoundKey)
+              ?? SoundFeedback.defaultStartSound.rawValue) != RecordingSound.none.rawValue
+          self.askFollowUpMuteTask = Task { @MainActor [weak self] in
+            if hasStartSound { try? await Task.sleep(for: .milliseconds(110)) }
+            guard let self, !Task.isCancelled, self.askFollowUpGeneration == followGen,
+              self.isAskFollowUpRecording
+            else { return }
+            SystemMuter.shared.muteIfNeeded()
+          }
+        }
+        if let quickAskService = services.activeQuickAskService, quickAskService.isConfigured {
+          quickAskService.provider.makeAdapter().warmUp(service: quickAskService)
+        }
+
+        self.askFollowUpLimitTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .seconds(180))
+          guard let self, !Task.isCancelled, self.askFollowUpGeneration == followGen,
+            self.isAskFollowUpRecording
+          else { return }
+          self.stopAskFollowUpVoice()
+        }
+
+        if let keepAliveInterval = speechCaps.keepAliveInterval {
+          let silencePacket = Data(count: speechCaps.frame200msBytes)
+          let bytesPerSecond = speechCaps.bytesPerSecond
+          keepAlive = Task.detached(priority: .utility) {
+            while !Task.isCancelled {
+              try? await Task.sleep(for: .seconds(3))
+              guard !Task.isCancelled else { break }
+              let now = ContinuousClock.now
+              if audioBox.shouldSendKeepAlive(interval: keepAliveInterval, now: now) {
+                trace.enqueue(silencePacket.count, bytesPerSecond: bytesPerSecond, silence: true)
+                pipe.continuation.yield(silencePacket)
+                audioBox.markKeepAliveSent(now: now)
+              }
+            }
+          }
+        }
+
+        // 在后台线程转发 PCM 音频并计算波形，彻底避免主线程渲染或输入事件阻塞音频上传。
+        let captureStream = capture.stream
+        let sampleRate = speechCaps.sampleRate
+        let bytesPerSecond = speechCaps.bytesPerSecond
+        let keepAliveTask = keepAlive
+        let pipeContinuation = pipe.continuation
+        forward = Task.detached(priority: .userInitiated) { [weak self] in
+          var waveform = RecordingWaveform(sampleRate: sampleRate)
+          var lastWaveformPush = ContinuousClock.now - .milliseconds(100)
+          var lastPushedLevels = RecordingWaveform.silence
+          for await data in captureStream {
+            guard !Task.isCancelled else { break }
+            let now = ContinuousClock.now
+            let audible = SpeechAudio.hasAudibleAudio(data, sampleRate: sampleRate)
+            if audioBox.append(data, audible: audible, now: now) {
+              trace.enqueue(data.count, bytesPerSecond: bytesPerSecond)
+              pipeContinuation.yield(data)
+            }
+            if let next = waveform.consume(data), next != lastPushedLevels,
+              now - lastWaveformPush >= .milliseconds(66)
+            {
+              lastPushedLevels = next
+              lastWaveformPush = now
+              await MainActor.run { [weak self] in
+                guard let self, self.askFollowUpGeneration == followGen,
+                  self.isAskFollowUpRecording
+                else { return }
+                self.levels = next
+              }
+            }
+          }
+          keepAliveTask?.cancel()
+          pipeContinuation.finish()
+        }
+
+        let onPartial: @Sendable (SpeechPartialTranscript) -> Void = { [weak self] partial in
+          Task { @MainActor [weak self] in
+            guard let self, self.askFollowUpGeneration == followGen else { return }
+            if self.liveConfirmedTranscript != partial.confirmed {
+              self.liveConfirmedTranscript = partial.confirmed
+            }
+            if self.liveInterimTranscript != partial.interim {
+              self.liveInterimTranscript = partial.interim
+            }
+            if !partial.fullText.isEmpty { trace.hudUpdated() }
+          }
+        }
+
+        let recognized: String
+        do {
+          recognized = try await speechAdapter.recognize(
+            service: speechService, words: words, context: speechContext, audio: pipe.stream,
+            warmup: warmupHandle, onPartial: onPartial)
+        } catch {
+          try Task.checkCancellation()
+          audioBox.markStreamClosed()
+          keepAlive?.cancel()
+          pipe.continuation.finish()
+          await forward?.value
+          try Task.checkCancellation()
+          let savedAudio = audioBox.snapshot().data
+          if savedAudio.count >= speechCaps.minimumAudioBytes,
+            (error as? VoxError)?.retryable != false
+          {
+            trace.retrying()
+            let retryAudio: @Sendable (Data) async throws -> String = { pcm in
+              try await speechAdapter.recognize(
+                service: speechService, words: words, context: speechContext,
+                audio: AsyncStream { $0.yield(pcm); $0.finish() },
+                warmup: nil, onPartial: nil)
+            }
+            if let plan = error as? SpeechSegmentRecovery {
+              recognized = try await plan.recover(using: retryAudio)
+            } else {
+              recognized = try await retryAudio(savedAudio)
+            }
+          } else {
+            throw error
+          }
+        }
+
+        try Task.checkCancellation()
+        guard self.generation == sessionGen, self.askFollowUpGeneration == followGen else { return }
+        let question = recognized.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.isAskFollowUpRecording = false
+        self.isAskFollowUpTranscribing = false
+        self.liveConfirmedTranscript = ""
+        self.liveInterimTranscript = ""
+        self.levels = RecordingWaveform.silence
+        self.clearEscapeMonitors()
+        self.monitorAskEscape()
+
+        guard !question.isEmpty else {
+          NSSound.beep()
+          return
+        }
+        self.runAskFollowUpTurn(question: question, fromVoice: true)
+      } catch {
+        guard self.generation == sessionGen, self.askFollowUpGeneration == followGen else { return }
+        self.isAskFollowUpRecording = false
+        self.isAskFollowUpTranscribing = false
+        self.liveConfirmedTranscript = ""
+        self.liveInterimTranscript = ""
+        self.levels = RecordingWaveform.silence
+        self.clearEscapeMonitors()
+        self.monitorAskEscape()
+        if !(error is CancellationError) {
+          self.askTurns.append(
+            QuickAskTurn(
+              question: "语音追问",
+              answer: "",
+              isStreaming: false,
+              error: error.localizedDescription
+            )
+          )
+        }
+      }
+    } }
+  }
+
+  func stopAskFollowUpVoice() {
+    guard isAskFollowUpRecording, let capture = askFollowUpCapture else { return }
+    isAskFollowUpRecording = false
+    isAskFollowUpTranscribing = true
+    askFollowUpMuteTask?.cancel()
+    askFollowUpMuteTask = nil
+    askFollowUpLimitTask?.cancel()
+    askFollowUpLimitTask = nil
+
+    let followGen = askFollowUpGeneration
+    if let recentAudible = askFollowUpLastAudibleProvider?() {
+      lastAudibleAt = recentAudible
+    }
+    let tailMS = adaptiveTailCaptureMilliseconds()
+    if tailMS == 0 {
+      capture.stop()
+      if askFollowUpCapture === capture { askFollowUpCapture = nil }
+      SystemMuter.shared.restore()
+      SoundFeedback.shared.playStop()
+      return
+    }
+    askFollowUpTailTask?.cancel()
+    askFollowUpTailTask = Task { @MainActor [weak self] in
+      try? await Task.sleep(for: .milliseconds(tailMS))
+      guard let self, !Task.isCancelled, self.askFollowUpGeneration == followGen else { return }
+      self.askFollowUpTailTask = nil
+      capture.stop()
+      if self.askFollowUpCapture === capture { self.askFollowUpCapture = nil }
+      SystemMuter.shared.restore()
+      SoundFeedback.shared.playStop()
+    }
+  }
+
+  func cancelAskFollowUp() {
+    askFollowUpGeneration = UUID()
+    askFollowUpTask?.cancel()
+    askFollowUpTask = nil
+    askFollowUpTailTask?.cancel()
+    askFollowUpTailTask = nil
+    askFollowUpMuteTask?.cancel()
+    askFollowUpMuteTask = nil
+    askFollowUpLimitTask?.cancel()
+    askFollowUpLimitTask = nil
+    askFollowUpCapture?.stop()
+    askFollowUpCapture = nil
+    askFollowUpHeld = false
+    SystemMuter.shared.restore()
+    isAskFollowUpRecording = false
+    isAskFollowUpTranscribing = false
+    liveConfirmedTranscript = ""
+    liveInterimTranscript = ""
+    levels = RecordingWaveform.silence
+    clearEscapeMonitors()
+    if isAskResult {
+      monitorAskEscape()
+    }
+  }
+
+  private func runAskFollowUpTurn(
+    question: String,
+    fromVoice: Bool,
+    existingTurnID: UUID? = nil,
+    explicitHistory: [QuickAskTurn]? = nil
+  ) {
+    let sessionGen = generation
+    let priorTurns = explicitHistory ?? askTurns
+    let turnID: UUID
+    if let existingTurnID {
+      turnID = existingTurnID
+    } else {
+      let created = QuickAskTurn(question: question, answer: "", isStreaming: true)
+      turnID = created.id
+      askTurns.append(created)
+    }
+
+    isAskStreaming = true
+    askStoppedByUser = false
+    let messages = QuickAskPrompts.conversationMessages(
+      history: priorTurns,
+      currentQuestion: question,
+      currentFromVoice: fromVoice
+    )
+
+    let recordID = UUID()
+    let history = HistoryStore.shared
+    history.begin(
+      HistoryEntry(id: recordID, action: .ask, original: question, skill: "快速问答（追问）"),
+      pcm: Data()
+    )
+
+    askFollowUpTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        history.busy.remove(recordID)
+      }
+      let started = Date()
+      do {
+        let services = try AIServiceStore.load()
+        guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
+        else {
+          let hint =
+            services.activeQuickAskService?.provider == .chatGPT
+            ? "请先在模型服务 → 快速问答中登录 ChatGPT 订阅账号"
+            : "请先在模型服务 → 快速问答中配置模型服务"
+          throw VoxError(hint)
+        }
+        self.askActiveModelLabel = quickAskService.displayTitle
+        history.update(recordID) { $0.textModel = quickAskService.historyModelName }
+
+        @MainActor final class FollowUpThrottler {
+          var lastRenderedAt: ContinuousClock.Instant?
+          var pendingText: String?
+          var flushTask: Task<Void, Never>?
+        }
+        let throttler = FollowUpThrottler()
+        let applyDelta: @MainActor (String) -> Void = { [weak self] text in
+          guard let self, self.generation == sessionGen, !self.askStoppedByUser else { return }
+          self.result = text
+          self.updateAskTurn(turnID) {
+            if text.count >= $0.answer.count {
+              $0.answer = text
+            }
+          }
+        }
+
+        let askAdapter = quickAskService.provider.makeAdapter()
+        let streamTask = Task<String, Error> {
+          try await askAdapter.ask(service: quickAskService, messages: messages) { accumulated in
+            Task { @MainActor in
+              let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+              guard !trimmed.isEmpty else { return }
+              let now = ContinuousClock.now
+              if throttler.lastRenderedAt == nil
+                || now - throttler.lastRenderedAt! >= .milliseconds(50)
+              {
+                throttler.flushTask?.cancel()
+                throttler.flushTask = nil
+                throttler.pendingText = nil
+                throttler.lastRenderedAt = now
+                applyDelta(trimmed)
+              } else {
+                throttler.pendingText = trimmed
+                if throttler.flushTask == nil {
+                  throttler.flushTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(50))
+                    guard !Task.isCancelled else { return }
+                    throttler.flushTask = nil
+                    if let pending = throttler.pendingText {
+                      throttler.pendingText = nil
+                      throttler.lastRenderedAt = .now
+                      applyDelta(pending)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        self.askTask = streamTask
+        defer {
+          throttler.flushTask?.cancel()
+          throttler.flushTask = nil
+          if self.askTask == streamTask { self.askTask = nil }
+        }
+
+        let finalAnswer: String
+        do {
+          finalAnswer = try await withTaskCancellationHandler {
+            try await streamTask.value
+          } onCancel: {
+            streamTask.cancel()
+          }
+        } catch {
+          if self.askStoppedByUser {
+            let currentAnswer = self.askTurns.first { $0.id == turnID }?.answer ?? ""
+            let fallback = throttler.pendingText ?? currentAnswer
+            if !fallback.isEmpty {
+              finalAnswer = fallback
+            } else {
+              throw error
+            }
+          } else {
+            throw error
+          }
+        }
+
+        guard self.generation == sessionGen else { return }
+        let elapsed = Date().timeIntervalSince(started)
+        self.original = question
+        self.result = finalAnswer
+        self.isAskStreaming = false
+        self.updateAskTurn(turnID) {
+          $0.answer = finalAnswer
+          $0.isStreaming = false
+          $0.error = nil
+        }
+        history.update(recordID) {
+          $0.output = finalAnswer
+          $0.textTime = elapsed
+          $0.total = elapsed
+        }
+        SoundFeedback.shared.playStop()
+      } catch {
+        guard self.generation == sessionGen else { return }
+        self.isAskStreaming = false
+        let message = error.localizedDescription
+        self.updateAskTurn(turnID) {
+          $0.isStreaming = false
+          if $0.answer.isEmpty {
+            $0.error = message
+          }
+        }
+        history.update(recordID) {
+          $0.failure = message
+          $0.textTime = Date().timeIntervalSince(started)
+        }
+        FailureLog.record("快速问答追问", error: error)
+      }
+    }
+  }
+
+  /// 将快速问答的某条回答直接插入到当前外部应用的光标位置；若当前焦点在 VoxKey 内，自动切回上一个外部应用再插入。
+  func insertAskAnswer(_ text: String, turnID: UUID) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    let sessionGen = generation
+    let wasPinned = isAskPinned
+
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+        let targetApp = self.lastExternalApp, !targetApp.isTerminated
+      {
+        self.panel?.resignKey()
+        targetApp.activate()
+        let deadline = ContinuousClock.now + .milliseconds(280)
+        while ContinuousClock.now < deadline {
+          if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier
+          {
+            break
+          }
+          try? await Task.sleep(for: .milliseconds(25))
+        }
+      }
+
+      let dest = Destination()
+      let outcome: TextInsertionOutcome =
+        dest.pid == 0 || dest.pid == getpid() || dest.secure
+        ? .unavailable : await dest.insert(trimmed)
+
+      guard self.generation == sessionGen else { return }
+      self.askInsertFeedbackTask?.cancel()
+
+      if outcome == .inserted {
+        withAnimation(.easeOut(duration: 0.16)) {
+          self.askInsertFeedback = (turnID, "已插入", true)
+        }
+        if !wasPinned {
+          self.askInsertFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard let self, !Task.isCancelled, self.generation == sessionGen, !self.isAskPinned
+            else { return }
+            self.cancel()
+          }
+        } else {
+          self.askInsertFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard let self, !Task.isCancelled, self.generation == sessionGen else { return }
+            withAnimation(.easeOut(duration: 0.2)) {
+              self.askInsertFeedback = nil
+            }
+          }
+        }
+      } else {
+        _ = InsertionFallbackCopy.copyToPasteboard(trimmed)
+        withAnimation(.easeOut(duration: 0.16)) {
+          self.askInsertFeedback = (turnID, "已复制，按 ⌘V", false)
+        }
+        self.askInsertFeedbackTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(for: .milliseconds(2000))
+          guard let self, !Task.isCancelled, self.generation == sessionGen else { return }
+          withAnimation(.easeOut(duration: 0.2)) {
+            self.askInsertFeedback = nil
+          }
         }
       }
     }

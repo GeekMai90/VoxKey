@@ -16,10 +16,6 @@ struct VoiceHUD: View {
   let feedback: VoicePanelFeedback
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var noticeHovered = false
-  @State private var askCopied = false
-  @State private var copyHover = false
-  @State private var closeHover = false
-  @State private var copyResetTask: Task<Void, Never>?
   private let capsuleWidth: CGFloat = 144
   private let capsuleHeight: CGFloat = 36
   private let previewWidth: CGFloat = 380
@@ -89,7 +85,11 @@ struct VoiceHUD: View {
         HStack(spacing: 5) {
           Image(systemName: "escape")
             .font(.system(size: 10, weight: .semibold))
-          Text(voice.active != nil ? "再按一次 Esc 取消" : "再按一次 Esc 关闭")
+          Text(
+            voice.isAskFollowUpRecording || voice.isAskFollowUpTranscribing
+              ? "再按一次 Esc 取消追问"
+              : (voice.active != nil ? "再按一次 Esc 取消" : "再按一次 Esc 关闭")
+          )
             .font(.system(size: 11, weight: .semibold))
             .lineLimit(1)
         }
@@ -152,7 +152,7 @@ struct VoiceHUD: View {
       } else if isExpanded {
         Group {
           if voice.isAskResult {
-            askExpandedContent
+            AskExpandedCardView(voice: voice)
           } else {
             expandedContent
           }
@@ -206,7 +206,8 @@ struct VoiceHUD: View {
       }
 
       if usesRainbowRim {
-        TimelineView(.animation(minimumInterval: 1.0 / 60, paused: reduceMotion)) { context in
+        let interval = (isExpanded && voice.isAskResult) ? (1.0 / 24) : (1.0 / 60)
+        TimelineView(.animation(minimumInterval: interval, paused: reduceMotion)) { context in
           let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
           let speed = (isExpanded && voice.isAskResult) ? 8.0 : 30.0
           rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
@@ -303,196 +304,6 @@ struct VoiceHUD: View {
         processingTitle(
           elapsed: elapsed, animated: !reduceMotion && !voice.processingFinished)
       }
-    }
-  }
-
-  private var askCloseButton: some View {
-    Button {
-      voice.cancel()
-    } label: {
-      Image(systemName: "xmark")
-        .font(.system(size: 11.5, weight: .semibold))
-        .foregroundStyle(Color.white.opacity(closeHover ? 0.96 : 0.72))
-        .frame(width: 26, height: 26)
-        .background(
-          Color.white.opacity(closeHover ? 0.16 : 0.08),
-          in: Circle()
-        )
-        .overlay(
-          Circle()
-            .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
-        )
-        .contentShape(Circle())
-    }
-    .buttonStyle(.plain)
-    .onHover { closeHover = $0 }
-    .help("关闭（或双击 Esc）")
-    .accessibilityLabel("关闭")
-  }
-
-  private var askExpandedContent: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      if !voice.original.isEmpty {
-        VStack(alignment: .leading, spacing: 7) {
-          HStack(spacing: 6) {
-            Image(systemName: "bubble.left.fill")
-              .font(.system(size: 10.5, weight: .semibold))
-              .foregroundStyle(Color.white.opacity(0.52))
-            Text("问题")
-              .font(.system(size: 11.5, weight: .medium))
-              .foregroundStyle(Color.white.opacity(0.56))
-            Spacer(minLength: 0)
-            askCloseButton
-          }
-
-          ScrollView {
-            Text(voice.original)
-              .font(.system(size: 13.5, weight: .medium))
-              .foregroundStyle(Color.white.opacity(0.92))
-              .lineSpacing(4)
-              .textSelection(.enabled)
-              .frame(maxWidth: .infinity, alignment: .leading)
-          }
-          .frame(maxHeight: 72)
-          .fixedSize(horizontal: false, vertical: voice.original.count < 85)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 11)
-        .padding(.bottom, 12)
-        .background(
-          Color.white.opacity(0.055),
-          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
-        )
-      }
-
-      if !voice.result.isEmpty {
-        VStack(alignment: .leading, spacing: 8) {
-          HStack(spacing: 6) {
-            Image(systemName: "sparkles")
-              .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
-            Text(voice.isAskStreaming ? "正在生成…" : "回答")
-              .font(.system(size: 11.5, weight: .medium))
-              .foregroundStyle(Color.white.opacity(0.56))
-            Spacer(minLength: 0)
-
-            if voice.isAskStreaming {
-              Button {
-                voice.stopAskGeneration()
-              } label: {
-                HStack(spacing: 4) {
-                  Image(systemName: "stop.fill")
-                    .font(.system(size: 9, weight: .semibold))
-                  Text("停止")
-                    .font(.system(size: 11, weight: .medium))
-                }
-                .foregroundStyle(Color.white.opacity(0.92))
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(Color.red.opacity(0.24), in: Capsule())
-                .overlay(
-                  Capsule()
-                    .strokeBorder(Color.red.opacity(0.45), lineWidth: 0.75)
-                )
-                .contentShape(Capsule())
-              }
-              .buttonStyle(.plain)
-              .help("停止生成并保留当前内容")
-              .accessibilityLabel("停止生成")
-            } else {
-              Button {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(voice.result, forType: .string)
-                copyResetTask?.cancel()
-                withAnimation(.easeOut(duration: 0.18)) {
-                  askCopied = true
-                }
-                copyResetTask = Task { @MainActor in
-                  try? await Task.sleep(for: .milliseconds(1500))
-                  guard !Task.isCancelled else { return }
-                  withAnimation(.easeOut(duration: 0.2)) {
-                    askCopied = false
-                  }
-                }
-              } label: {
-                HStack(spacing: 4) {
-                  Image(systemName: askCopied ? "checkmark" : "doc.on.doc")
-                    .font(.system(size: 11.5, weight: .semibold))
-                  if askCopied {
-                    Text("已复制")
-                      .font(.system(size: 11, weight: .medium))
-                  }
-                }
-                .foregroundStyle(
-                  askCopied
-                    ? Color(red: 0.36, green: 0.88, blue: 0.56)
-                    : Color.white.opacity(copyHover ? 0.96 : 0.72)
-                )
-                .frame(minWidth: 26, minHeight: 26)
-                .padding(.horizontal, askCopied ? 10 : 0)
-                .background(
-                  askCopied
-                    ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
-                    : Color.white.opacity(copyHover ? 0.16 : 0.08),
-                  in: Capsule()
-                )
-                .overlay(
-                  Capsule()
-                    .strokeBorder(
-                      askCopied
-                        ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
-                        : Color.white.opacity(0.10),
-                      lineWidth: 0.75
-                    )
-                )
-                .contentShape(Capsule())
-              }
-              .buttonStyle(.plain)
-              .onHover { copyHover = $0 }
-              .help("复制回答")
-              .accessibilityLabel("复制回答")
-            }
-
-            if voice.original.isEmpty {
-              askCloseButton
-            }
-          }
-
-          ScrollView {
-            MarkdownContentView(
-              markdown: voice.result,
-              fontSize: 14,
-              lineSpacing: 5,
-              isDarkHUD: true
-            )
-          }
-          .frame(maxHeight: 380)
-          .fixedSize(horizontal: false, vertical: voice.result.count < 360)
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 14)
-        .background(
-          Color.white.opacity(0.075),
-          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
-        )
-      }
-    }
-    .padding(16)
-    .onDisappear {
-      copyResetTask?.cancel()
-      copyResetTask = nil
-      askCopied = false
-      copyHover = false
-      closeHover = false
     }
   }
 
@@ -865,5 +676,647 @@ struct VoiceHUD: View {
         .frame(width: 25, height: 27)
         .contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityLabel(label).help(label)
+  }
+}
+
+// MARK: - Isolated Quick Ask Subviews (防止波形/实时字幕/输入草稿触发 Markdown 整页重绘)
+
+private struct AskExpandedCardView: View {
+  let voice: Voice
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      AskHeaderBarView(voice: voice)
+      AskConversationThreadView(voice: voice)
+      AskFollowUpBarView(voice: voice)
+    }
+    .padding(16)
+  }
+}
+
+private struct AskHeaderBarView: View {
+  let voice: Voice
+  @State private var pinHover = false
+  @State private var freshHover = false
+  @State private var closeHover = false
+
+  private var isBusy: Bool {
+    voice.isAskStreaming || voice.isAskFollowUpRecording || voice.isAskFollowUpTranscribing
+  }
+
+  private var turnCount: Int {
+    if !voice.askTurns.isEmpty { return voice.askTurns.count }
+    return (!voice.original.isEmpty || !voice.result.isEmpty) ? 1 : 0
+  }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "sparkles")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
+      Text("快速问答")
+        .font(.system(size: 12.5, weight: .semibold))
+        .foregroundStyle(Color.white.opacity(0.92))
+      if !voice.askActiveModelLabel.isEmpty {
+        Text(voice.askActiveModelLabel)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Color.white.opacity(0.48))
+          .lineLimit(1)
+      }
+      if turnCount > 1 {
+        Text("\(turnCount) 轮")
+          .font(.system(size: 10.5, weight: .semibold))
+          .monospacedDigit()
+          .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2)
+          .background(Color.white.opacity(0.08), in: Capsule())
+      }
+      Spacer(minLength: 0)
+
+      if !isBusy && turnCount > 0 {
+        Button {
+          voice.startFreshAskConversation()
+        } label: {
+          Image(systemName: "plus.bubble")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.white.opacity(freshHover ? 0.96 : 0.68))
+            .frame(width: 26, height: 26)
+            .background(
+              Color.white.opacity(freshHover ? 0.16 : 0.08),
+              in: Circle()
+            )
+            .overlay(
+              Circle()
+                .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+            )
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { freshHover = $0 }
+        .help("清空当前上下文，开启新语音提问")
+        .accessibilityLabel("开启新对话")
+      }
+
+      Button {
+        voice.toggleAskPinned()
+      } label: {
+        Image(systemName: voice.isAskPinned ? "pin.fill" : "pin")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(
+            voice.isAskPinned
+              ? Color(red: 0.48, green: 0.84, blue: 1)
+              : Color.white.opacity(pinHover ? 0.96 : 0.68)
+          )
+          .frame(width: 26, height: 26)
+          .background(
+            voice.isAskPinned
+              ? Color(red: 0.34, green: 0.68, blue: 1).opacity(0.22)
+              : Color.white.opacity(pinHover ? 0.16 : 0.08),
+            in: Circle()
+          )
+          .overlay(
+            Circle()
+              .strokeBorder(
+                voice.isAskPinned
+                  ? Color(red: 0.48, green: 0.84, blue: 1).opacity(0.42)
+                  : Color.white.opacity(0.10),
+                lineWidth: 0.75
+              )
+          )
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .onHover { pinHover = $0 }
+      .help(voice.isAskPinned ? "已固定浮窗（双击 Esc 不关闭），点击取消固定" : "固定浮窗（切换窗口或按 Esc 不关闭）")
+      .accessibilityLabel(voice.isAskPinned ? "取消固定浮窗" : "固定浮窗")
+
+      Button {
+        voice.cancel()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(Color.white.opacity(closeHover ? 0.96 : 0.72))
+          .frame(width: 26, height: 26)
+          .background(
+            Color.white.opacity(closeHover ? 0.16 : 0.08),
+            in: Circle()
+          )
+          .overlay(
+            Circle()
+              .strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75)
+          )
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .onHover { closeHover = $0 }
+      .help(voice.isAskPinned ? "关闭" : "关闭（或双击 Esc）")
+      .accessibilityLabel("关闭")
+    }
+    .padding(.horizontal, 2)
+  }
+}
+
+private struct AskConversationThreadView: View {
+  let voice: Voice
+
+  private var turns: [QuickAskTurn] {
+    if !voice.askTurns.isEmpty { return voice.askTurns }
+    guard !voice.original.isEmpty || !voice.result.isEmpty else { return [] }
+    return [
+      QuickAskTurn(
+        question: voice.original,
+        answer: voice.result,
+        isStreaming: voice.isAskStreaming
+      )
+    ]
+  }
+
+  var body: some View {
+    let currentTurns = turns
+    ScrollViewReader { proxy in
+      ScrollView {
+        VStack(alignment: .leading, spacing: 10) {
+          ForEach(Array(currentTurns.enumerated()), id: \.element.id) { index, turn in
+            AskTurnCardView(
+              turn: turn,
+              index: index,
+              total: currentTurns.count,
+              insertFeedback: voice.askInsertFeedback?.turnID == turn.id
+                ? voice.askInsertFeedback : nil,
+              onStop: { voice.stopAskGeneration() },
+              onRetry: { voice.retryAskTurn(turn.id) },
+              onInsert: { voice.insertAskAnswer(turn.answer, turnID: turn.id) }
+            )
+          }
+          Color.clear
+            .frame(height: 1)
+            .id("ask-thread-bottom")
+        }
+        .padding(.vertical, 2)
+      }
+      .frame(maxHeight: 416)
+      .fixedSize(
+        horizontal: false,
+        vertical: currentTurns.count == 1 && (currentTurns.first?.answer.count ?? 0) < 340
+          && (currentTurns.first?.question.count ?? 0) < 85
+      )
+      .onChange(of: currentTurns.count) {
+        withAnimation(.easeOut(duration: 0.16)) {
+          proxy.scrollTo("ask-thread-bottom", anchor: .bottom)
+        }
+      }
+      .onChange(of: currentTurns.last?.answer.count ?? 0) {
+        if voice.isAskStreaming {
+          proxy.scrollTo("ask-thread-bottom", anchor: .bottom)
+        }
+      }
+    }
+  }
+}
+
+private struct AskTurnCardView: View {
+  let turn: QuickAskTurn
+  let index: Int
+  let total: Int
+  let insertFeedback: (turnID: UUID, message: String, inserted: Bool)?
+  let onStop: () -> Void
+  let onRetry: () -> Void
+  let onInsert: () -> Void
+
+  @State private var copied = false
+  @State private var copyHover = false
+  @State private var insertHover = false
+  @State private var copyResetTask: Task<Void, Never>?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if !turn.question.isEmpty {
+        VStack(alignment: .leading, spacing: 5) {
+          HStack(spacing: 6) {
+            Image(systemName: "bubble.left.fill")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(Color.white.opacity(0.48))
+            Text(total > 1 ? "问题 \(index + 1)" : "问题")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(Color.white.opacity(0.52))
+            Spacer(minLength: 0)
+          }
+          Text(turn.question)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.92))
+            .lineSpacing(4)
+            .textSelection(.enabled)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(
+          Color.white.opacity(0.055),
+          in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 13, style: .continuous)
+            .strokeBorder(Color.white.opacity(0.07), lineWidth: 0.75)
+        )
+      }
+
+      VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 6) {
+          Image(systemName: turn.error != nil ? "exclamationmark.triangle.fill" : "sparkles")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundStyle(
+              turn.error != nil ? Color.orange : Color(red: 0.56, green: 0.84, blue: 1)
+            )
+          Text(
+            turn.isStreaming
+              ? "正在生成…"
+              : (turn.error != nil ? "回答失败" : (total > 1 ? "回答 \(index + 1)" : "回答"))
+          )
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(Color.white.opacity(0.54))
+          Spacer(minLength: 0)
+
+          if turn.isStreaming {
+            Button(action: onStop) {
+              HStack(spacing: 4) {
+                Image(systemName: "stop.fill")
+                  .font(.system(size: 9, weight: .semibold))
+                Text("停止")
+                  .font(.system(size: 11, weight: .medium))
+              }
+              .foregroundStyle(Color.white.opacity(0.92))
+              .padding(.horizontal, 10)
+              .frame(height: 25)
+              .background(Color.red.opacity(0.24), in: Capsule())
+              .overlay(
+                Capsule()
+                  .strokeBorder(Color.red.opacity(0.45), lineWidth: 0.75)
+              )
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .help("停止生成并保留当前内容")
+            .accessibilityLabel("停止生成")
+          } else if turn.error != nil, turn.answer.isEmpty {
+            Button(action: onRetry) {
+              HStack(spacing: 4) {
+                Image(systemName: "arrow.clockwise")
+                  .font(.system(size: 10, weight: .semibold))
+                Text("重试")
+                  .font(.system(size: 11, weight: .medium))
+              }
+              .foregroundStyle(Color.white.opacity(0.92))
+              .padding(.horizontal, 10)
+              .frame(height: 25)
+              .background(Color.white.opacity(0.12), in: Capsule())
+            }
+            .buttonStyle(.plain)
+          } else if !turn.answer.isEmpty {
+            Button(action: onInsert) {
+              HStack(spacing: 4) {
+                Image(
+                  systemName: insertFeedback == nil
+                    ? "text.insert"
+                    : (insertFeedback!.inserted ? "checkmark" : "doc.on.clipboard")
+                )
+                .font(.system(size: 10.5, weight: .semibold))
+                Text(insertFeedback?.message ?? "插入")
+                  .font(.system(size: 11, weight: .medium))
+              }
+              .foregroundStyle(
+                insertFeedback != nil
+                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
+                  : Color.white.opacity(insertHover ? 0.96 : 0.78)
+              )
+              .padding(.horizontal, 9)
+              .frame(height: 25)
+              .background(
+                insertFeedback != nil
+                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+                  : Color.white.opacity(insertHover ? 0.16 : 0.08),
+                in: Capsule()
+              )
+              .overlay(
+                Capsule()
+                  .strokeBorder(
+                    insertFeedback != nil
+                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+                      : Color.white.opacity(0.10),
+                    lineWidth: 0.75
+                  )
+              )
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { insertHover = $0 }
+            .help("直接插入到当前光标处（不可写入时自动复制）")
+
+            Button {
+              NSPasteboard.general.clearContents()
+              NSPasteboard.general.setString(turn.answer, forType: .string)
+              copyResetTask?.cancel()
+              withAnimation(.easeOut(duration: 0.18)) {
+                copied = true
+              }
+              copyResetTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                  copied = false
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                  .font(.system(size: 10.5, weight: .semibold))
+                Text(copied ? "已复制" : "复制")
+                  .font(.system(size: 11, weight: .medium))
+              }
+              .foregroundStyle(
+                copied
+                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
+                  : Color.white.opacity(copyHover ? 0.96 : 0.78)
+              )
+              .padding(.horizontal, 9)
+              .frame(height: 25)
+              .background(
+                copied
+                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+                  : Color.white.opacity(copyHover ? 0.16 : 0.08),
+                in: Capsule()
+              )
+              .overlay(
+                Capsule()
+                  .strokeBorder(
+                    copied
+                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+                      : Color.white.opacity(0.10),
+                    lineWidth: 0.75
+                  )
+              )
+              .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .onHover { copyHover = $0 }
+            .help("复制此回答")
+          }
+        }
+
+        if !turn.answer.isEmpty {
+          MarkdownContentView(
+            markdown: turn.answer,
+            fontSize: 14,
+            lineSpacing: 5,
+            isDarkHUD: true
+          )
+          .equatable()
+        } else if turn.isStreaming {
+          HStack(spacing: 8) {
+            ProgressView()
+              .controlSize(.small)
+              .colorScheme(.dark)
+            Text("正在思考…")
+              .font(.system(size: 13))
+              .foregroundStyle(Color.white.opacity(0.62))
+          }
+          .padding(.vertical, 4)
+        } else if let error = turn.error {
+          Text(error)
+            .font(.system(size: 13))
+            .foregroundStyle(Color.orange.opacity(0.95))
+            .textSelection(.enabled)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.top, 10)
+      .padding(.bottom, 12)
+      .background(
+        Color.white.opacity(0.075),
+        in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 13, style: .continuous)
+          .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.75)
+      )
+    }
+    .onDisappear {
+      copyResetTask?.cancel()
+      copyResetTask = nil
+    }
+  }
+}
+
+private struct AskFollowUpBarView: View {
+  let voice: Voice
+
+  var body: some View {
+    if voice.isAskFollowUpRecording {
+      HStack(spacing: 10) {
+        Button {
+          voice.cancelAskFollowUp()
+        } label: {
+          ZStack {
+            Circle()
+              .fill(Color(red: 0.92, green: 0.24, blue: 0.22))
+              .frame(width: 24, height: 24)
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+              .fill(.white)
+              .frame(width: 8, height: 8)
+          }
+        }
+        .buttonStyle(.plain)
+        .help("取消追问录音")
+
+        AskFollowUpWaveformView(voice: voice)
+        AskFollowUpLiveTranscriptView(voice: voice)
+
+        Button {
+          voice.stopAskFollowUpVoice()
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "arrow.up")
+              .font(.system(size: 10.5, weight: .bold))
+            Text("发送")
+              .font(.system(size: 11.5, weight: .semibold))
+          }
+          .foregroundStyle(.black)
+          .padding(.horizontal, 11)
+          .frame(height: 26)
+          .background(Color.white, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("结束录音并发送追问")
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 7)
+      .background(
+        Color(red: 0.24, green: 0.52, blue: 0.96).opacity(0.14),
+        in: Capsule()
+      )
+      .overlay(
+        Capsule()
+          .strokeBorder(Color(red: 0.48, green: 0.84, blue: 1).opacity(0.35), lineWidth: 0.85)
+      )
+    } else if voice.isAskFollowUpTranscribing {
+      HStack(spacing: 8) {
+        ProgressView()
+          .controlSize(.small)
+          .colorScheme(.dark)
+        Text("正在转写追问…")
+          .font(.system(size: 12.5))
+          .foregroundStyle(Color.white.opacity(0.76))
+        Spacer(minLength: 0)
+        Button("取消") {
+          voice.cancelAskFollowUp()
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(Color.white.opacity(0.72))
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(Color.white.opacity(0.10), in: Capsule())
+      }
+      .padding(.horizontal, 12)
+      .padding(.vertical, 7)
+      .background(Color.white.opacity(0.06), in: Capsule())
+      .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.75))
+    } else if !voice.isAskStreaming {
+      AskFollowUpTextInputView(voice: voice)
+    }
+  }
+}
+
+private struct AskFollowUpWaveformView: View {
+  let voice: Voice
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    HStack(spacing: 2) {
+      ForEach(Array(voice.levels.prefix(12).enumerated()), id: \.offset) { _, level in
+        Capsule()
+          .fill(Color(red: 0.56, green: 0.84, blue: 1))
+          .frame(width: 2, height: 4 + 14 * level)
+      }
+    }
+    .frame(height: 18)
+    .animation(
+      reduceMotion ? nil : .easeOut(duration: 0.08),
+      value: voice.levels
+    )
+  }
+}
+
+private struct AskFollowUpLiveTranscriptView: View {
+  let voice: Voice
+
+  var body: some View {
+    let text = voice.liveTranscript
+    Text(text.isEmpty ? "正在聆听追问…" : text)
+      .font(.system(size: 12.5))
+      .foregroundStyle(
+        text.isEmpty ? Color.white.opacity(0.62) : Color.white.opacity(0.94)
+      )
+      .lineLimit(1)
+      .truncationMode(.head)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+private struct AskFollowUpTextInputView: View {
+  let voice: Voice
+  @State private var draft = ""
+  @State private var micHover = false
+
+  private var canSend: Bool {
+    !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  private func submit() {
+    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return }
+    draft = ""
+    voice.submitAskFollowUpText(text)
+  }
+
+  private var promptText: String {
+    if let primary = HotKeys.shared.key(for: .primaryDictation), !primary.isEmpty {
+      return "继续追问…（回车发送，或按 \(primary) 语音追问）"
+    }
+    return "继续追问…（回车发送，或点右侧麦克风语音追问）"
+  }
+
+  private var micTooltip: String {
+    let primary = HotKeys.shared.key(for: .primaryDictation)
+    let ask = HotKeys.shared.key(for: .action(.ask))
+    switch (primary, ask) {
+    case (let p?, let a?) where !p.isEmpty && !a.isEmpty:
+      return "语音追问（也可直接按 \(p) 或 \(a)）"
+    case (let p?, _) where !p.isEmpty:
+      return "语音追问（也可直接按 \(p)）"
+    case (_, let a?) where !a.isEmpty:
+      return "语音追问（也可直接按 \(a)）"
+    default:
+      return "语音追问"
+    }
+  }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      ZStack(alignment: .leading) {
+        if draft.isEmpty {
+          Text(promptText)
+            .font(.system(size: 13))
+            .foregroundStyle(Color.white.opacity(0.46))
+            .lineLimit(1)
+            .allowsHitTesting(false)
+        }
+        TextField("", text: $draft)
+          .textFieldStyle(.plain)
+          .font(.system(size: 13))
+          .foregroundStyle(Color.white.opacity(0.94))
+          .onSubmit { submit() }
+      }
+      .environment(\.colorScheme, .dark)
+
+      Button {
+        voice.startAskFollowUpVoice(held: false)
+      } label: {
+        Image(systemName: "mic.fill")
+          .font(.system(size: 11.5, weight: .semibold))
+          .foregroundStyle(Color.white.opacity(micHover ? 0.98 : 0.78))
+          .frame(width: 26, height: 26)
+          .background(
+            Color.white.opacity(micHover ? 0.18 : 0.09),
+            in: Circle()
+          )
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .onHover { micHover = $0 }
+      .help(micTooltip)
+      .accessibilityLabel("语音追问")
+
+      Button(action: submit) {
+        Image(systemName: "arrow.up")
+          .font(.system(size: 11.5, weight: .bold))
+          .foregroundStyle(canSend ? Color.black : Color.white.opacity(0.35))
+          .frame(width: 26, height: 26)
+          .background(
+            canSend ? Color.white : Color.white.opacity(0.08),
+            in: Circle()
+          )
+          .contentShape(Circle())
+      }
+      .buttonStyle(.plain)
+      .disabled(!canSend)
+      .help("发送追问")
+      .accessibilityLabel("发送追问")
+    }
+    .padding(.leading, 14)
+    .padding(.trailing, 7)
+    .padding(.vertical, 6)
+    .background(Color.white.opacity(0.065), in: Capsule())
+    .overlay(Capsule().strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75))
   }
 }

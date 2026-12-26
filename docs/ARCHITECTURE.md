@@ -85,11 +85,15 @@ flowchart LR
         - **超时未读取** → 立即恢复原剪贴板并返回 `.unavailable`，由外层 `InsertionFallbackCopy` 正式写入剪贴板并提示「已复制，可直接 ⌘V」。
    - **自动发送防护**（`sendAutoKey`）：等待 90 ms 后复核任务未取消、前台 `pid` 未变、未进入安全输入/密码框，且焦点窗口标题（`focusedWindowTitle`）与上屏时一致，方才投递 `Enter` / `⌘Enter`。
 
-### 2.2 流式快速问答链路（`Services/QuickAskService.swift`）
+### 2.2 流式多轮快速问答链路（`Services/QuickAskService.swift`、`Voice.swift`、`VoiceHUDView.swift`）
 
 - 触发后复用同一套录音与豆包 ASR 链路获取问题文本，并自动注入用户本地日期时间与时区上下文。
-- 由 `QuickAskService` 路由至所选问答服务（支持 **ChatGPT 订阅 OAuth**，见 `ChatGPTAuthService.swift`，含思考强度、联网搜索与 Fast 模式；或通用 OpenAI 兼容 API 模型）。
-- 支持全链路**实时流式输出**（`onDelta` 回调 + 50 ms UI 节流）：收到首字即展开灵动岛浮窗并通过 `Views/MarkdownContentView.swift` 增量渲染 Markdown（支持 GFM 表格与任务列表），支持随时点击「停止」保留已生成内容、双击 `Esc` 关闭和一键复制，不执行自动上屏。
+- 由 `QuickAskService` 路由至所选问答服务（支持 **ChatGPT 订阅 OAuth**，见 `ChatGPTAuthService.swift`，含思考强度、联网搜索与 Fast 模式，使用 Responses API `input_text`/`output_text` 多轮负载；或 **DeepSeek 联网问答**，使用 Chat Completions 多轮消息数组）。
+- 支持全链路**实时流式输出**（`onDelta` 回调 + 50 ms UI 节流）：收到首字即展开灵动岛浮窗并通过 `Views/MarkdownContentView.swift` 增量渲染 Markdown（支持 GFM 表格、任务列表与**代码块一键复制**），支持随时点击「停止」保留已生成内容。
+- **多轮追问、固定浮窗与一键插入**：
+  - 浮窗底部支持**文字追问**与**语音追问**（点击麦克风按钮、再次按下快速问答快捷键，或在问答浮窗打开期间直接按主听写键如 `Fn` 均可触发追问，沿用按键的按住/免提手势；底部原地显示波形与实时字幕而不遮挡历史对话），默认保留最近 6 轮有效问答上下文，且每轮追问同步落盘至 `HistoryStore`。
+  - 支持**固定浮窗（Pin）**，固定后切换窗口或按 `Esc` 不误关闭；通过 `VoicePanel.acceptsKeyInput` + `becomesKeyOnlyIfNeeded` 兼顾输入框键盘聚焦与按钮非激活交互。
+  - 每条回答均支持**一键插入光标处**（`insertAskAnswer`）：复用 `Destination` 双通道上屏，若当前焦点位于问答输入框内则自动切回上一个外部应用再写入，不可写入时自动降级复制到剪贴板。
 
 ### 2.3 悬浮胶囊位置管理（`Services/VoicePanel.swift`）
 

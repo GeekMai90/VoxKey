@@ -1,17 +1,62 @@
 import Foundation
 
+struct QuickAskMessage: Equatable, Sendable {
+  enum Role: String, Equatable, Sendable {
+    case user
+    case assistant
+  }
+
+  let role: Role
+  let text: String
+}
+
+struct QuickAskTurn: Identifiable, Equatable, Sendable {
+  let id: UUID
+  var question: String
+  var answer: String
+  var isStreaming: Bool
+  var error: String?
+
+  init(
+    id: UUID = UUID(),
+    question: String,
+    answer: String = "",
+    isStreaming: Bool = false,
+    error: String? = nil
+  ) {
+    self.id = id
+    self.question = question
+    self.answer = answer
+    self.isStreaming = isStreaming
+    self.error = error
+  }
+}
+
 protocol QuickAskProviderAdapter: Sendable {
   func warmUp(service: QuickAskService)
   func validate(service: QuickAskService) async throws -> String
   func ask(
     service: QuickAskService,
-    question: String,
+    messages: [QuickAskMessage],
     onDelta: (@Sendable (String) -> Void)?
   ) async throws -> String
 }
 
 extension QuickAskProviderAdapter {
   func warmUp(service: QuickAskService) {}
+
+  func ask(
+    service: QuickAskService,
+    question: String,
+    onDelta: (@Sendable (String) -> Void)?
+  ) async throws -> String {
+    try await ask(
+      service: service,
+      messages: QuickAskPrompts.conversationMessages(history: [], currentQuestion: question),
+      onDelta: onDelta
+    )
+  }
+
   func ask(service: QuickAskService, question: String) async throws -> String {
     try await ask(service: service, question: question, onDelta: nil)
   }
@@ -49,8 +94,33 @@ enum QuickAskPrompts {
       "你是简洁准确的快速问答助手，不要添加称呼或问候。\(context)用简体中文简明回答问题；涉及“今天/明天/最近”等相对时间请以当前用户本地时间为准；无法确定的事实请明确说明。"
   }
 
-  static func userPrompt(for question: String) -> String {
-    "以下为语音转写内容：\n" + question
+  static func userPrompt(for question: String, fromVoice: Bool = true) -> String {
+    fromVoice ? "以下为语音转写内容：\n" + question : question
+  }
+
+  /// 组装多轮对话上下文（默认保留最近 6 轮有效问答，控制 token 占用与延迟）。
+  static func conversationMessages(
+    history: [QuickAskTurn],
+    currentQuestion: String,
+    currentFromVoice: Bool = true,
+    maxHistoryTurns: Int = 6
+  ) -> [QuickAskMessage] {
+    let validHistory = history.filter {
+      !$0.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        && $0.error == nil
+    }
+    var messages: [QuickAskMessage] = []
+    for turn in validHistory.suffix(max(0, maxHistoryTurns)) {
+      messages.append(QuickAskMessage(role: .user, text: turn.question))
+      messages.append(QuickAskMessage(role: .assistant, text: turn.answer))
+    }
+    let promptText =
+      messages.isEmpty
+      ? userPrompt(for: currentQuestion, fromVoice: currentFromVoice)
+      : currentQuestion
+    messages.append(QuickAskMessage(role: .user, text: promptText))
+    return messages
   }
 }
 
@@ -161,11 +231,11 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
   private struct RequestBody: Encodable {
     struct InputMessage: Encodable {
       struct ContentPart: Encodable {
-        let type = "input_text"
+        let type: String
         let text: String
       }
       let type = "message"
-      let role = "user"
+      let role: String
       let content: [ContentPart]
     }
 
@@ -210,7 +280,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     let result = try await send(
       service: service,
       instructions: "你是连接测试助手。",
-      userText: "只回复 OK。",
+      messages: [QuickAskMessage(role: .user, text: "只回复 OK。")],
       useWebSearch: false,
       reasoningEffort: service.reasoningEffort)
     guard !result.isEmpty else { throw VoxError("ChatGPT 没有返回测试结果") }
@@ -220,13 +290,13 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
 
   func ask(
     service: QuickAskService,
-    question: String,
+    messages: [QuickAskMessage],
     onDelta: (@Sendable (String) -> Void)?
   ) async throws -> String {
     try await send(
       service: service,
       instructions: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
-      userText: QuickAskPrompts.userPrompt(for: question),
+      messages: messages,
       useWebSearch: service.enableWebSearch,
       reasoningEffort: service.reasoningEffort,
       onDelta: onDelta)
@@ -235,7 +305,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
   private func send(
     service: QuickAskService,
     instructions: String,
-    userText: String,
+    messages: [QuickAskMessage],
     useWebSearch: Bool,
     reasoningEffort: ChatGPTReasoningEffort,
     onDelta: (@Sendable (String) -> Void)? = nil
@@ -251,7 +321,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
 
     do {
       return try await executeRequest(
-        auth: auth, model: model, instructions: instructions, userText: userText,
+        auth: auth, model: model, instructions: instructions, messages: messages,
         useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
         enableFastMode: service.enableFastMode, onDelta: onDelta)
     } catch let error as ChatGPTHTTPUnauthorized {
@@ -260,7 +330,7 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
       }
       auth = try await ChatGPTAuthService.refresh(session: auth, serviceID: service.id)
       return try await executeRequest(
-        auth: auth, model: model, instructions: instructions, userText: userText,
+        auth: auth, model: model, instructions: instructions, messages: messages,
         useWebSearch: useWebSearch, reasoningEffort: reasoningEffort,
         enableFastMode: service.enableFastMode, onDelta: onDelta)
     }
@@ -270,11 +340,22 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
     let message: String
   }
 
+  static func encodeResponsesInput(_ messages: [QuickAskMessage]) -> [[String: Any]] {
+    messages.map { msg in
+      let partType = msg.role == .assistant ? "output_text" : "input_text"
+      return [
+        "type": "message",
+        "role": msg.role.rawValue,
+        "content": [["type": partType, "text": msg.text]],
+      ]
+    }
+  }
+
   private func executeRequest(
     auth: ChatGPTAuthSession,
     model: String,
     instructions: String,
-    userText: String,
+    messages: [QuickAskMessage],
     useWebSearch: Bool,
     reasoningEffort: ChatGPTReasoningEffort,
     enableFastMode: Bool,
@@ -292,12 +373,17 @@ struct ChatGPTQuickAskProviderAdapter: QuickAskProviderAdapter {
         request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
       }
 
+      let inputMessages: [RequestBody.InputMessage] = messages.map { msg in
+        let partType = msg.role == .assistant ? "output_text" : "input_text"
+        return RequestBody.InputMessage(
+          role: msg.role.rawValue,
+          content: [.init(type: partType, text: msg.text)]
+        )
+      }
       let body = RequestBody(
         model: model,
         instructions: instructions,
-        input: [
-          .init(content: [.init(text: userText)])
-        ],
+        input: inputMessages,
         tools: useWebSearch ? [RequestBody.WebSearchTool()] : nil,
         reasoning: effort.map { RequestBody.Reasoning(effort: $0) },
         serviceTier: serviceTier
@@ -568,7 +654,7 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
     let result = try await complete(
       service: service,
       systemPrompt: "你是连接测试助手。",
-      userText: "只回复 OK。",
+      messages: [QuickAskMessage(role: .user, text: "只回复 OK。")],
       useWebSearch: false,
       onDelta: nil)
     guard !result.isEmpty else { throw VoxError("DeepSeek 没有返回测试结果") }
@@ -578,13 +664,13 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
 
   func ask(
     service: QuickAskService,
-    question: String,
+    messages: [QuickAskMessage],
     onDelta: (@Sendable (String) -> Void)?
   ) async throws -> String {
     try await complete(
       service: service,
       systemPrompt: QuickAskPrompts.systemPrompt(webSearchEnabled: service.enableWebSearch),
-      userText: QuickAskPrompts.userPrompt(for: question),
+      messages: messages,
       useWebSearch: service.enableWebSearch,
       onDelta: onDelta)
   }
@@ -592,7 +678,7 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
   private func complete(
     service: QuickAskService,
     systemPrompt: String,
-    userText: String,
+    messages: [QuickAskMessage],
     useWebSearch: Bool,
     onDelta: (@Sendable (String) -> Void)?
   ) async throws -> String {
@@ -618,13 +704,14 @@ struct DeepSeekQuickAskProviderAdapter: QuickAskProviderAdapter {
     if shouldStream {
       request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
     }
+    var payloadMessages = [Message(role: "system", content: systemPrompt)]
+    payloadMessages.append(
+      contentsOf: messages.map { Message(role: $0.role.rawValue, content: $0.text) }
+    )
     request.httpBody = try JSONEncoder().encode(
       Request(
         model: model,
-        messages: [
-          Message(role: "system", content: systemPrompt),
-          Message(role: "user", content: userText),
-        ],
+        messages: payloadMessages,
         stream: shouldStream,
         temperature: 0.3,
         maxTokens: 4096,

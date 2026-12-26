@@ -1,6 +1,7 @@
+import AppKit
 import SwiftUI
 
-struct MarkdownContentView: View {
+struct MarkdownContentView: View, Equatable {
   let markdown: String
   var fontSize: CGFloat = 13.5
   var lineSpacing: CGFloat = 4.5
@@ -164,23 +165,15 @@ struct MarkdownContentView: View {
       .padding(.vertical, 2)
 
     case .codeBlock(_, let language, let code):
-      VStack(alignment: .leading, spacing: 6) {
-        if let language, !language.isEmpty {
-          Text(language)
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .foregroundStyle(secondaryTextColor)
-        }
-        ScrollView(.horizontal, showsIndicators: false) {
-          Text(code)
-            .font(.system(size: max(12, fontSize - 1), design: .monospaced))
-            .foregroundStyle(primaryTextColor)
-            .lineSpacing(3)
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-      }
-      .padding(.horizontal, 11)
-      .padding(.vertical, 9)
-      .background(codeBackgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+      MarkdownCodeBlockView(
+        language: language,
+        code: code,
+        fontSize: fontSize,
+        primaryTextColor: primaryTextColor,
+        secondaryTextColor: secondaryTextColor,
+        codeBackgroundColor: codeBackgroundColor,
+        isDarkHUD: isDarkHUD
+      )
 
     case .table(_, let headers, let alignments, let rows):
       tableView(headers: headers, alignments: alignments, rows: rows)
@@ -535,5 +528,90 @@ struct MarkdownContentView: View {
     guard afterDigits.hasPrefix(". ") || afterDigits.hasPrefix(") ") else { return nil }
     let text = String(afterDigits.dropFirst(2))
     return (indent, String(digits), text)
+  }
+}
+
+private struct MarkdownCodeBlockView: View {
+  let language: String?
+  let code: String
+  let fontSize: CGFloat
+  let primaryTextColor: Color
+  let secondaryTextColor: Color
+  let codeBackgroundColor: Color
+  let isDarkHUD: Bool
+
+  @State private var copied = false
+  @State private var hovered = false
+  @State private var resetTask: Task<Void, Never>?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack(spacing: 6) {
+        if let language, !language.isEmpty {
+          Text(language)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(secondaryTextColor)
+        } else {
+          Text("code")
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(secondaryTextColor.opacity(0.65))
+        }
+        Spacer(minLength: 0)
+        Button {
+          NSPasteboard.general.clearContents()
+          NSPasteboard.general.setString(code, forType: .string)
+          resetTask?.cancel()
+          withAnimation(.easeOut(duration: 0.16)) {
+            copied = true
+          }
+          resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1400))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.18)) {
+              copied = false
+            }
+          }
+        } label: {
+          HStack(spacing: 3.5) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+              .font(.system(size: 10, weight: .semibold))
+            Text(copied ? "已复制" : "复制代码")
+              .font(.system(size: 10.5, weight: .medium))
+          }
+          .foregroundStyle(
+            copied
+              ? (isDarkHUD ? Color(red: 0.36, green: 0.88, blue: 0.56) : Color.green)
+              : secondaryTextColor
+          )
+          .padding(.horizontal, 7)
+          .padding(.vertical, 2.5)
+          .background(
+            (isDarkHUD ? Color.white : Color.primary).opacity(hovered || copied ? 0.12 : 0.06),
+            in: Capsule()
+          )
+        }
+        .buttonStyle(.plain)
+        .opacity(hovered || copied ? 1 : 0.72)
+        .help("复制代码块")
+      }
+
+      ScrollView(.horizontal, showsIndicators: false) {
+        Text(code)
+          .font(.system(size: max(12, fontSize - 1), design: .monospaced))
+          .foregroundStyle(primaryTextColor)
+          .lineSpacing(3)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .padding(.horizontal, 11)
+    .padding(.vertical, 9)
+    .background(codeBackgroundColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    .onHover { hovered = $0 }
+    .onDisappear {
+      resetTask?.cancel()
+      resetTask = nil
+      copied = false
+      hovered = false
+    }
   }
 }

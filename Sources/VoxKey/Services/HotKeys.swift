@@ -349,16 +349,22 @@ import SwiftUI
         return
       }
 
-      if voice.active == nil {
+      if !voice.isCapturingOrProcessing {
         resetGestureState()
       }
 
+      let isCapturingFollowUp =
+        voice.isAskFollowUpRecording
+        && (slot == .action(.ask) || slot == .primaryDictation
+          || (action == .dictation && slot.forcedModeID == nil))
       let isCapturingCurrentAction =
-        voice.active == action && (voice.recording || voice.phase == .preparingMicrophone)
-      // 免提录音期间（如 Fn+空格 启动快速问答、Fn+Shift 启动翻译），轻按主听写键（如 Fn）也可直接结束并开始处理。
+        (voice.active == action && (voice.recording || voice.phase == .preparingMicrophone))
+        || isCapturingFollowUp
+      // 免提录音期间（如 Fn+空格 启动快速问答、Fn+Shift 启动翻译、或快速问答追问），轻按主听写键（如 Fn）也可直接结束并开始处理。
       let canPrimaryStopHandsFree =
-        slot == .primaryDictation && voice.active != nil && isHandsFree
-        && (voice.recording || voice.phase == .preparingMicrophone)
+        slot == .primaryDictation && isHandsFree
+        && ((voice.active != nil && (voice.recording || voice.phase == .preparingMicrophone))
+          || voice.isAskFollowUpRecording)
 
       switch triggerMode {
       case .toggle:
@@ -366,7 +372,7 @@ import SwiftUI
         if isSingleModifierSlot(slot) {
           activeSlot = slot
           activePressStartTime = now
-        } else if voice.active == nil {
+        } else if !voice.isCapturingOrProcessing {
           activeSlot = slot
           activePressStartTime = nil
           isHandsFree = true
@@ -382,7 +388,7 @@ import SwiftUI
         if canPrimaryStopHandsFree {
           resetGestureState()
           voice.stop()
-        } else if voice.active == nil {
+        } else if !voice.isCapturingOrProcessing {
           activeSlot = slot
           activePressStartTime = now
           isHandsFree = false
@@ -395,12 +401,12 @@ import SwiftUI
         if (isCapturingCurrentAction && isHandsFree) || canPrimaryStopHandsFree {
           resetGestureState()
           voice.stop()
-        } else if voice.active == nil {
+        } else if !voice.isCapturingOrProcessing {
           activeSlot = slot
           activePressStartTime = now
           isHandsFree = false
           voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
-        } else if voice.active != action {
+        } else if !isCapturingCurrentAction {
           NSSound.beep()
         }
 
@@ -410,7 +416,7 @@ import SwiftUI
           doubleTapSecondPressSlots.remove(slot)
           resetGestureState()
           voice.stop()
-        } else if voice.active == nil {
+        } else if !voice.isCapturingOrProcessing {
           activeSlot = slot
           activePressStartTime = now
           if let lastRelease = doubleTapLastRelease[slot],
@@ -428,18 +434,24 @@ import SwiftUI
       downSlots.remove(slot)
       guard activeSlot == slot else { return }
 
+      let isCapturingFollowUp =
+        voice.isAskFollowUpRecording
+        && (slot == .action(.ask) || slot == .primaryDictation
+          || (action == .dictation && slot.forcedModeID == nil))
       let isCapturingCurrentAction =
-        voice.active == action && (voice.recording || voice.phase == .preparingMicrophone)
+        (voice.active == action && (voice.recording || voice.phase == .preparingMicrophone))
+        || isCapturingFollowUp
       let canPrimaryStopHandsFree =
-        slot == .primaryDictation && voice.active != nil && isHandsFree
-        && (voice.recording || voice.phase == .preparingMicrophone)
+        slot == .primaryDictation && isHandsFree
+        && ((voice.active != nil && (voice.recording || voice.phase == .preparingMicrophone))
+          || voice.isAskFollowUpRecording)
 
       switch triggerMode {
       case .toggle:
         activeSlot = nil
         activePressStartTime = nil
         if isSingleModifierSlot(slot) {
-          if voice.active == nil {
+          if !voice.isCapturingOrProcessing {
             isHandsFree = true
             voice.trigger(action, held: false, forcedModeID: slot.forcedModeID)
           } else if isCapturingCurrentAction || canPrimaryStopHandsFree {
@@ -486,7 +498,7 @@ import SwiftUI
         let held = activePressStartTime.map { now - $0 } ?? 0
         activePressStartTime = nil
         activeSlot = nil
-        guard voice.active == nil else {
+        guard !voice.isCapturingOrProcessing else {
           doubleTapSecondPressSlots.remove(slot)
           return
         }
@@ -1115,7 +1127,9 @@ import SwiftUI
       guard pressedSingleModifiers.insert(changedMod).inserted else { return }
       chordedSingleModifiers.remove(changedMod)
 
-      if changedMod == .fn && !wasFnDown && !fnComboBindings.isEmpty && Voice.shared.active == nil {
+      if changedMod == .fn && !wasFnDown && !fnComboBindings.isEmpty
+        && !Voice.shared.isCapturingOrProcessing
+      {
         // 同时绑定了单键 Fn 与 Fn+组合键时，提前预热音频并等待 110ms 消歧，避免按 Fn+⇧/Fn+空格 误触单键 Fn
         Capture.warmUp()
         cancelPendingSoloFn()

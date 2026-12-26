@@ -226,6 +226,40 @@ import Foundation
     precondition(overview.totalDuration == 16.0)
     precondition(overview.averageSpeed > 0)
 
-    print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换及概览统计测试全部通过")
+    // 10. 验证快速问答多轮上下文拼接、窗口裁剪、错误轮次跳过与 ChatGPT Responses 负载格式
+    let singleTurn = QuickAskPrompts.conversationMessages(
+      history: [], currentQuestion: "Swift 6 怎么处理并发", currentFromVoice: true)
+    precondition(singleTurn.count == 1)
+    precondition(singleTurn[0].role == .user && singleTurn[0].text.hasPrefix("以下为语音转写内容：\n"))
+
+    let pastTurns: [QuickAskTurn] = [
+      QuickAskTurn(question: "Q1", answer: "A1"),
+      QuickAskTurn(question: "Q_err", answer: "", error: "超时"),
+      QuickAskTurn(question: "Q2", answer: "A2"),
+      QuickAskTurn(question: "Q3", answer: "A3"),
+      QuickAskTurn(question: "Q4", answer: "A4"),
+    ]
+    let multiTurn = QuickAskPrompts.conversationMessages(
+      history: pastTurns,
+      currentQuestion: "继续举个例子",
+      currentFromVoice: false,
+      maxHistoryTurns: 2
+    )
+    // 跳过失败轮次，且仅保留最近 2 轮有效历史（Q3/A3, Q4/A4）+ 当前追问
+    precondition(multiTurn.count == 5)
+    precondition(multiTurn[0] == QuickAskMessage(role: .user, text: "Q3"))
+    precondition(multiTurn[1] == QuickAskMessage(role: .assistant, text: "A3"))
+    precondition(multiTurn[2] == QuickAskMessage(role: .user, text: "Q4"))
+    precondition(multiTurn[3] == QuickAskMessage(role: .assistant, text: "A4"))
+    precondition(multiTurn[4] == QuickAskMessage(role: .user, text: "继续举个例子"))
+
+    let encodedResponses = ChatGPTQuickAskProviderAdapter.encodeResponsesInput(multiTurn)
+    precondition(encodedResponses.count == 5)
+    let userParts = encodedResponses[0]["content"] as? [[String: String]]
+    let assistantParts = encodedResponses[1]["content"] as? [[String: String]]
+    precondition(userParts?.first?["type"] == "input_text")
+    precondition(assistantParts?.first?["type"] == "output_text")
+
+    print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换、多轮问答及概览统计测试全部通过")
   }
 }

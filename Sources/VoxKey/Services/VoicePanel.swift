@@ -54,6 +54,12 @@ final class VoicePanel: NSPanel, NSGestureRecognizerDelegate {
   private var placement: VoicePanelPlacement?
   let feedback = VoicePanelFeedback()
   private var drag: VoicePanelDrag?
+  /// 快速问答展开时允许点击追问输入框获取键盘焦点，其余状态保持完全非激活。
+  var acceptsKeyInput = false
+
+  override var canBecomeKey: Bool {
+    acceptsKeyInput
+  }
 
   init() {
     super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -62,7 +68,9 @@ final class VoicePanel: NSPanel, NSGestureRecognizerDelegate {
     collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     backgroundColor = .clear
     isOpaque = false
+    appearance = NSAppearance(named: .darkAqua)
     hidesOnDeactivate = false
+    becomesKeyOnlyIfNeeded = true
     isMovable = false
     hasShadow = false
     NotificationCenter.default.addObserver(
@@ -99,10 +107,16 @@ final class VoicePanel: NSPanel, NSGestureRecognizerDelegate {
   func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer,
                          shouldAttemptToRecognizeWith event: NSEvent) -> Bool {
     guard event.type == .leftMouseDown else { return true }
-    // 展开后的滚动区域需要保留拖选文字的手势。
-    if let hit = contentView?.hitTest(event.locationInWindow),
-      hit.enclosingScrollView != nil || hit is NSTextView || hit is NSControl {
-      return false
+    // 展开后的滚动区域与输入框需要保留拖选文字和输入聚焦手势。
+    if var current = contentView?.hitTest(event.locationInWindow) {
+      if current.enclosingScrollView != nil { return false }
+      while true {
+        if current is NSTextView || current is NSControl {
+          return false
+        }
+        guard let parent = current.superview, parent !== contentView else { break }
+        current = parent
+      }
     }
     drag = VoicePanelDrag(initialFrame: frame, initialMouse: convertPoint(toScreen: event.locationInWindow))
     return true
