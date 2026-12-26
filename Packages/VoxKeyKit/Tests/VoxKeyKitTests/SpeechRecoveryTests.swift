@@ -189,12 +189,25 @@ struct QuietTailTests {
     }
   }
 
-  @Test("强制切段、首轮断网、持续短音都不能按静音尾段忽略")
+  @Test("52 秒强制切段后不足 1.5 秒的短促杂音尾段，两次空识别时保留正文")
+  func hardCutBriefQuietTail() async throws {
+    let click = Data(repeating: 1, count: 640) + Data(count: 28_000)
+    let plan = try await recovery(tail: click, hardCut: true)
+    let result = try await plan.recover { _ in throw VoxError.emptyTranscript }
+    #expect(result == "已定稿的正文")
+  }
+
+  @Test("强切超 1.5 秒尾段、首轮断网、持续短音都不能按静音尾段忽略")
   func guardrails() async throws {
     let click = Data(repeating: 1, count: 640) + Data(count: 16_000)
+    let longHardCutTail = Data(repeating: 1, count: 640) + Data(count: 52_000)
     let word = Data(repeating: 2, count: 3_200) + Data(count: 12_800)
-    for plan in try await [recovery(tail: click, hardCut: true),
-                           recovery(tail: click, networkFailure: true), recovery(tail: word)] {
+    for plan in try await [
+      recovery(tail: longHardCutTail, hardCut: true),
+      recovery(tail: click, networkFailure: true),
+      recovery(tail: word),
+      recovery(tail: word, hardCut: true),
+    ] {
       await #expect(throws: VoxError.self) {
         try await plan.recover { _ in throw VoxError.emptyTranscript }
       }

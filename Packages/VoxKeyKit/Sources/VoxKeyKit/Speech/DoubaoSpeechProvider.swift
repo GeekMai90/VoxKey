@@ -423,8 +423,13 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
             continue
           }
           guard SpeechAudio.hasAudibleAudio(segment.pcm) else { continue }
-          recovery.checkQuietTail = index == segments.count - 1 && index > 0
-            && lastCutAtSilence && failure == .emptyTranscript && recovery.missingCount == 0
+          if index == segments.count - 1 && index > 0
+            && failure == .emptyTranscript && recovery.missingCount == 0
+          {
+            recovery.quietTailCheck = lastCutAtSilence ? .afterSilence : .afterHardCut
+          } else {
+            recovery.quietTailCheck = .none
+          }
         }
         logger.info("ASR segment \(index) failed, bytes=\(segment.pcm.count), timeout=\(segment.watch.timedOut)")
         recovery.parts.append(.missing(segment.pcm))

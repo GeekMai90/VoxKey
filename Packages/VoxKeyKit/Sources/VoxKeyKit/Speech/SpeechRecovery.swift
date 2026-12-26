@@ -12,13 +12,26 @@ public struct SpeechSegmentRecovery: LocalizedError, Sendable {
     case final(String)
     case missing(Data)
   }
+  enum QuietTailCheck: Sendable {
+    case none
+    case afterSilence
+    case afterHardCut
+
+    var maxBytes: Int {
+      switch self {
+      case .none: 0
+      case .afterSilence: 2 * 32_000
+      case .afterHardCut: 48_000
+      }
+    }
+  }
   var parts: [Part] = []
-  var checkQuietTail = false
+  var quietTailCheck: QuietTailCheck = .none
 
   // 末尾停顿中的短促碰撞声也会触发单窗 RMS。仅对两次空终帧的短尾段复核，
   // 出现持续声音或累积声音较多时仍按识别失败处理。
-  static func hasOnlyBriefImpulses(_ pcm: Data) -> Bool {
-    guard pcm.count <= 2 * 32_000 else { return false }
+  static func hasOnlyBriefImpulses(_ pcm: Data, maxBytes: Int = 2 * 32_000) -> Bool {
+    guard pcm.count <= maxBytes else { return false }
     var consecutive = 0
     var total = 0
     for start in stride(from: 0, to: pcm.count, by: 320) {
@@ -49,8 +62,9 @@ public struct SpeechSegmentRecovery: LocalizedError, Sendable {
         guard !text.isEmpty else { throw VoxError("分段识别结果为空，请重试") }
         completed.parts[index] = .final(text)
       } catch let error as VoxError where error == .emptyTranscript {
-        guard checkQuietTail, index > 0, index == parts.count - 1,
-          Self.hasOnlyBriefImpulses(pcm) else {
+        guard quietTailCheck != .none, index > 0, index == parts.count - 1,
+          Self.hasOnlyBriefImpulses(pcm, maxBytes: quietTailCheck.maxBytes)
+        else {
           throw VoxError("部分录音未能识别，请重试")
         }
         completed.parts[index] = .final("")
