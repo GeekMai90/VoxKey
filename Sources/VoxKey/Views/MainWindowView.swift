@@ -96,6 +96,7 @@ struct MainWindowView: View {
         case .history: HistoryView()
         case .ai: AISettingsView()
         case .modes: ModesView()
+        case .voiceCommands: VoiceCommandsView()
         case .dictionary: DictionaryView()
         case .settings: SettingsView()
         }
@@ -105,7 +106,7 @@ struct MainWindowView: View {
     }
     .navigationSplitViewStyle(.balanced)
     .toolbar {
-      if selection != .dictionary && selection != .history {
+      if selection != .dictionary && selection != .history && selection != .voiceCommands {
         ToolbarItem(placement: .primaryAction) {
           Color.clear
             .frame(width: 1, height: 1)

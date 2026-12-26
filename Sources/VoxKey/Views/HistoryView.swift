@@ -131,6 +131,7 @@ private struct HistoryDetail: View {
   private var processTitle: String {
     switch entry.action {
     case .dictation: "润色"
+    case .voiceCommand: "指令"
     case .ask: "回答"
     case .editSelection: "改写"
     case .translate: "翻译"

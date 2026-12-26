@@ -17,6 +17,9 @@ settings:
     INFOPLIST_KEY_CFBundleDisplayName: VoxKey
     INFOPLIST_KEY_LSApplicationCategoryType: "public.app-category.productivity"
     INFOPLIST_KEY_NSMicrophoneUsageDescription: "VoxKey 在你开始听写时录音，并交给所选语音识别服务转写。"
+    INFOPLIST_KEY_NSAppleEventsUsageDescription: "VoxKey 在运行 AppleScript 或快捷指令自动化动作时，需要通过 Apple Events 控制你指定的应用程序。"
+    INFOPLIST_KEY_NSRemindersFullAccessUsageDescription: "VoxKey 在通过语音指令添加待办事项时，需要访问你的系统「提醒事项」。"
+    INFOPLIST_KEY_NSCalendarsFullAccessUsageDescription: "VoxKey 在通过语音指令安排日程时，需要访问你的系统「日历」。"
     CODE_SIGN_ENTITLEMENTS: Sources/VoxKey/VoxKey.entitlements
     ENABLE_APP_SANDBOX: NO
 packages:

@@ -40,6 +40,7 @@ struct HUDNotice: Equatable {
     } else if hasOriginal {
       switch action {
       case .dictation: title = "润色失败"
+      case .voiceCommand: title = "指令处理失败"
       case .translate: title = "翻译失败"
       case .editSelection: title = "改写失败"
       case .ask: title = "回答失败"
@@ -72,15 +73,18 @@ struct HUDNotice: Equatable {
   var isAskPinned = false
   var isAskFollowUpRecording = false
   var isAskFollowUpTranscribing = false
-  /// 当前是否正在进行主流程或快速问答追问的录音/转写，供 HotKeys 协调按键起停。
+  /// 当前是否正在进行主流程、语音指令交互或快速问答追问的录音/转写，供 HotKeys 协调按键起停。
   var isCapturingOrProcessing: Bool {
     active != nil || isAskFollowUpRecording || isAskFollowUpTranscribing
+      || VoiceCommandCoordinator.shared.isBusy
   }
   var askFollowUpDraft = ""
   var askActiveModelLabel = ""
   var askInsertFeedback: (turnID: UUID, message: String, inserted: Bool)?
   var askSelectedContext = ""
   var editSelectionSource = ""
+  private var askSessionFromVoiceCommand = false
+  private var askSessionVoiceCommandModel: ResolvedVoiceCommandModel?
   private var editSelectionDidAutoSelectAll = false
   private var recoveringSpeech = false
   private var delayTask: Task<Void, Never>?
@@ -100,6 +104,13 @@ struct HUDNotice: Equatable {
   private var usedOriginalEarly = false
   private var askStoppedByUser = false
   var processingLabel: String {
+    if active == .voiceCommand {
+      switch VoiceCommandCoordinator.shared.hudState {
+      case .matching(let label): return label
+      case .executing(let name, _): return "正在执行 \(name)"
+      default: break
+      }
+    }
     guard slowProcessing else { return "正在处理" }
     return recoveringSpeech ? "正在重试" : "耐心等待"
   }
@@ -226,6 +237,11 @@ struct HUDNotice: Equatable {
       NSSound.beep()
       return
     }
+    // 等待指令确认、歧义选择或正在执行指令时，再次按快捷键不得隐式确认或误启新会话。
+    if VoiceCommandCoordinator.shared.isBusy {
+      NSSound.beep()
+      return
+    }
     // 快速问答浮窗已展示结果时，同时支持快速问答快捷键（如 Fn+空格）与主听写键（如单按 Fn）直接开始语音追问。
     if active == nil && isAskResult && !askTurns.isEmpty && !isAskStreaming
       && (action == .ask || (action == .dictation && forcedModeID == nil))
@@ -240,12 +256,14 @@ struct HUDNotice: Equatable {
     cancel()
     demoMode = false
     let focusedTarget = Destination()
-    guard focusedTarget.secure != true else {
-      isError = true
-      status = "密码框中已暂停语音输入"
-      notice = HUDNotice(title: status)
-      show()
-      return
+    if action != .voiceCommand {
+      guard focusedTarget.secure != true else {
+        isError = true
+        status = "密码框中已暂停语音输入"
+        notice = HUDNotice(title: status)
+        show()
+        return
+      }
     }
     destination = nil
     self.held = held
@@ -331,6 +349,10 @@ struct HUDNotice: Equatable {
   }
   func handleEscapePress() {
     if notice != nil { cancel(); return }
+    if VoiceCommandCoordinator.shared.isShowingInteractiveCard {
+      cancel()
+      return
+    }
     if isAskFollowUpRecording || isAskFollowUpTranscribing {
       if escapeConfirmToast {
         cancelAskFollowUp()
@@ -384,6 +406,10 @@ struct HUDNotice: Equatable {
   }
 
   func cancel() {
+    commandTestID = nil
+    VoiceCommandCoordinator.shared.cancelSession()
+    askSessionFromVoiceCommand = false
+    askSessionVoiceCommandModel = nil
     delayTask?.cancel()
     polishSlowTask?.cancel()
     polishSlowTask = nil
@@ -499,9 +525,21 @@ struct HUDNotice: Equatable {
     guard let target = store.mode(atOptionNumber: optionNumber) else { return }
     selectMode(target)
   }
+  private(set) var commandTestID: UUID?
+
+  func startCommandTest(id: UUID, completion: @escaping @MainActor (String?, String?) -> Void) -> Bool {
+    guard !isCapturingOrProcessing, !isAskResult, !isAskStreaming else { return false }
+    cancel()
+    held = false
+    commandTestID = id
+    start(.voiceCommand, replay: false, testCompletion: completion)
+    return true
+  }
+
   func start(
     _ action: VoiceAction, replay: Bool, triggeredAt: Double = CACurrentMediaTime(),
-    forcedModeID: UUID? = nil, useOriginal: Bool = false
+    forcedModeID: UUID? = nil, useOriginal: Bool = false,
+    testCompletion: (@MainActor (String?, String?) -> Void)? = nil
   ) {
     guard active == nil else { return }
     DictionaryAutoLearn.shared.finalizeActiveObservation()
@@ -578,6 +616,12 @@ struct HUDNotice: Equatable {
     if replay { show() }
     let initialFrontApp = NSWorkspace.shared.frontmostApplication
     let initialStore = ModeStoreModel.load()
+    let initialCommandTargetSnapshot: VoiceCommandTargetSnapshot? =
+      action == .voiceCommand ? VoiceCommandTargetSnapshot.captureCurrent() : nil
+    if let initialCommandTargetSnapshot {
+      VoiceCommandCoordinator.shared.beginRecording(
+        sessionID: id, targetSnapshot: initialCommandTargetSnapshot)
+    }
     self.forcedModeID = forcedModeID
     self.modeManuallyLocked = forcedModeID != nil
     let trace = replay ? nil : SpeechDiagnostics()
@@ -702,7 +746,7 @@ struct HUDNotice: Equatable {
           }
           let prefs = UserDefaults.standard
           let speechName = speechService.historyName
-          if replay {
+          if replay, action != .voiceCommand {
             if history.entry(recordID) == nil {
               history.begin(
                 HistoryEntry(id: recordID, action: action, speechModel: speechName),
@@ -714,16 +758,17 @@ struct HUDNotice: Equatable {
             }
           }
           let initialModeID = action == .dictation ? activeMode?.id : nil
-          let words: [String]
-          if speechCapabilities.supportsHotwords {
-            if !DictionaryStore.shared.entries.isEmpty {
-              words = DictionaryStore.shared.prioritizedWords(forMode: initialModeID)
-            } else {
-              words = prefs.stringArray(forKey: "words") ?? []
-            }
+          let commandWords = action == .voiceCommand && speechCapabilities.supportsHotwords
+            ? VoiceCommandStore.shared.hotwords : nil
+          let baseWords: [String]
+          if !speechCapabilities.supportsHotwords {
+            baseWords = []
+          } else if !DictionaryStore.shared.entries.isEmpty {
+            baseWords = DictionaryStore.shared.prioritizedWords(forMode: initialModeID)
           } else {
-            words = []
+            baseWords = prefs.stringArray(forKey: "words") ?? []
           }
+          let words = commandWords?.merged(with: baseWords) ?? baseWords
           let initialAccuracyOverride =
             action == .dictation ? activeMode?.speechLanguage.usesNonStreamMultilingual : nil
           let warmupContext = SpeechContext(
@@ -737,7 +782,8 @@ struct HUDNotice: Equatable {
             && ContextCapture.isEnabled
           async let capturedContext = ContextCapture.capture(
             frontmostApp: initialFrontApp,
-            hotwords: words,
+            hotwords: baseWords,
+            commandWords: commandWords,
             includeWindowContext: shouldCaptureWindowContext,
             modeID: initialModeID
           )
@@ -788,7 +834,9 @@ struct HUDNotice: Equatable {
               (action == .dictation ? activeMode?.textServiceID : nil)
               .flatMap { id in services.textServices.first { $0.id == id } }
               ?? services.activeTextService
-            if action == .ask, let quickAskService = services.activeQuickAskService,
+            if action == .voiceCommand {
+              // 语音指令在本地规则命中时不需要调用文本模型，录音阶段不预热多余文本模型。
+            } else if action == .ask, let quickAskService = services.activeQuickAskService,
               quickAskService.isConfigured
             {
               quickAskService.provider.makeAdapter().warmUp(service: quickAskService)
@@ -799,7 +847,10 @@ struct HUDNotice: Equatable {
               textService.provider.makeAdapter().warmUp(service: textService)
             }
             phase = .recording
-            status = action.title + " · 正在聆听"
+            status = testCompletion == nil ? action.title + " · 正在聆听" : "麦克风测试 · 仅预览"
+            if action == .voiceCommand {
+              showModeToast("语音指令")
+            }
             show()
             let setupMS = Int((captureStart - triggeredAt) * 1000)
             let micMS = Int((captureReady - captureStart) * 1000)
@@ -846,7 +897,7 @@ struct HUDNotice: Equatable {
               keepAlive?.cancel()
               pipe.continuation.finish()
               guard generation == id, !Task.isCancelled, phase == .processing else { return }
-              if !audio.isEmpty {
+              if !audio.isEmpty && action != .voiceCommand {
                 history.begin(
                   HistoryEntry(id: recordID, action: action, speechModel: speechName),
                   pcm: audio,
@@ -966,6 +1017,9 @@ struct HUDNotice: Equatable {
               }
               self.liveConfirmedTranscript = formattedConfirmed
               self.liveInterimTranscript = formattedInterim
+              if action == .voiceCommand, testCompletion == nil {
+                VoiceCommandCoordinator.shared.updateLiveCandidatePreview(transcript: rawFull)
+              }
               if !formattedFull.isEmpty { trace?.hudUpdated() }
             }
           }
@@ -1031,16 +1085,55 @@ struct HUDNotice: Equatable {
           if action == .dictation {
             promptContext.selectedText = await capturedSelectedText
           }
-          history.update(recordID) {
-            $0.original = text
-            $0.speechTime = asrWaitAfterStop
-            if action == .editSelection && !editSelectionSource.isEmpty {
-              $0.selectedSource = editSelectionSource
-            } else if action == .ask && !askSelectedContext.isEmpty {
-              $0.selectedSource = askSelectedContext
+          if action != .voiceCommand {
+            history.update(recordID) {
+              $0.original = text
+              $0.speechTime = asrWaitAfterStop
+              if action == .editSelection && !editSelectionSource.isEmpty {
+                $0.selectedSource = editSelectionSource
+              } else if action == .ask && !askSelectedContext.isEmpty {
+                $0.selectedSource = askSelectedContext
+              }
             }
           }
           audio = Data()
+        }
+        // 录音开始时固定测试用途，关闭面板或取消都不允许转到真实执行分支。
+        if let testCompletion {
+          guard generation == id else { return }
+          let text = original
+          cancel()
+          testCompletion(text, nil)
+          return
+        }
+        if action == .voiceCommand {
+          let snapshot = initialCommandTargetSnapshot ?? VoiceCommandTargetSnapshot.captureCurrent()
+          delayTask?.cancel()
+          processingFinished = false
+          await VoiceCommandCoordinator.shared.processFinalTranscript(
+            original,
+            sessionID: id,
+            targetSnapshot: snapshot,
+            onStreamingQuickAskDelta: { [weak self] partial, model in
+              guard let self, self.generation == id else { return }
+              self.receiveVoiceCommandQuickAskDelta(
+                question: self.original, partialAnswer: partial, model: model)
+            },
+            onFinishWithQuickAsk: { [weak self] question, finalAnswer, model in
+              guard let self, self.generation == id else { return }
+              self.enterVoiceCommandQuickAsk(
+                question: question, precomputedAnswer: finalAnswer, model: model, sessionID: id)
+            },
+            onFinishWithNotice: { [weak self] message, isError, seconds in
+              guard let self, self.generation == id else { return }
+              self.presentVoiceCommandNotice(message, isError: isError, seconds: seconds)
+            },
+            onShowHUD: { [weak self] in
+              guard let self, self.generation == id else { return }
+              self.show()
+            }
+          )
+          return
         }
         if !demoMode && destination == nil {
           // 以进入润色阶段时的前台应用和焦点作为本轮目标，不沿用开始录音时的窗口。
@@ -1415,7 +1508,7 @@ struct HUDNotice: Equatable {
             status = "快速问答"
             SoundFeedback.shared.playStop()
             monitorAskEscape()
-          case .translate, .dictation, .editSelection:
+          case .translate, .dictation, .editSelection, .voiceCommand:
             let uncertain = insertion == .unconfirmed
             isError = !autoCopied || uncertain
             if demoMode {
@@ -1432,16 +1525,24 @@ struct HUDNotice: Equatable {
         }
       } catch {
         guard generation == id else { return }
-        history.update(recordID) {
-          $0.failure = error.localizedDescription
-          if hasEnteredProcessing {
-            $0.total = Date().timeIntervalSince(processingStarted)
-            if original.isEmpty { $0.speechTime = $0.total }
-          } else {
-            $0.total = nil
-          }
-          if let textStart { $0.textTime = Date().timeIntervalSince(textStart) }
+        if let testCompletion {
+          cancel()
+          testCompletion(nil, error.localizedDescription)
+          return
         }
+        if action != .voiceCommand {
+          history.update(recordID) {
+            $0.failure = error.localizedDescription
+            if hasEnteredProcessing {
+              $0.total = Date().timeIntervalSince(processingStarted)
+              if original.isEmpty { $0.speechTime = $0.total }
+            } else {
+              $0.total = nil
+            }
+            if let textStart { $0.textTime = Date().timeIntervalSince(textStart) }
+          }
+        }
+        VoiceCommandCoordinator.shared.cancelSession()
         delayTask?.cancel()
         FailureLog.record("语音处理", error: error)
         limit?.cancel()
@@ -1584,6 +1685,9 @@ struct HUDNotice: Equatable {
     }
   }
   var panelPlacement: VoicePanelPlacement {
+    if VoiceCommandCoordinator.shared.isShowingInteractiveCard && !isAskResult && notice == nil {
+      return VoicePanelPlacement(size: NSSize(width: 472, height: 396), bottomInset: 28)
+    }
     if ((active != nil && !isAskStreaming && !isAskResult) || notice != nil) {
       // 保留额外的阴影空间，避免浅色背景下露出窗口的矩形边缘。
       let outset: CGFloat = 28
@@ -1609,6 +1713,8 @@ struct HUDNotice: Equatable {
     }
     guard let panel, let screen = (panel.isVisible ? panel.screen : nil) ?? NSScreen.main else { return }
     let alreadyExpandedAsk = isAskResult && hudExpanded && notice == nil
+    let showingCommandCard = VoiceCommandCoordinator.shared.isShowingInteractiveCard && notice == nil
+    // 确认/歧义卡片绝不抢占前台应用焦点（acceptsKeyInput 保持 false），保证原窗口可接收 A7/A8。
     panel.acceptsKeyInput = isAskResult && notice == nil
     hudPresented = true
     if !alreadyExpandedAsk {
@@ -1616,17 +1722,191 @@ struct HUDNotice: Equatable {
     }
     panel.alphaValue = 1
     panel.place(panelPlacement, on: screen)
+    // 当用户隐藏了所有应用（包括 VoxKey，NSApp.isHidden == true）在纯桌面触发语音时，
+    // 直接对浮窗调用 orderFrontRegardless 会触发 AppKit 自动 unhide 整个应用，把隐藏的设置主窗口重新弹回前台。
+    // 先将隐藏中的常规窗口 orderOut，再仅显示悬浮胶囊，彻底避免主窗口误弹出。
+    if NSApp.isHidden {
+      for window in NSApp.windows where window !== panel && !(window is VoicePanel) {
+        if window.canBecomeMain || window.styleMask.contains(.titled) {
+          window.orderOut(nil)
+        }
+      }
+    }
     panel.orderFrontRegardless()
-    if !alreadyExpandedAsk && (active == nil || isAskStreaming) && notice == nil {
+    if !alreadyExpandedAsk && (active == nil || isAskStreaming || showingCommandCard) && notice == nil {
       // 待一帧提交后再由小胶囊原地撑开成大卡片。
       let currentGeneration = generation
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(16))
         guard self.generation == currentGeneration,
-          (self.active == nil || self.isAskStreaming), self.notice == nil
+          (self.active == nil || self.isAskStreaming
+            || VoiceCommandCoordinator.shared.isShowingInteractiveCard),
+          self.notice == nil
         else { return }
         withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
           self.hudExpanded = true
+        }
+      }
+    }
+  }
+
+  // MARK: - Voice Command HUD & Quick Ask Handoff
+
+  func presentVoiceCommandNotice(_ message: String, isError: Bool, seconds: Int?) {
+    delayTask?.cancel()
+    processingFinished = true
+    active = nil
+    phase = .idle
+    recording = false
+    isAskStreaming = false
+    clearEscapeMonitors()
+    self.isError = isError
+    status = message
+    result = ""
+    retry = nil
+    notice = HUDNotice(title: message, seconds: seconds)
+    show()
+  }
+
+  func receiveVoiceCommandQuickAskDelta(
+    question: String,
+    partialAnswer: String,
+    model: ResolvedVoiceCommandModel
+  ) {
+    let trimmed = partialAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !askStoppedByUser else { return }
+    askSessionFromVoiceCommand = true
+    askSessionVoiceCommandModel = model
+    askActiveModelLabel = model.displayLabel
+    if askTurns.isEmpty {
+      askTurns = [QuickAskTurn(question: question, answer: trimmed, isStreaming: true)]
+    } else if trimmed.count >= askTurns[0].answer.count {
+      askTurns[0].answer = trimmed
+      askTurns[0].isStreaming = true
+    }
+    result = trimmed
+    if !isAskStreaming {
+      isAskStreaming = true
+      isAskResult = true
+      status = "快速问答"
+      show()
+    }
+  }
+
+  func enterVoiceCommandQuickAsk(
+    question: String,
+    precomputedAnswer: String?,
+    model: ResolvedVoiceCommandModel,
+    sessionID: UUID
+  ) {
+    guard generation == sessionID else { return }
+    delayTask?.cancel()
+    processingFinished = true
+    askSessionFromVoiceCommand = true
+    askSessionVoiceCommandModel = model
+    askActiveModelLabel = model.displayLabel
+    original = question
+
+    if let precomputedAnswer, !precomputedAnswer.isEmpty {
+      if askTurns.isEmpty {
+        askTurns = [QuickAskTurn(question: question, answer: precomputedAnswer, isStreaming: false)]
+      } else {
+        askTurns[0].answer = precomputedAnswer
+        askTurns[0].isStreaming = false
+        askTurns[0].error = nil
+      }
+      result = precomputedAnswer
+      active = nil
+      phase = .idle
+      isAskStreaming = false
+      isError = false
+      isAskResult = true
+      status = "快速问答"
+      clearEscapeMonitors()
+      SoundFeedback.shared.playStop()
+      monitorAskEscape()
+      show()
+      return
+    }
+
+    // 尚未收到直接回答（如无 AI 候选指令或兼容 JSON 降级路径），直接用已解析的语音指令模型发起流式回答。
+    let firstTurnID = UUID()
+    askTurns = [QuickAskTurn(id: firstTurnID, question: question, answer: "", isStreaming: true)]
+    askStoppedByUser = false
+    isAskStreaming = true
+    isAskResult = true
+    isError = false
+    status = "快速问答"
+    show()
+
+    let router = LiveVoiceCommandAIRouter()
+    let messages = QuickAskPrompts.conversationMessages(
+      history: [], currentQuestion: question, currentFromVoice: true)
+    let streamTask = Task<String, Error> {
+      try await router.streamDirectAnswer(messages: messages, model: model) { accumulated in
+        Task { @MainActor [weak self] in
+          guard let self, self.generation == sessionID, !self.askStoppedByUser else { return }
+          let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
+          guard !trimmed.isEmpty, trimmed.count >= self.result.count else { return }
+          self.result = trimmed
+          self.updateAskTurn(firstTurnID) {
+            $0.answer = trimmed
+            $0.isStreaming = true
+          }
+        }
+      }
+    }
+    askTask = streamTask
+
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        if self.askTask == streamTask { self.askTask = nil }
+      }
+      do {
+        let finalAnswer = try await streamTask.value
+        guard self.generation == sessionID else { return }
+        let trimmedAnswer = finalAnswer.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.result = trimmedAnswer
+        self.updateAskTurn(firstTurnID) {
+          $0.answer = trimmedAnswer
+          $0.isStreaming = false
+          $0.error = trimmedAnswer.isEmpty ? "模型未返回回答内容" : nil
+        }
+        self.active = nil
+        self.phase = .idle
+        self.isAskStreaming = false
+        self.clearEscapeMonitors()
+        SoundFeedback.shared.playStop()
+        self.monitorAskEscape()
+      } catch {
+        guard self.generation == sessionID else { return }
+        if self.askStoppedByUser, !self.result.isEmpty {
+          self.updateAskTurn(firstTurnID) {
+            $0.answer = self.result
+            $0.isStreaming = false
+            $0.error = nil
+          }
+          self.active = nil
+          self.phase = .idle
+          self.isAskStreaming = false
+          self.clearEscapeMonitors()
+          self.monitorAskEscape()
+        } else if !(error is CancellationError) {
+          self.updateAskTurn(firstTurnID) {
+            $0.isStreaming = false
+            $0.error = error.localizedDescription
+          }
+          self.active = nil
+          self.phase = .idle
+          self.isAskStreaming = false
+          self.clearEscapeMonitors()
+          self.monitorAskEscape()
+        } else {
+          self.updateAskTurn(firstTurnID) {
+            $0.isStreaming = false
+          }
+          self.isAskStreaming = false
         }
       }
     }
@@ -2040,30 +2320,45 @@ struct HUDNotice: Equatable {
     )
 
     let recordID = UUID()
+    let shouldPersistHistory = !askSessionFromVoiceCommand
     let history = HistoryStore.shared
-    history.begin(
-      HistoryEntry(id: recordID, action: .ask, original: question, skill: "快速问答（追问）"),
-      pcm: Data()
-    )
+    if shouldPersistHistory {
+      history.begin(
+        HistoryEntry(id: recordID, action: .ask, original: question, skill: "快速问答（追问）"),
+        pcm: Data()
+      )
+    }
+
+    let voiceCommandModelOverride = askSessionFromVoiceCommand ? askSessionVoiceCommandModel : nil
 
     askFollowUpTask = Task { @MainActor [weak self] in
       guard let self else { return }
       defer {
-        history.busy.remove(recordID)
+        if shouldPersistHistory {
+          history.busy.remove(recordID)
+        }
       }
       let started = Date()
       do {
-        let services = try AIServiceStore.load()
-        guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
-        else {
-          let hint =
-            services.activeQuickAskService?.provider == .chatGPT
-            ? "请先在模型服务 → 快速问答中登录 ChatGPT 订阅账号"
-            : "请先在模型服务 → 快速问答中配置模型服务"
-          throw VoxError(hint)
+        let resolvedModel: ResolvedVoiceCommandModel
+        if let voiceCommandModelOverride {
+          resolvedModel = voiceCommandModelOverride
+        } else {
+          let services = try AIServiceStore.load()
+          guard let quickAskService = services.activeQuickAskService, quickAskService.isConfigured
+          else {
+            let hint =
+              services.activeQuickAskService?.provider == .chatGPT
+              ? "请先在模型服务 → 快速问答中登录 ChatGPT 订阅账号"
+              : "请先在模型服务 → 快速问答中配置模型服务"
+            throw VoxError(hint)
+          }
+          resolvedModel = .quickAsk(quickAskService)
+          if shouldPersistHistory {
+            history.update(recordID) { $0.textModel = quickAskService.historyModelName }
+          }
         }
-        self.askActiveModelLabel = quickAskService.displayTitle
-        history.update(recordID) { $0.textModel = quickAskService.historyModelName }
+        self.askActiveModelLabel = resolvedModel.displayLabel
 
         @MainActor final class FollowUpThrottler {
           var lastRenderedAt: ContinuousClock.Instant?
@@ -2081,9 +2376,10 @@ struct HUDNotice: Equatable {
           }
         }
 
-        let askAdapter = quickAskService.provider.makeAdapter()
+        let router = LiveVoiceCommandAIRouter()
         let streamTask = Task<String, Error> {
-          try await askAdapter.ask(service: quickAskService, messages: messages) { accumulated in
+          try await router.streamDirectAnswer(messages: messages, model: resolvedModel) {
+            accumulated in
             Task { @MainActor in
               let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
               guard !trimmed.isEmpty else { return }
@@ -2152,10 +2448,12 @@ struct HUDNotice: Equatable {
           $0.isStreaming = false
           $0.error = nil
         }
-        history.update(recordID) {
-          $0.output = finalAnswer
-          $0.textTime = elapsed
-          $0.total = elapsed
+        if shouldPersistHistory {
+          history.update(recordID) {
+            $0.output = finalAnswer
+            $0.textTime = elapsed
+            $0.total = elapsed
+          }
         }
         SoundFeedback.shared.playStop()
       } catch {
@@ -2168,9 +2466,11 @@ struct HUDNotice: Equatable {
             $0.error = message
           }
         }
-        history.update(recordID) {
-          $0.failure = message
-          $0.textTime = Date().timeIntervalSince(started)
+        if shouldPersistHistory {
+          history.update(recordID) {
+            $0.failure = message
+            $0.textTime = Date().timeIntervalSince(started)
+          }
         }
         FailureLog.record("快速问答追问", error: error)
       }

@@ -3,6 +3,7 @@ import AppKit
 import Carbon
 import ServiceManagement
 import SwiftUI
+import VoxKeyKit
 
 struct SettingsView: View {
   @AppStorage(ContextCapture.enabledKey) private var windowContextEnabled = true
@@ -19,6 +20,8 @@ struct SettingsView: View {
     SoundFeedback.defaultVolume
   @AppStorage(AppAppearance.storageKey) private var appearanceRaw = AppAppearance.system.rawValue
   @AppStorage(AppDockIcon.storageKey) private var showDockIcon = AppDockIcon.defaultValue
+  @AppStorage(VoiceCommandRouting.matchingKey) private var commandMatching = VoiceCommandRouting.current().matching
+  @AppStorage(VoiceCommandRouting.answerKey) private var commandAnswer = VoiceCommandRouting.current().answer
   @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
   @State private var launchAtLoginError: String?
   @State private var showingStartVolume = false
@@ -292,6 +295,25 @@ struct SettingsView: View {
 
         RecordingSettings()
 
+        SettingsCard {
+          HStack(spacing: 5) {
+            Text("语音指令")
+            InfoPopoverButton(
+              "按下语音指令快捷键后，VoxKey 会先将已启用指令的触发词作为热词注入语音识别，并通过本地多层引擎（原文、口语前导词过滤、拼音同音字与模糊音容错）极速匹配。",
+              title: "语音指令"
+            )
+          }
+        } content: {
+          SettingsRow("本地未命中时用 AI 匹配指令") {
+            Toggle("", isOn: $commandMatching).labelsHidden().toggleStyle(.switch)
+          }
+          SettingsRow("未匹配到指令时进入快速问答") {
+            Toggle("", isOn: $commandAnswer).labelsHidden().toggleStyle(.switch)
+          }
+          Text(VoiceCommandRouting(matching: commandMatching, answer: commandAnswer).summary)
+            .font(.caption).foregroundStyle(.secondary)
+        }
+
         SoftwareUpdateCard()
 
         SettingsCard {
@@ -564,13 +586,16 @@ private struct DiagnosticsSheetView: View {
     let hotKeys = HotKeys.shared
     let primaryKey = hotKeys.key(for: .primaryDictation) ?? "未设置"
     let primaryMode = hotKeys.mode(for: .primaryDictation).title
+    let commandKey = hotKeys.key(for: .action(.voiceCommand)) ?? "未设置"
+    let editKey = hotKeys.key(for: .action(.editSelection)) ?? "未设置"
 
     let aiSummary: String
     if let settings = try? AIServiceStore.load() {
       let speech = settings.activeSpeechService?.name ?? "未配置"
       let text = settings.activeTextService?.name ?? "未配置"
       let ask = settings.activeQuickAskService?.displayTitle ?? "未配置"
-      aiSummary = "语音转写：\(speech) | 文本润色：\(text) | 快速问答：\(ask)"
+      let cmdModel = settings.resolvedVoiceCommandModel().displayLabel
+      aiSummary = "语音转写：\(speech) | 文本润色：\(text) | 快速问答：\(ask) | 语音指令：\(cmdModel)"
     } else {
       aiSummary = "读取服务配置失败"
     }
@@ -581,6 +606,8 @@ private struct DiagnosticsSheetView: View {
     let dictCount = DictionaryStore.shared.entries.count
     let pinnedCount = DictionaryStore.shared.entries.filter(\.pinned).count
     let rulesCount = DictionaryStore.shared.replacementRules.filter(\.enabled).count
+    let voiceCommandsCount = VoiceCommandStore.shared.commands.count
+    let enabledVoiceCommandsCount = VoiceCommandStore.shared.commands.filter(\.enabled).count
 
     return """
       VoxKey 环境诊断报告（已排除密钥、转写正文与录音内容）
@@ -597,6 +624,8 @@ private struct DiagnosticsSheetView: View {
       [音频与快捷键]
       - 当前麦克风：\(activeMic)（可用输入设备 \(audio.devices.count) 台）
       - 主听写快捷键：\(primaryKey)（\(primaryMode)）
+      - 语音指令快捷键：\(commandKey)
+      - 选区语音编辑快捷键：\(editKey)
       - 窗口上下文增强：\(ContextCapture.isEnabled ? "开启" : "关闭")
       - 录音时系统音频：\(SystemMuter.mode.title)
 
@@ -604,6 +633,7 @@ private struct DiagnosticsSheetView: View {
       - \(aiSummary)
 
       [本地数据与词典]
+      - 语音指令：\(voiceCommandsCount) 条（已启用 \(enabledVoiceCommandsCount) 条）
       - 历史记录：\(entries.count) 条（待恢复 \(pendingRecovery) 条）
       - 录音目录占用：\(recordingsSize)
       - 词典词条：\(dictCount) 条（置顶 \(pinnedCount) 条），启用替换规则 \(rulesCount) 条
@@ -656,15 +686,44 @@ private struct DiagnosticsSheetView: View {
 private struct FailureLogView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var contents = FailureLog.read()
+  @State private var showingMisses = false
+  @State private var confirmingClear = false
+
+  private func refresh() {
+    contents = showingMisses ? VoiceCommandMissLog.shared.read() : FailureLog.read()
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
-      Text("错误日志").font(.title2)
+      Picker("日志类型", selection: $showingMisses) {
+        Text("错误日志").tag(false)
+        Text("语音指令未命中").tag(true)
+      }
+      .pickerStyle(.segmented)
+      .labelsHidden()
+      .onChange(of: showingMisses) { refresh() }
+      if showingMisses {
+        Text("仅本机保留最近 20 条未命中记录，含转写原文，不纳入一键诊断。")
+          .font(.callout).foregroundStyle(.secondary)
+      }
       TextEditor(text: .constant(contents))
         .font(.system(.body, design: .monospaced))
         .frame(minWidth: 620, minHeight: 360)
       HStack {
-        Button("刷新") { contents = FailureLog.read() }
+        Button("刷新") { refresh() }
+        if showingMisses {
+          Button("清空记录") { confirmingClear = true }
+            .confirmationDialog("清空所有未命中的语音指令记录？", isPresented: $confirmingClear) {
+              Button("清空记录", role: .destructive) {
+                do {
+                  try VoiceCommandMissLog.shared.clear()
+                  refresh()
+                } catch {
+                  contents = "清空失败：\(error.localizedDescription)"
+                }
+              }
+            }
+        }
         Button("复制") {
           NSPasteboard.general.clearContents()
           NSPasteboard.general.setString(contents, forType: .string)
