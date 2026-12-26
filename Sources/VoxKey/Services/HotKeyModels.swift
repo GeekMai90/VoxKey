@@ -18,10 +18,11 @@ enum ShortcutSlot: Hashable, Sendable {
   case secondaryDictation(UUID)
   case mode(UUID)
   case action(VoiceAction)
+  case reinsertLast
 
   var voiceAction: VoiceAction {
     switch self {
-    case .primaryDictation, .secondaryDictation, .mode: .dictation
+    case .primaryDictation, .secondaryDictation, .mode, .reinsertLast: .dictation
     case .action(let action): action
     }
   }

@@ -417,8 +417,14 @@ extension HistoryStore {
           $0.retryTime = $0.textTime
         }
       case .quickAsk(let service):
+        let messages = QuickAskPrompts.conversationMessages(
+          history: [],
+          currentQuestion: entry.original,
+          selectedText: entry.selectedSource,
+          currentFromVoice: true
+        )
         let result = try await service.provider.makeAdapter().ask(
-          service: service, question: entry.original)
+          service: service, messages: messages, onDelta: nil)
         update(id) {
           $0.output = result
           $0.textModel = service.historyModelName

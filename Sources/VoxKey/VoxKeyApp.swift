@@ -180,6 +180,48 @@ struct VoxKeyApp: App {
 
       Divider()
 
+      if let lastEntry = voice.latestUsableHistoryEntry {
+        let previewSource = !lastEntry.output.isEmpty ? lastEntry.output : lastEntry.original
+        let previewLine = previewSource
+          .replacingOccurrences(of: "\n", with: " ")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortPreview =
+          previewLine.count > 18 ? String(previewLine.prefix(18)) + "…" : previewLine
+        Menu("最近一次操作") {
+          if !shortPreview.isEmpty {
+            Text(shortPreview)
+            Divider()
+          }
+          Button("重贴上次结果") {
+            voice.reinsertLastResult()
+          }
+          .disabled(voice.isCapturingOrProcessing)
+
+          if !lastEntry.output.isEmpty {
+            Button("复制上次结果") {
+              voice.copyLastResult()
+            }
+          }
+
+          if !lastEntry.original.isEmpty {
+            Button("复制上次原文") {
+              voice.copyLastOriginal()
+            }
+
+            Divider()
+
+            Menu("换模式重新处理") {
+              ForEach(quickState.modes) { mode in
+                Button(mode.name.isEmpty ? "未命名模式" : mode.name) {
+                  voice.reprocessLastEntry(withMode: mode)
+                }
+              }
+            }
+            .disabled(voice.isCapturingOrProcessing)
+          }
+        }
+      }
+
       Menu("听写模式") {
         ForEach(quickState.modes) { mode in
           let isCurrent =

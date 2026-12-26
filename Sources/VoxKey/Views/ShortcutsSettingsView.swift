@@ -16,20 +16,25 @@ struct ShortcutsSettingsSections: View {
   }
 
   @ViewBuilder
-  private func shortcutControls(for slot: ShortcutSlot, onRemove: (() -> Void)? = nil) -> some View
-  {
+  private func shortcutControls(
+    for slot: ShortcutSlot,
+    showModePicker: Bool = true,
+    onRemove: (() -> Void)? = nil
+  ) -> some View {
     let isEditing = hot.editing == slot
     let currentKey = hot.key(for: slot)
 
     HStack(spacing: 8) {
-      Picker("", selection: modeBinding(for: slot)) {
-        ForEach(TriggerMode.allCases) { mode in
-          Text(mode.title).tag(mode)
+      if showModePicker {
+        Picker("", selection: modeBinding(for: slot)) {
+          ForEach(TriggerMode.allCases) { mode in
+            Text(mode.title).tag(mode)
+          }
         }
+        .labelsHidden()
+        .pickerStyle(.menu)
+        .fixedSize()
       }
-      .labelsHidden()
-      .pickerStyle(.menu)
-      .fixedSize()
 
       Button {
         if isEditing {
@@ -159,9 +164,18 @@ struct ShortcutsSettingsSections: View {
           SettingsRow(action.title) {
             shortcutControls(for: .action(action))
           }
-          if index + 1 < otherActions.count {
-            Divider().padding(.leading, 16)
+          Divider().padding(.leading, 16)
+        }
+        SettingsRow {
+          HStack(spacing: 5) {
+            Text("重贴上次结果")
+            InfoPopoverButton(
+              "将最近一次听写或改写的结果直接重新输入到当前光标处（不重新录音或调用模型）。",
+              title: "重贴上次结果"
+            )
           }
+        } control: {
+          shortcutControls(for: .reinsertLast, showModePicker: false)
         }
       }
     }

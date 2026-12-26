@@ -79,6 +79,7 @@ struct HUDNotice: Equatable {
   var askFollowUpDraft = ""
   var askActiveModelLabel = ""
   var askInsertFeedback: (turnID: UUID, message: String, inserted: Bool)?
+  var askSelectedContext = ""
   var editSelectionSource = ""
   private var editSelectionDidAutoSelectAll = false
   private var recoveringSpeech = false
@@ -415,6 +416,7 @@ struct HUDNotice: Equatable {
     isAskPinned = false
     askFollowUpDraft = ""
     askActiveModelLabel = ""
+    askSelectedContext = ""
     editSelectionSource = ""
     editSelectionDidAutoSelectAll = false
     notice = nil
@@ -739,10 +741,12 @@ struct HUDNotice: Equatable {
             includeWindowContext: shouldCaptureWindowContext,
             modeID: initialModeID
           )
-          let shouldCaptureSelectedText = !replay && !demoMode && action == .dictation
+          let shouldCaptureSelectedText =
+            !replay && !demoMode && (action == .dictation || action == .ask)
           async let capturedSelectedText =
             shouldCaptureSelectedText
-            ? ContextCapture.captureSelectedText(frontmostApp: initialFrontApp) : ""
+            ? ContextCapture.captureSelectedText(
+              frontmostApp: initialFrontApp, maxChars: action == .ask ? 8000 : 4000) : ""
           let pipe = AsyncStream<Data>.makeStream()
           var forward: Task<Void, Never>?
           var keepAlive: Task<Void, Never>?
@@ -866,6 +870,13 @@ struct HUDNotice: Equatable {
             }
             if forcedModeID != nil || !resolvedMode.isDefault {
               showModeToast(resolvedMode.name.isEmpty ? "未命名模式" : resolvedMode.name)
+            }
+          }
+          if action == .ask, !replay, !demoMode {
+            let selected = (await capturedSelectedText).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !selected.isEmpty {
+              askSelectedContext = selected
+              showModeToast("已附带选区 · \(selected.count) 字")
             }
           }
           let recognitionStarted = Date()
@@ -1025,6 +1036,8 @@ struct HUDNotice: Equatable {
             $0.speechTime = asrWaitAfterStop
             if action == .editSelection && !editSelectionSource.isEmpty {
               $0.selectedSource = editSelectionSource
+            } else if action == .ask && !askSelectedContext.isEmpty {
+              $0.selectedSource = askSelectedContext
             }
           }
           audio = Data()
@@ -1134,8 +1147,17 @@ struct HUDNotice: Equatable {
           askStoppedByUser = false
           let askAdapter = quickAskService.provider.makeAdapter()
           let currentQuestion = original
+          let attachedContext = askSelectedContext.isEmpty ? nil : askSelectedContext
           let firstTurnID = UUID()
-          askTurns = [QuickAskTurn(id: firstTurnID, question: currentQuestion, answer: "", isStreaming: true)]
+          askTurns = [
+            QuickAskTurn(
+              id: firstTurnID,
+              question: currentQuestion,
+              contextSnippet: attachedContext,
+              answer: "",
+              isStreaming: true
+            )
+          ]
           @MainActor final class AskStreamThrottler {
             var lastRenderedAt: ContinuousClock.Instant?
             var pendingText: String?
@@ -1162,7 +1184,11 @@ struct HUDNotice: Equatable {
             try await askAdapter.ask(
               service: quickAskService,
               messages: QuickAskPrompts.conversationMessages(
-                history: [], currentQuestion: currentQuestion, currentFromVoice: true)
+                history: [],
+                currentQuestion: currentQuestion,
+                selectedText: attachedContext,
+                currentFromVoice: true
+              )
             ) { accumulated in
               Task { @MainActor in
                 let trimmed = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2160,20 +2186,7 @@ struct HUDNotice: Equatable {
 
     Task { @MainActor [weak self] in
       guard let self else { return }
-      if NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
-        let targetApp = self.lastExternalApp, !targetApp.isTerminated
-      {
-        self.panel?.resignKey()
-        targetApp.activate()
-        let deadline = ContinuousClock.now + .milliseconds(280)
-        while ContinuousClock.now < deadline {
-          if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier
-          {
-            break
-          }
-          try? await Task.sleep(for: .milliseconds(25))
-        }
-      }
+      await self.activateLastExternalAppIfNeeded()
 
       let dest = Destination()
       let outcome: TextInsertionOutcome =
@@ -2215,6 +2228,240 @@ struct HUDNotice: Equatable {
             self.askInsertFeedback = nil
           }
         }
+      }
+    }
+  }
+
+  // MARK: - Last Action Quick Commands
+
+  private func activateLastExternalAppIfNeeded() async {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
+      let targetApp = lastExternalApp, !targetApp.isTerminated
+    else { return }
+    panel?.resignKey()
+    targetApp.activate()
+    let deadline = ContinuousClock.now + .milliseconds(280)
+    while ContinuousClock.now < deadline {
+      if NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.processIdentifier {
+        break
+      }
+      try? await Task.sleep(for: .milliseconds(25))
+    }
+  }
+
+  /// 查找最近一条可用的历史记录（用于菜单栏与快捷键「最近一次操作」）。
+  var latestUsableHistoryEntry: HistoryEntry? {
+    HistoryStore.shared.entries.first {
+      !$0.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        || !$0.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+  }
+
+  /// 一键将最近一次处理结果（无结果时退回原文）重新插入当前光标处；若无法插入则自动复制并轻提示。
+  func reinsertLastResult() {
+    guard !isCapturingOrProcessing else {
+      NSSound.beep()
+      return
+    }
+    guard let entry = latestUsableHistoryEntry else {
+      status = "暂无可重贴的历史记录"
+      notice = HUDNotice(title: status, seconds: 2)
+      show()
+      return
+    }
+    let text =
+      !entry.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? entry.output : entry.original
+    guard !text.isEmpty else { return }
+
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.activateLastExternalAppIfNeeded()
+      let dest = Destination()
+      let outcome: TextInsertionOutcome =
+        dest.pid == 0 || dest.pid == getpid() || dest.secure
+        ? .unavailable : await dest.insert(text)
+      if outcome == .inserted {
+        SoundFeedback.shared.playStop()
+      } else {
+        _ = InsertionFallbackCopy.copyToPasteboard(text)
+        self.result = text
+        self.isError = false
+        self.status = "已复制上次结果，按 ⌘V 粘贴"
+        self.notice = HUDNotice(title: self.status, seconds: 3)
+        self.show()
+      }
+    }
+  }
+
+  func copyLastResult() {
+    guard let entry = latestUsableHistoryEntry else { return }
+    let text = !entry.output.isEmpty ? entry.output : entry.original
+    guard !text.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+    status = "已复制上次结果"
+    isError = false
+    notice = HUDNotice(title: status, seconds: 2)
+    show()
+  }
+
+  func copyLastOriginal() {
+    guard let entry = latestUsableHistoryEntry, !entry.original.isEmpty else { return }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(entry.original, forType: .string)
+    status = "已复制上次原文"
+    isError = false
+    notice = HUDNotice(title: status, seconds: 2)
+    show()
+  }
+
+  /// 使用指定模式重新润色/排版最近一次转写原文，更新历史记录并自动上屏（绝不自动发送）。
+  func reprocessLastEntry(withMode mode: DictationMode) {
+    guard !isCapturingOrProcessing else {
+      NSSound.beep()
+      return
+    }
+    guard let entry = latestUsableHistoryEntry,
+      !entry.original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else {
+      status = "暂无可重新处理的原文"
+      notice = HUDNotice(title: status, seconds: 2)
+      show()
+      return
+    }
+    cancel()
+    let id = UUID()
+    generation = id
+    active = .dictation
+    activeMode = mode
+    phase = .processing
+    rimStarted = Date()
+    beginProcessingFeedback()
+    processingFinished = false
+    original = entry.original
+    status = (mode.name.isEmpty ? "默认模式" : mode.name) + " · 重新处理…"
+    show()
+
+    let modeName = mode.name.isEmpty ? "默认模式" : mode.name
+    let history = HistoryStore.shared
+    let targetRecordID = entry.id
+    history.busy.insert(targetRecordID)
+
+    job = Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer {
+        history.busy.remove(targetRecordID)
+      }
+      do {
+        await self.activateLastExternalAppIfNeeded()
+        let dest = Destination()
+        let app = dest.bundle
+        let promptLibrary = PromptLibraryModel.load()
+        let resolvedPromptItem = mode.llmPolishEnabled ? mode.resolvedPrompt(in: promptLibrary) : nil
+        let vocabulary = DictionaryStore.shared.prioritizedWords(forMode: mode.id)
+        let promptContext = PromptContextSnapshot(
+          selectedText: entry.selectedSource ?? "",
+          vocabulary: vocabulary
+        )
+
+        let rawOutput: String
+        let usedModelName: String?
+        let textElapsed: Double?
+
+        if let resolvedPromptItem {
+          let services = try AIServiceStore.load()
+          let selectedTextService: TextModelService? =
+            mode.textServiceID.flatMap { sid in services.textServices.first { $0.id == sid } }
+            ?? services.activeTextService
+          guard let textService = selectedTextService, textService.isConfigured else {
+            throw VoxError("请先在模型服务中配置文本处理服务")
+          }
+          let started = Date()
+          rawOutput = try await VoiceAction.dictation.process(
+            entry.original,
+            promptText: resolvedPromptItem.trimmedContent,
+            service: textService,
+            promptItem: resolvedPromptItem,
+            promptContext: promptContext,
+            protectedTerms: vocabulary,
+            polishGuardEnabled: mode.polishGuardEnabled
+          )
+          usedModelName = textService.model
+          textElapsed = Date().timeIntervalSince(started)
+        } else {
+          rawOutput = entry.original
+          usedModelName = nil
+          textElapsed = nil
+        }
+
+        try Task.checkCancellation()
+        guard self.generation == id else { return }
+
+        let replaced = DictionaryStore.shared.applyReplacements(to: rawOutput, modeID: mode.id)
+        let spaced = mode.cjkSpacingEnabled ? CJKSpacing.apply(replaced) : replaced
+        let finalText = TrailingPunctuationTrimmer.trimIfNeeded(
+          spaced, bundle: app, isSearchField: dest.isSearchField, enabled: mode.trimTrailingPeriod)
+
+        self.delayTask?.cancel()
+        self.processingFinished = true
+        self.dismissPanelSmoothly()
+        self.result = finalText
+
+        let outcome: TextInsertionOutcome =
+          dest.pid == 0 || dest.pid == getpid() || dest.secure
+          ? .unavailable : await dest.insert(finalText)
+        guard self.generation == id else { return }
+
+        let autoCopied =
+          outcome != .inserted && InsertionFallbackCopy.isEnabled
+          && InsertionFallbackCopy.copyToPasteboard(finalText)
+
+        history.update(targetRecordID) {
+          $0.output = finalText
+          $0.skill = resolvedPromptItem != nil ? modeName : "\(modeName)（直出）"
+          $0.skipped = resolvedPromptItem == nil
+          if let usedModelName { $0.textModel = usedModelName }
+          if let textElapsed { $0.textTime = textElapsed; $0.retryTime = textElapsed }
+          $0.failure = nil
+          if outcome == .inserted {
+            $0.insertion = dest.insertionMethod
+          } else if autoCopied {
+            $0.insertion = outcome == .unconfirmed ? "未能确认（已复制）" : "未上屏（已复制）"
+          } else {
+            $0.insertion = outcome == .unconfirmed ? "未能确认" : "未上屏"
+          }
+        }
+
+        self.active = nil
+        self.phase = .idle
+        self.clearEscapeMonitors()
+
+        if outcome == .inserted {
+          self.status = "已输入"
+          SoundFeedback.shared.playStop()
+        } else if autoCopied {
+          self.isError = outcome == .unconfirmed
+          self.status = outcome == .unconfirmed ? "未确认上屏，已复制" : "已复制，按 ⌘V 粘贴"
+          self.notice = HUDNotice(title: self.status, seconds: 3)
+          self.show()
+        } else {
+          self.isError = true
+          self.status = "未能上屏"
+          self.notice = HUDNotice(title: self.status, copyResult: true, seconds: 8)
+          self.show()
+        }
+      } catch {
+        guard self.generation == id else { return }
+        self.delayTask?.cancel()
+        self.active = nil
+        self.phase = .idle
+        self.clearEscapeMonitors()
+        self.isError = true
+        self.status = error.localizedDescription
+        self.notice = HUDNotice(title: "重新处理失败", seconds: 6)
+        self.show()
+        FailureLog.record("换模式重新处理", error: error)
       }
     }
   }

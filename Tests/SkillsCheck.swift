@@ -232,6 +232,32 @@ import Foundation
     precondition(singleTurn.count == 1)
     precondition(singleTurn[0].role == .user && singleTurn[0].text.hasPrefix("以下为语音转写内容：\n"))
 
+    let selectionTurn = QuickAskPrompts.conversationMessages(
+      history: [],
+      currentQuestion: "这段报错什么意思",
+      selectedText: "fatal error: index out of range",
+      currentFromVoice: true
+    )
+    precondition(selectionTurn.count == 1)
+    precondition(selectionTurn[0].text.contains("<SELECTED_TEXT>\nfatal error: index out of range\n</SELECTED_TEXT>"))
+    precondition(selectionTurn[0].text.contains("这段报错什么意思"))
+
+    // 追问时第一轮若附带选区，历史消息中保留该选区上下文
+    let followUpAfterSelection = QuickAskPrompts.conversationMessages(
+      history: [
+        QuickAskTurn(
+          question: "这段报错什么意思",
+          contextSnippet: "fatal error: index out of range",
+          answer: "数组越界。"
+        )
+      ],
+      currentQuestion: "怎么修复",
+      currentFromVoice: false
+    )
+    precondition(followUpAfterSelection.count == 3)
+    precondition(followUpAfterSelection[0].text.contains("<SELECTED_TEXT>"))
+    precondition(followUpAfterSelection[2].text == "怎么修复")
+
     let pastTurns: [QuickAskTurn] = [
       QuickAskTurn(question: "Q1", answer: "A1"),
       QuickAskTurn(question: "Q_err", answer: "", error: "超时"),

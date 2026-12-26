@@ -609,14 +609,18 @@ enum ContextCapture {
     }
   }
 
-  /// 读取当前前台应用的光标选中文本（绝不读取密码框），用于提示词 `{{selected_text}}` 变量。
+  /// 读取当前前台应用的光标选中文本（绝不读取密码框），用于提示词 `{{selected_text}}` 与快速问答选区上下文。
   @MainActor
-  static func captureSelectedText(frontmostApp: NSRunningApplication?) async -> String {
+  static func captureSelectedText(
+    frontmostApp: NSRunningApplication?,
+    maxChars: Int = 4000
+  ) async -> String {
     guard AXIsProcessTrusted(), let app = frontmostApp,
       app.processIdentifier != getpid()
     else { return "" }
     let pid = app.processIdentifier
     let bundleURL = app.bundleURL
+    let limit = max(200, maxChars)
     let text = await firstResult(within: 0.12) {
       _ = configureAXTimeout
       let appElement = AXUIElementCreateApplication(pid)
@@ -629,7 +633,7 @@ enum ContextCapture {
       if let selected = copyString(focused, attribute: kAXSelectedTextAttribute as CFString),
         !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       {
-        return String(selected.prefix(4000))
+        return String(selected.prefix(limit))
       }
       if let value = copyString(focused, attribute: kAXValueAttribute as CFString),
         let range = copySelectedRange(focused),
@@ -638,7 +642,7 @@ enum ContextCapture {
         let ns = value as NSString
         if range.location >= 0, range.location < ns.length {
           let len = min(range.length, ns.length - range.location)
-          return String(ns.substring(with: NSRange(location: range.location, length: len)).prefix(4000))
+          return String(ns.substring(with: NSRange(location: range.location, length: len)).prefix(limit))
         }
       }
       return ""

@@ -87,7 +87,7 @@ flowchart LR
 
 ### 2.2 流式多轮快速问答链路（`Services/QuickAskService.swift`、`Voice.swift`、`VoiceHUDView.swift`）
 
-- 触发后复用同一套录音与豆包 ASR 链路获取问题文本，并自动注入用户本地日期时间与时区上下文。
+- 触发后复用同一套录音与豆包 ASR 链路获取问题文本，并自动注入用户本地日期时间与时区上下文；若当前前台应用有通过辅助功能可读的**选中文本**（最长 8,000 字），自动将其以 `<SELECTED_TEXT>` 附带为提问上下文，胶囊与问答卡片同步展示「已附带选区 · N 字」（可展开查看）并留存于历史记录。
 - 由 `QuickAskService` 路由至所选问答服务（支持 **ChatGPT 订阅 OAuth**，见 `ChatGPTAuthService.swift`，含思考强度、联网搜索与 Fast 模式，使用 Responses API `input_text`/`output_text` 多轮负载；或 **DeepSeek 联网问答**，使用 Chat Completions 多轮消息数组）。
 - 支持全链路**实时流式输出**（`onDelta` 回调 + 50 ms UI 节流）：收到首字即展开灵动岛浮窗并通过 `Views/MarkdownContentView.swift` 增量渲染 Markdown（支持 GFM 表格、任务列表与**代码块一键复制**），支持随时点击「停止」保留已生成内容。
 - **多轮追问、固定浮窗与一键插入**：

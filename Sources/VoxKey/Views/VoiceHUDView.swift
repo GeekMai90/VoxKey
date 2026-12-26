@@ -125,7 +125,9 @@ struct VoiceHUD: View {
         HStack(spacing: 5) {
           Image(
             systemName: voice.active == .editSelection
-              ? "wand.and.stars" : (voice.activeMode?.symbol ?? "sparkles")
+              ? "wand.and.stars"
+              : (voice.active == .ask
+                ? "doc.text.magnifyingglass" : (voice.activeMode?.symbol ?? "sparkles"))
           )
             .font(.system(size: 10, weight: .semibold))
           Text(voice.modeSwitchToast)
@@ -898,6 +900,7 @@ private struct AskTurnCardView: View {
   @State private var copied = false
   @State private var copyHover = false
   @State private var insertHover = false
+  @State private var showContextSnippet = false
   @State private var copyResetTask: Task<Void, Never>?
 
   var body: some View {
@@ -911,7 +914,45 @@ private struct AskTurnCardView: View {
             Text(total > 1 ? "问题 \(index + 1)" : "问题")
               .font(.system(size: 11, weight: .medium))
               .foregroundStyle(Color.white.opacity(0.52))
+            if let snippet = turn.contextSnippet, !snippet.isEmpty {
+              Button {
+                withAnimation(.easeOut(duration: 0.16)) {
+                  showContextSnippet.toggle()
+                }
+              } label: {
+                HStack(spacing: 3.5) {
+                  Image(systemName: "doc.text.magnifyingglass")
+                    .font(.system(size: 9.5, weight: .semibold))
+                  Text("已附带选区 · \(snippet.count) 字")
+                    .font(.system(size: 10.5, weight: .medium))
+                  Image(systemName: showContextSnippet ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundStyle(Color(red: 0.56, green: 0.84, blue: 1))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color(red: 0.34, green: 0.68, blue: 1).opacity(0.14), in: Capsule())
+              }
+              .buttonStyle(.plain)
+            }
             Spacer(minLength: 0)
+          }
+          if showContextSnippet, let snippet = turn.contextSnippet, !snippet.isEmpty {
+            ScrollView {
+              Text(snippet)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundStyle(Color.white.opacity(0.72))
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 110)
+            .padding(8)
+            .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.6)
+            )
           }
           Text(turn.question)
             .font(.system(size: 13.5, weight: .medium))

@@ -181,12 +181,18 @@ private struct HistoryDetail: View {
               Text("没有可用的本地录音").foregroundStyle(.secondary)
             }
           }
-          if entry.action == .editSelection, let source = entry.selectedSource, !source.isEmpty {
-            stage(.purple, "原选区文本", "\(source.count) 字") {
+          if let source = entry.selectedSource, !source.isEmpty,
+            entry.action == .editSelection || entry.action == .ask
+          {
+            stage(
+              entry.action == .editSelection ? .purple : .blue,
+              entry.action == .editSelection ? "原选区文本" : "附带选区上下文",
+              "\(source.count) 字"
+            ) {
               Text(source).foregroundStyle(.secondary).textSelection(.enabled)
               HStack {
                 Spacer()
-                Button("复制原选区") { copy(source) }
+                Button("复制选区文本") { copy(source) }
               }
             }
           }

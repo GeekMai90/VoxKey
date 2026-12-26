@@ -9,6 +9,7 @@ import SwiftUI
   var modeShortcuts: [UUID: String] = [:]
   var modeTriggerModes: [UUID: TriggerMode] = [:]
   var modeNames: [UUID: String] = [:]
+  var reinsertLastKey: String?
   var editing: ShortcutSlot?
   var warning = ""
 
@@ -159,6 +160,12 @@ import SwiftUI
       set(.action(.editSelection), "Fn⌃")
     }
 
+    if let savedReinsert = defaults.string(forKey: "shortcut.reinsertLast"), !savedReinsert.isEmpty
+    {
+      registerHotKey(for: .reinsertLast, key: savedReinsert, updateStorage: false)
+      reinsertLastKey = savedReinsert
+    }
+
     if let data = defaults.data(forKey: Self.secondaryStorageKey),
       let saved = try? JSONDecoder().decode([SecondaryShortcut].self, from: data)
     {
@@ -252,6 +259,8 @@ import SwiftUI
       return value.isEmpty ? nil : value
     case .action(let action):
       return keys[action]
+    case .reinsertLast:
+      return reinsertLastKey
     }
   }
 
@@ -265,6 +274,8 @@ import SwiftUI
       return modeTriggerModes[id] ?? .hybrid
     case .action(let action):
       return modes[action] ?? .hybrid
+    case .reinsertLast:
+      return .toggle
     }
   }
 
@@ -288,6 +299,8 @@ import SwiftUI
     case .action(let action):
       modes[action] = mode
       UserDefaults.standard.set(mode.rawValue, forKey: modeStorageKey(for: action))
+    case .reinsertLast:
+      break
     }
   }
 
@@ -324,6 +337,8 @@ import SwiftUI
       return "模式“\(modeNames[id] ?? "未命名模式")”"
     case .action(let action):
       return action.title
+    case .reinsertLast:
+      return "重贴上次结果"
     }
   }
 
@@ -354,6 +369,13 @@ import SwiftUI
       if let editing {
         if editing != slot { warning = "该组合已用于" + title(for: slot) }
         cancel()
+        return
+      }
+
+      if slot == .reinsertLast {
+        if !isSingleModifierSlot(slot) {
+          voice.reinsertLastResult()
+        }
         return
       }
 
@@ -440,6 +462,12 @@ import SwiftUI
       }
     } else {
       downSlots.remove(slot)
+      if slot == .reinsertLast {
+        if isSingleModifierSlot(slot) {
+          voice.reinsertLastResult()
+        }
+        return
+      }
       guard activeSlot == slot else { return }
 
       let isCapturingFollowUp =
@@ -649,6 +677,9 @@ import SwiftUI
       case .action(let action):
         keys[action] = key.isEmpty ? nil : key
         UserDefaults.standard.set(key, forKey: "shortcut." + action.rawValue)
+      case .reinsertLast:
+        reinsertLastKey = key.isEmpty ? nil : key
+        UserDefaults.standard.set(key, forKey: "shortcut.reinsertLast")
       }
     }
     return true
@@ -1286,6 +1317,9 @@ import SwiftUI
       if slot != current, keys[action] == key {
         return slot
       }
+    }
+    if current != .reinsertLast, reinsertLastKey == key {
+      return .reinsertLast
     }
     return nil
   }
