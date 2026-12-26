@@ -36,3 +36,36 @@ public enum TokenEstimate {
     return (kept, used, max(0, words.count - kept.count))
   }
 }
+
+// 先覆盖不同指令，再分配个人词典和高频别名。热词仅辅助识别，不能替代触发词。
+public struct VoiceCommandHotwords: Sendable {
+  private let cores: [String]
+  private let alternatives: [String]
+
+  public init(commands: [VoiceCommand], recentIDs: [String] = []) {
+    let counts = recentIDs.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+    let ranked = commands.filter(\.isExecutable).sorted {
+      counts[$0.id.uuidString, default: 0] > counts[$1.id.uuidString, default: 0]
+    }
+    cores = ranked.compactMap { command in
+      let triggers = command.cleanedTriggers
+      if command.savesGetNote && triggers.contains(where: { $0.contains("得到大脑") }) {
+        return "得到大脑"
+      }
+      return triggers.min { TokenEstimate.count($0) < TokenEstimate.count($1) }
+    }
+    alternatives = ranked.flatMap { command in
+      command.cleanedTriggers.filter { !(command.savesGetNote && $0.contains("得到大脑")) }
+    }
+  }
+
+  public func merged(with dictionary: [String]) -> [String] {
+    var seen = Set<String>()
+    var candidates = cores
+    for i in 0..<max(dictionary.count, alternatives.count) {
+      if i < dictionary.count { candidates.append(dictionary[i]) }
+      if i < alternatives.count { candidates.append(alternatives[i]) }
+    }
+    return TokenEstimate.fitHotwords(candidates.filter { seen.insert($0.lowercased()).inserted }).kept
+  }
+}

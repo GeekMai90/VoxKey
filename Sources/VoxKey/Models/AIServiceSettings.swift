@@ -395,6 +395,62 @@ struct QuickAskService: Codable, Equatable, Identifiable, Sendable {
   }
 }
 
+enum VoiceCommandModelSelection: Codable, Equatable, Hashable, Sendable {
+  case followQuickAsk
+  case quickAsk(UUID)
+  case text(UUID)
+
+  private enum CodingKeys: String, CodingKey {
+    case mode, serviceID
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    let mode = try c.decodeIfPresent(String.self, forKey: .mode) ?? "followQuickAsk"
+    let id = try c.decodeIfPresent(UUID.self, forKey: .serviceID)
+    switch mode {
+    case "quickAsk":
+      if let id { self = .quickAsk(id) } else { self = .followQuickAsk }
+    case "text":
+      if let id { self = .text(id) } else { self = .followQuickAsk }
+    default:
+      self = .followQuickAsk
+    }
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    switch self {
+    case .followQuickAsk:
+      try c.encode("followQuickAsk", forKey: .mode)
+    case .quickAsk(let id):
+      try c.encode("quickAsk", forKey: .mode)
+      try c.encode(id, forKey: .serviceID)
+    case .text(let id):
+      try c.encode("text", forKey: .mode)
+      try c.encode(id, forKey: .serviceID)
+    }
+  }
+}
+
+enum ResolvedVoiceCommandModel: Equatable, Sendable {
+  case quickAsk(QuickAskService)
+  case text(TextModelService)
+  case unavailable(String)
+
+  var displayLabel: String {
+    switch self {
+    case .quickAsk(let s):
+      return s.displayTitle
+    case .text(let s):
+      let model = s.model.trimmingCharacters(in: .whitespacesAndNewlines)
+      return model.isEmpty ? s.name : "\(s.name) · \(model)"
+    case .unavailable:
+      return "未配置"
+    }
+  }
+}
+
 struct AIServiceSettings: Codable, Equatable, Sendable {
   var speechServices: [SpeechService]
   var textServices: [TextModelService]
@@ -402,6 +458,7 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
   var selectedSpeechServiceID: UUID?
   var selectedTextServiceID: UUID?
   var selectedQuickAskServiceID: UUID?
+  var voiceCommandModelSelection: VoiceCommandModelSelection
 
   enum CodingKeys: String, CodingKey {
     case speechServices
@@ -410,6 +467,7 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     case selectedSpeechServiceID
     case selectedTextServiceID
     case selectedQuickAskServiceID
+    case voiceCommandModelSelection
   }
 
   init(
@@ -418,7 +476,8 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     quickAskServices: [QuickAskService] = Self.defaultQuickAskServices,
     selectedSpeechServiceID: UUID?,
     selectedTextServiceID: UUID?,
-    selectedQuickAskServiceID: UUID? = nil
+    selectedQuickAskServiceID: UUID? = nil,
+    voiceCommandModelSelection: VoiceCommandModelSelection = .followQuickAsk
   ) {
     self.speechServices = speechServices
     self.textServices = textServices
@@ -426,6 +485,7 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
     self.selectedSpeechServiceID = selectedSpeechServiceID
     self.selectedTextServiceID = selectedTextServiceID
     self.selectedQuickAskServiceID = selectedQuickAskServiceID ?? quickAskServices.first?.id
+    self.voiceCommandModelSelection = voiceCommandModelSelection
   }
 
   init(from decoder: Decoder) throws {
@@ -442,6 +502,9 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
       UUID.self, forKey: .selectedTextServiceID)
     selectedQuickAskServiceID = try container.decodeIfPresent(
       UUID.self, forKey: .selectedQuickAskServiceID)
+    voiceCommandModelSelection =
+      try container.decodeIfPresent(
+        VoiceCommandModelSelection.self, forKey: .voiceCommandModelSelection) ?? .followQuickAsk
   }
 
   static var defaultQuickAskServices: [QuickAskService] {
@@ -474,6 +537,44 @@ struct AIServiceSettings: Codable, Equatable, Sendable {
 
   var activeQuickAskService: QuickAskService? {
     quickAskServices.first { $0.id == selectedQuickAskServiceID } ?? quickAskServices.first
+  }
+
+  /// 解析当前「语音指令模型」配置（文档第 1.3、11.1 节）：
+  /// - 默认跟随当前快速问答模型；
+  /// - 单独指定时仅使用所选服务，若已删除或未配置，明确提示重新选择而不静默切换。
+  func resolvedVoiceCommandModel() -> ResolvedVoiceCommandModel {
+    switch voiceCommandModelSelection {
+    case .followQuickAsk:
+      guard let quickAsk = activeQuickAskService else {
+        return .unavailable("请先在模型服务 → 快速问答中配置模型服务")
+      }
+      guard quickAsk.isConfigured else {
+        let hint =
+          quickAsk.provider == .chatGPT
+          ? "请先在模型服务 → 快速问答中登录 ChatGPT 订阅账号并选择模型"
+          : "请先在模型服务 → 快速问答中完成 \(quickAsk.displayTitle) 配置"
+        return .unavailable(hint)
+      }
+      return .quickAsk(quickAsk)
+
+    case .quickAsk(let id):
+      guard let service = quickAskServices.first(where: { $0.id == id }) else {
+        return .unavailable("原指定的语音指令模型已被删除，请前往「模型服务」重新选择或切回跟随快速问答模型")
+      }
+      guard service.isConfigured else {
+        return .unavailable("所选语音指令模型「\(service.displayTitle)」尚未完成配置，请前往「模型服务」检查")
+      }
+      return .quickAsk(service)
+
+    case .text(let id):
+      guard let service = textServices.first(where: { $0.id == id }) else {
+        return .unavailable("原指定的语音指令模型已被删除，请前往「模型服务」重新选择或切回跟随快速问答模型")
+      }
+      guard service.isConfigured else {
+        return .unavailable("所选语音指令模型「\(service.name)」尚未完成配置，请前往「模型服务」检查")
+      }
+      return .text(service)
+    }
   }
 
   mutating func normalize() {

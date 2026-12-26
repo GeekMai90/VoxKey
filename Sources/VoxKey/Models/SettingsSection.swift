@@ -83,6 +83,7 @@ enum AppDockIcon {
 enum SettingsSection: String, CaseIterable, Identifiable {
   case overview = "概览"
   case modes = "模式"
+  case voiceCommands = "语音指令"
   case history = "历史记录"
   case ai = "模型服务"
   case dictionary = "词典"
@@ -96,6 +97,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case .history: "clock"
     case .ai: "sparkles"
     case .modes: "square.grid.2x2"
+    case .voiceCommands: "command"
     case .dictionary: "text.book.closed"
     case .settings: "gearshape"
     }
@@ -107,6 +109,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     case .history: .teal
     case .ai: .purple
     case .modes: .indigo
+    case .voiceCommands: .orange
     case .dictionary: .green
     case .settings: .gray
     }

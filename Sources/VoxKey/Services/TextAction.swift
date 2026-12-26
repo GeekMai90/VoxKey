@@ -65,11 +65,12 @@ struct TextCompletionOptions: Sendable {
 }
 
 enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
-  case dictation, ask, editSelection, translate
+  case dictation, voiceCommand, ask, editSelection, translate
   var id: String { rawValue }
   var title: String {
     switch self {
     case .dictation: "语音听写"
+    case .voiceCommand: "语音指令"
     case .ask: "快速问答"
     case .editSelection: "选区语音编辑"
     case .translate: "翻译为英文"
@@ -171,6 +172,8 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
           jsonObject: true
         )
       }
+    case .voiceCommand:
+      throw VoxError("语音指令不经过常规文本润色流程", retryable: false)
     case .ask:
       systemPrompt =
         "你是纯文本助手，不要添加称呼或问候。禁止使用工具、操作文件或执行命令。用简体中文简明回答问题。无法确定的事实请明确说明。"

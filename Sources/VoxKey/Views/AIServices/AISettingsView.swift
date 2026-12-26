@@ -291,6 +291,93 @@ struct AISettingsView: View {
             .foregroundStyle(.tertiary)
             .padding(.horizontal, 4)
         }
+
+        // 第四块：语音指令模型
+        VStack(alignment: .leading, spacing: 10) {
+          sectionHeader(title: "语音指令模型", count: 1) {
+            EmptyView()
+          }
+
+          serviceListCard {
+            let followLabel: String = {
+              if let active = settings.activeQuickAskService {
+                return "跟随快速问答模型（当前：\(active.displayTitle)）"
+              }
+              return "跟随快速问答模型（默认）"
+            }()
+
+            HStack(spacing: 14) {
+              ProviderIconBadge(assetName: "sf:command", size: 36)
+
+              VStack(alignment: .leading, spacing: 3) {
+                Text("意图理解与问答模型")
+                  .font(.system(size: 14, weight: .semibold))
+                  .foregroundStyle(.primary)
+                Text("用于智能匹配、按需参数提取及未匹配时自动进入的快速问答。")
+                  .font(.system(size: 12))
+                  .foregroundStyle(.secondary)
+                  .lineLimit(2)
+              }
+
+              Spacer(minLength: 12)
+
+              Picker("", selection: $settings.voiceCommandModelSelection) {
+                Text(followLabel)
+                  .tag(VoiceCommandModelSelection.followQuickAsk)
+                if !settings.quickAskServices.isEmpty {
+                  Section("快速问答模型") {
+                    ForEach(settings.quickAskServices) { service in
+                      Text("\(service.displayTitle) · \(service.displayModelName)")
+                        .tag(VoiceCommandModelSelection.quickAsk(service.id))
+                    }
+                  }
+                }
+                if !settings.textServices.isEmpty {
+                  Section("文本处理模型") {
+                    ForEach(settings.textServices) { service in
+                      let model = service.model.trimmingCharacters(in: .whitespacesAndNewlines)
+                      let label = model.isEmpty ? service.name : "\(service.name) · \(model)"
+                      Text(label)
+                        .tag(VoiceCommandModelSelection.text(service.id))
+                    }
+                  }
+                }
+              }
+              .labelsHidden()
+              .pickerStyle(.menu)
+              .frame(maxWidth: 300, alignment: .trailing)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            if case .unavailable(let reason) = settings.resolvedVoiceCommandModel() {
+              Divider().padding(.leading, 16)
+              HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                  .font(.system(size: 12))
+                  .foregroundStyle(.orange)
+                Text(reason)
+                  .font(.caption)
+                  .foregroundStyle(.orange)
+                Spacer(minLength: 0)
+                if settings.voiceCommandModelSelection != .followQuickAsk {
+                  Button("切回跟随") {
+                    settings.voiceCommandModelSelection = .followQuickAsk
+                  }
+                  .buttonStyle(.bordered)
+                  .controlSize(.mini)
+                }
+              }
+              .padding(.horizontal, 16)
+              .padding(.vertical, 10)
+            }
+          }
+
+          Text("默认跟随「快速问答」当前选定的模型；也可独立指定其他模型，不影响独立快速问答入口。")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .padding(.horizontal, 4)
+        }
       }
       .padding(.horizontal, PageLayout.horizontalPadding)
       .padding(.top, 20)
