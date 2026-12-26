@@ -95,13 +95,21 @@ flowchart LR
   - 支持**固定浮窗（Pin）**，固定后切换窗口或按 `Esc` 不误关闭；通过 `VoicePanel.acceptsKeyInput` + `becomesKeyOnlyIfNeeded` 兼顾输入框键盘聚焦与按钮非激活交互。
   - 每条回答均支持**一键插入光标处**（`insertAskAnswer`）：复用 `Destination` 双通道上屏，若当前焦点位于问答输入框内则自动切回上一个外部应用再写入，不可写入时自动降级复制到剪贴板。
 
-### 2.3 悬浮胶囊位置管理（`Services/VoicePanel.swift`）
+### 2.3 选区语音编辑与智能全选（`VoiceAction.editSelection`、`ContextCapture.swift`）
+
+- 默认快捷键为 `Fn + Control`（`Fn⌃`，可在「设置 → 快捷键」自由修改）；在 `HotKeys.swift` 中内置三键防误触（按住 `Fn⌃` 紧接第三键如 macOS 窗口平铺时自动静默放弃录音并放行），并标记合成事件（`eventSourceUserData`）避免自触发。
+- **智能选区捕获**（`ContextCapture.captureSelectionOrSelectAll`）：
+  - 若当前已有选中文本（部分选中或已全选），直接读取（AX 优先，微信 4.x / Electron 走 `⌘C` 并即时还原剪贴板），**不重复执行全选**；
+  - 若光标停在有内容的输入框且未选中任何文字，自动全选输入框文本（原生应用直接通过 `kAXSelectedTextRangeAttribute` 零剪贴板全选；微信/Electron 走 `⌘A + ⌘C` 并即时还原剪贴板），并在胶囊上方提示「已自动全选 · N 字」。
+- 语音指令与原选区通过 XML 标签盒隔离发送给当前文本处理模型，改写结果经 `Destination.insert` 原地替换选区（永不触发自动发送），同时在 `HistoryEntry.selectedSource` 持久化原选区文本，历史详情支持「复制原选区」与前后差异对比。
+
+### 2.4 悬浮胶囊位置管理（`Services/VoicePanel.swift`）
 
 - 录音胶囊与灵动岛由自定义 `VoicePanel`（无边框非激活 `NSPanel`）承载，支持全屏辅助与跨桌面显示；隐藏时自动暂停动画降低待机 CPU。
 - 以可见胶囊底边中心为锚点，按显示器硬件 UUID（`CGDisplayCreateUUIDFromDisplayID`）独立记录相对位置，屏幕分辨率或外接显示器变化时自动重新定位。
 - 拖动靠近屏幕水平中线（≤18 pt）时自动磁吸居中、显示对齐线并触发触控板 `.alignment` 触感反馈，继续横向拖动超过 36 pt 即可脱离；在「设置 → 通用 → 胶囊位置」可一键重置所有显示器位置。
 
-### 2.4 自动更新器（`Services/Updater.swift`、`AppUpdater.swift`、`UpdateWindowView.swift`）
+### 2.5 自动更新器（`Services/Updater.swift`、`AppUpdater.swift`、`UpdateWindowView.swift`）
 
 - 支持按用户配置频率（每天 / 每 3 天 / 每周 / 仅手动）自动后台检查 GitHub Releases 最新正式版，并在侧边栏展示经 `ReleaseNotesFormatter` 清洗的轻提醒卡片；点击打开独立「软件更新」窗口查看完整更新内容与下载进度。
 - 下载并严格校验 **Ed25519 清单签名**、DMG SHA-256、App Bundle ID、版本号与本机架构切片代码摘要。

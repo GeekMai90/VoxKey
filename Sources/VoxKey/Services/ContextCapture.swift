@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Foundation
 import OSLog
 
@@ -321,6 +322,291 @@ enum ContextCapture {
       }
     }
     return result
+  }
+
+  /// 选区语音编辑的文本采集结果。
+  enum SelectionEditCaptureResult: Sendable, Equatable {
+    case captured(text: String, didAutoSelectAll: Bool)
+    case empty
+    case secureField
+    case unavailable
+  }
+
+  /// 标记由 VoxKey 合成的按键事件，避免被 HotKeys 自身 EventTap 误判为组合键冲突。
+  static let syntheticEventUserData: Int64 = 0x564F_584B
+
+  private static let maxSelectionEditChars = 12_000
+
+  private static let nonTextAppBundleIDs: Set<String> = [
+    "com.apple.finder",
+    "com.apple.dock",
+    "com.apple.loginwindow",
+  ]
+
+  /// 供「选区语音编辑」调用：
+  /// 1. 若当前已有选中文本（部分选中或已全选），直接读取，不执行全选；
+  /// 2. 若未选中任何文字且光标位于有内容的输入框内，自动全选输入框文本并读取（AX 优先，微信/Electron 等自动走 ⌘A + ⌘C 并立即还原剪贴板）。
+  @MainActor
+  static func captureSelectionOrSelectAll(frontmostApp: NSRunningApplication?) async
+    -> SelectionEditCaptureResult
+  {
+    guard !IsSecureEventInputEnabled() else { return .secureField }
+    guard AXIsProcessTrusted(), let app = frontmostApp,
+      app.processIdentifier != getpid()
+    else { return .unavailable }
+
+    let pid = app.processIdentifier
+    let bundleID = app.bundleIdentifier ?? ""
+    let bundleURL = app.bundleURL
+
+    enum AXInspection: Sendable {
+      case selected(String)
+      case autoSelectedAll(String)
+      case emptyEditable
+      case secure
+      case nonEditable
+      case needsClipboardFallback(canAutoSelectAll: Bool)
+    }
+
+    let inspection = await firstResult(within: 0.14) { () -> AXInspection in
+      _ = configureAXTimeout
+      let appElement = AXUIElementCreateApplication(pid)
+      if isElectron(bundleURL: bundleURL) {
+        enableManualAccessibility(pid: pid)
+      }
+      guard let focused = copyElement(appElement, attribute: kAXFocusedUIElementAttribute as CFString)
+      else {
+        return .needsClipboardFallback(canAutoSelectAll: !nonTextAppBundleIDs.contains(bundleID))
+      }
+      if isSecureField(focused) {
+        return .secure
+      }
+
+      // 1. 已有选中文本（含已全选）→ 直接返回，不重复执行全选
+      if let selected = copyString(focused, attribute: kAXSelectedTextAttribute as CFString),
+        !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      {
+        return .selected(String(selected.prefix(maxSelectionEditChars)))
+      }
+      if let value = copyString(focused, attribute: kAXValueAttribute as CFString),
+        let range = copySelectedRange(focused),
+        range.length > 0
+      {
+        let ns = value as NSString
+        if range.location >= 0, range.location < ns.length {
+          let len = min(range.length, ns.length - range.location)
+          let slice = ns.substring(with: NSRange(location: range.location, length: len))
+          if !slice.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .selected(String(slice.prefix(maxSelectionEditChars)))
+          }
+        }
+      }
+
+      let editable = isEditableTextElement(focused)
+      // 2. 原生可读写输入框：若读到 kAXValueAttribute，直接判断是否为空或通过 AX 选中全部文本（零剪贴板触碰）
+      if let value = copyString(focused, attribute: kAXValueAttribute as CFString), editable {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+          return .emptyEditable
+        }
+        let ns = value as NSString
+        if selectAllViaAX(focused, length: ns.length) {
+          return .autoSelectedAll(String(value.prefix(maxSelectionEditChars)))
+        }
+        return .needsClipboardFallback(canAutoSelectAll: true)
+      }
+
+      if !editable && !isWebOrCustomContainer(focused) {
+        return .nonEditable
+      }
+      return .needsClipboardFallback(canAutoSelectAll: !nonTextAppBundleIDs.contains(bundleID))
+    } ?? .needsClipboardFallback(canAutoSelectAll: !nonTextAppBundleIDs.contains(bundleID))
+
+    switch inspection {
+    case .selected(let text):
+      return .captured(text: text, didAutoSelectAll: false)
+    case .autoSelectedAll(let text):
+      return .captured(text: text, didAutoSelectAll: true)
+    case .emptyEditable:
+      return .empty
+    case .secure:
+      return .secureField
+    case .nonEditable:
+      return .empty
+    case .needsClipboardFallback(let canAutoSelectAll):
+      return await captureViaClipboard(pid: pid, allowSelectAll: canAutoSelectAll)
+    }
+  }
+
+  private static func isEditableTextElement(_ element: AXUIElement) -> Bool {
+    let role = copyString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+    if ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) {
+      return true
+    }
+    var settable = DarwinBoolean(false)
+    if AXUIElementIsAttributeSettable(
+      element, kAXSelectedTextAttribute as CFString, &settable) == .success,
+      settable.boolValue
+    {
+      return true
+    }
+    if AXUIElementIsAttributeSettable(
+      element, kAXValueAttribute as CFString, &settable) == .success,
+      settable.boolValue
+    {
+      return true
+    }
+    return false
+  }
+
+  private static func isWebOrCustomContainer(_ element: AXUIElement) -> Bool {
+    let role = copyString(element, attribute: kAXRoleAttribute as CFString) ?? ""
+    return ["AXWebArea", "AXGroup", "AXScrollArea", "AXUnknown", "AXApplication"].contains(role)
+  }
+
+  private static func selectAllViaAX(_ element: AXUIElement, length: Int) -> Bool {
+    guard length > 0 else { return false }
+    var fullRange = CFRange(location: 0, length: length)
+    guard let axValue = AXValueCreate(.cfRange, &fullRange) else { return false }
+    guard
+      AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, axValue)
+        == .success
+    else { return false }
+    if let verified = copySelectedRange(element), verified.length > 0 {
+      return true
+    }
+    if let selected = copyString(element, attribute: kAXSelectedTextAttribute as CFString),
+      !selected.isEmpty
+    {
+      return true
+    }
+    return false
+  }
+
+  @MainActor
+  private static func captureViaClipboard(pid: pid_t, allowSelectAll: Bool) async
+    -> SelectionEditCaptureResult
+  {
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled()
+    else { return .unavailable }
+
+    let board = NSPasteboard.general
+    let saved = snapshotPasteboard(board)
+    defer {
+      restorePasteboard(saved, on: board)
+    }
+
+    // 1. 先尝试 ⌘C 检测是否已有选中文本（部分选中或已全选），绝不改动现有选区
+    if let existing = await copySelectionWithCommandC(board: board, pid: pid),
+      !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return .captured(
+        text: String(existing.prefix(maxSelectionEditChars)),
+        didAutoSelectAll: false
+      )
+    }
+
+    guard allowSelectAll,
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled()
+    else { return .empty }
+
+    // 2. 未选中任何文本 → 发送 ⌘A 自动全选输入框文本，再 ⌘C 读取
+    guard await postCommandKey(virtualKey: 0x00) else { return .unavailable }  // 'A'
+    try? await Task.sleep(for: .milliseconds(55))
+    guard !Task.isCancelled,
+      NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+      !IsSecureEventInputEnabled()
+    else { return .unavailable }
+
+    if let allText = await copySelectionWithCommandC(board: board, pid: pid),
+      !allText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return .captured(
+        text: String(allText.prefix(maxSelectionEditChars)),
+        didAutoSelectAll: true
+      )
+    }
+    return .empty
+  }
+
+  @MainActor
+  private static func copySelectionWithCommandC(board: NSPasteboard, pid: pid_t) async -> String? {
+    let beforeCount = board.changeCount
+    guard await postCommandKey(virtualKey: 0x08) else { return nil }  // 'C'
+    let deadline = ContinuousClock.now + .milliseconds(140)
+    while ContinuousClock.now < deadline {
+      if board.changeCount != beforeCount {
+        return board.string(forType: .string)
+      }
+      if Task.isCancelled || NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+        return nil
+      }
+      try? await Task.sleep(for: .milliseconds(15))
+    }
+    return board.changeCount != beforeCount ? board.string(forType: .string) : nil
+  }
+
+  @MainActor
+  private static func postCommandKey(virtualKey: CGKeyCode) async -> Bool {
+    guard let source = CGEventSource(stateID: .privateState),
+      let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true),
+      let keyDown = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+      let keyUp = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false),
+      let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false)
+    else { return false }
+
+    cmdDown.flags = .maskCommand
+    keyDown.flags = .maskCommand
+    keyUp.flags = .maskCommand
+    cmdUp.flags = []
+
+    for ev in [cmdDown, keyDown, keyUp, cmdUp] {
+      ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventUserData)
+    }
+
+    cmdDown.post(tap: .cghidEventTap)
+    try? await Task.sleep(for: .milliseconds(8))
+    keyDown.post(tap: .cghidEventTap)
+    try? await Task.sleep(for: .milliseconds(8))
+    keyUp.post(tap: .cghidEventTap)
+    try? await Task.sleep(for: .milliseconds(8))
+    cmdUp.post(tap: .cghidEventTap)
+    return true
+  }
+
+  private static func snapshotPasteboard(
+    _ board: NSPasteboard, maxTotalBytes: Int = 5 * 1024 * 1024
+  ) -> [[(NSPasteboard.PasteboardType, Data)]] {
+    guard let items = board.pasteboardItems, !items.isEmpty else { return [] }
+    var totalBytes = 0
+    var snapshot: [[(NSPasteboard.PasteboardType, Data)]] = []
+    for item in items {
+      var entries: [(NSPasteboard.PasteboardType, Data)] = []
+      for type in item.types {
+        guard let data = item.data(forType: type) else { continue }
+        if totalBytes + data.count > maxTotalBytes { continue }
+        totalBytes += data.count
+        entries.append((type, data))
+      }
+      if !entries.isEmpty { snapshot.append(entries) }
+    }
+    return snapshot
+  }
+
+  private static func restorePasteboard(
+    _ saved: [[(NSPasteboard.PasteboardType, Data)]], on board: NSPasteboard
+  ) {
+    board.clearContents()
+    if !saved.isEmpty {
+      board.writeObjects(
+        saved.map { entries in
+          let item = NSPasteboardItem()
+          for (type, data) in entries { item.setData(data, forType: type) }
+          return item
+        })
+    }
   }
 
   /// 读取当前前台应用的光标选中文本（绝不读取密码框），用于提示词 `{{selected_text}}` 变量。

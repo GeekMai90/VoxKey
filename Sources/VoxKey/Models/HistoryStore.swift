@@ -6,6 +6,7 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
   var date = Date()
   var action: VoiceAction
   var original = ""
+  var selectedSource: String?
   var output = ""
   // 新字段均可缺省，旧记录没有性能数据。
   var duration: Double?
@@ -387,12 +388,17 @@ extension HistoryStore {
           $0.retryTime = $0.speechTime
         }
       case .text(let service, let skill, let prompt):
-        let protectedTerms =
-          entry.action == .dictation ? DictionaryStore.shared.prioritizedWords() : []
+        let words = DictionaryStore.shared.prioritizedWords()
+        let protectedTerms = entry.action == .dictation ? words : []
+        let promptContext: PromptContextSnapshot? =
+          entry.action == .editSelection
+          ? PromptContextSnapshot(selectedText: entry.selectedSource ?? "", vocabulary: words)
+          : nil
         let result = try await entry.action.process(
           entry.original,
           promptText: prompt,
           service: service,
+          promptContext: promptContext,
           protectedTerms: protectedTerms
         )
         let formattedOutput =

@@ -527,7 +527,11 @@ private struct RecentTranscriptionsCard: View {
               RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color.primary.opacity(0.06))
                 .frame(width: 32, height: 32)
-              Image(systemName: entry.action == .dictation ? "waveform" : "text.bubble")
+              Image(
+                systemName: entry.action == .dictation
+                  ? "waveform"
+                  : (entry.action == .editSelection ? "wand.and.stars" : "text.bubble")
+              )
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.secondary)
             }

@@ -41,6 +41,7 @@ struct HUDNotice: Equatable {
       switch action {
       case .dictation: title = "润色失败"
       case .translate: title = "翻译失败"
+      case .editSelection: title = "改写失败"
       case .ask: title = "回答失败"
       }
     } else if let code = (error as? URLError)?.code,
@@ -78,6 +79,8 @@ struct HUDNotice: Equatable {
   var askFollowUpDraft = ""
   var askActiveModelLabel = ""
   var askInsertFeedback: (turnID: UUID, message: String, inserted: Bool)?
+  var editSelectionSource = ""
+  private var editSelectionDidAutoSelectAll = false
   private var recoveringSpeech = false
   private var delayTask: Task<Void, Never>?
   private var polishSlowTask: Task<Void, Never>?
@@ -412,6 +415,8 @@ struct HUDNotice: Equatable {
     isAskPinned = false
     askFollowUpDraft = ""
     askActiveModelLabel = ""
+    editSelectionSource = ""
+    editSelectionDidAutoSelectAll = false
     notice = nil
     slowProcessing = false
     recoveringSpeech = false
@@ -642,6 +647,41 @@ struct HUDNotice: Equatable {
           activeMode = nil
         }
 
+        if action == .editSelection {
+          if replay {
+            guard !editSelectionSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+              throw VoxError("没有找到可编辑的文本", retryable: false)
+            }
+            promptContext.selectedText = editSelectionSource
+          } else {
+            if destination == nil {
+              let initialTarget = Destination()
+              guard !initialTarget.secure else {
+                throw VoxError("密码框中已暂停选区语音编辑", retryable: false)
+              }
+              destination = initialTarget
+            }
+            let captured = await ContextCapture.captureSelectionOrSelectAll(
+              frontmostApp: initialFrontApp)
+            try Task.checkCancellation()
+            switch captured {
+            case .captured(let text, let didAutoSelectAll):
+              editSelectionSource = text
+              editSelectionDidAutoSelectAll = didAutoSelectAll
+              promptContext.selectedText = text
+              showModeToast(
+                didAutoSelectAll ? "已自动全选 · \(text.count) 字" : "编辑选区 · \(text.count) 字"
+              )
+            case .secureField:
+              throw VoxError("密码框中已暂停选区语音编辑", retryable: false)
+            case .empty:
+              throw VoxError("当前输入框没有可编辑的文字", retryable: false)
+            case .unavailable:
+              throw VoxError("未能读取当前文本，请检查辅助功能权限", retryable: false)
+            }
+          }
+        }
+
         if original.isEmpty {
           let services = try AIServiceStore.load()
           let selectedSpeechService: SpeechService? =
@@ -748,7 +788,7 @@ struct HUDNotice: Equatable {
               quickAskService.isConfigured
             {
               quickAskService.provider.makeAdapter().warmUp(service: quickAskService)
-            } else if (action == .translate
+            } else if (action == .translate || action == .editSelection
               || (action == .dictation && (activeMode?.effectivePolishActive ?? true))),
               let textService = warmTextService
             {
@@ -983,6 +1023,9 @@ struct HUDNotice: Equatable {
           history.update(recordID) {
             $0.original = text
             $0.speechTime = asrWaitAfterStop
+            if action == .editSelection && !editSelectionSource.isEmpty {
+              $0.selectedSource = editSelectionSource
+            }
           }
           audio = Data()
         }
@@ -1221,7 +1264,8 @@ struct HUDNotice: Equatable {
           }
           let promptText = action == .dictation ? resolvedPromptItem?.trimmedContent : nil
           let promptItemArg = action == .dictation ? resolvedPromptItem : nil
-          let promptContextArg = action == .dictation ? promptContext : nil
+          let promptContextArg =
+            (action == .dictation || action == .editSelection) ? promptContext : nil
           let protectedTermsArg = action == .dictation ? promptContext.vocabulary : []
           let polishGuardEnabledArg = action == .dictation ? resolvedMode.polishGuardEnabled : true
           let currentOriginal = workingOriginal
@@ -1282,6 +1326,9 @@ struct HUDNotice: Equatable {
           history.update(recordID) { $0.output = text }
         } else {
           text = rawOutputText
+          if action == .editSelection || action == .translate {
+            history.update(recordID) { $0.output = text }
+          }
         }
         try Task.checkCancellation()
         delayTask?.cancel()
@@ -1342,7 +1389,7 @@ struct HUDNotice: Equatable {
             status = "快速问答"
             SoundFeedback.shared.playStop()
             monitorAskEscape()
-          case .translate, .dictation:
+          case .translate, .dictation, .editSelection:
             let uncertain = insertion == .unconfirmed
             isError = !autoCopied || uncertain
             if demoMode {

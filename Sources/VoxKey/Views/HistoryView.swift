@@ -78,7 +78,10 @@ private struct HistoryRow: View {
 
   var body: some View {
     HStack(alignment: .top, spacing: 14) {
-      Image(systemName: entry.action == .dictation ? "waveform" : "text.bubble")
+      Image(
+        systemName: entry.action == .dictation
+          ? "waveform" : (entry.action == .editSelection ? "wand.and.stars" : "text.bubble")
+      )
         .font(.body.weight(.semibold)).foregroundStyle(.tint)
         .frame(width: 38, height: 38)
         .background(.quaternary, in: Circle())
@@ -126,7 +129,12 @@ private struct HistoryDetail: View {
   private var busy: Bool { store.busy.contains(entry.id) }
   private var position: Int { ids.firstIndex(of: entry.id) ?? -1 }
   private var processTitle: String {
-    entry.action == .dictation ? "润色" : entry.action == .ask ? "回答" : "翻译"
+    switch entry.action {
+    case .dictation: "润色"
+    case .ask: "回答"
+    case .editSelection: "改写"
+    case .translate: "翻译"
+    }
   }
   private func copy(_ text: String) {
     NSPasteboard.general.clearContents()
@@ -173,8 +181,17 @@ private struct HistoryDetail: View {
               Text("没有可用的本地录音").foregroundStyle(.secondary)
             }
           }
+          if entry.action == .editSelection, let source = entry.selectedSource, !source.isEmpty {
+            stage(.purple, "原选区文本", "\(source.count) 字") {
+              Text(source).foregroundStyle(.secondary).textSelection(.enabled)
+              HStack {
+                Spacer()
+                Button("复制原选区") { copy(source) }
+              }
+            }
+          }
           stage(
-            .indigo, entry.original.isEmpty ? "转写" : "已转写",
+            .indigo, entry.original.isEmpty ? "转写" : (entry.action == .editSelection ? "语音指令" : "已转写"),
             "\(entry.speechModel ?? "模型未记录") · \(seconds(entry.speechTime))"
           ) {
             if !entry.original.isEmpty {
@@ -206,9 +223,11 @@ private struct HistoryDetail: View {
               } else {
                 Text(entry.output).font(.body.weight(.medium)).textSelection(.enabled)
               }
-              if entry.original != entry.output {
+              let diffBefore =
+                entry.action == .editSelection ? (entry.selectedSource ?? entry.original) : entry.original
+              if diffBefore != entry.output {
                 DisclosureGroup("显示更改", isExpanded: $changes) {
-                  if changes { DifferenceView(before: entry.original, after: entry.output) }
+                  if changes { DifferenceView(before: diffBefore, after: entry.output) }
                 }
               }
             }

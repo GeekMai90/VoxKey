@@ -151,6 +151,14 @@ import SwiftUI
       }
     }
 
+    // 首次启用「选区语音编辑」时，若用户尚未设置过且 Fn⌃ 未被占用，自动设为默认快捷键。
+    let editKeyStorage = "shortcut." + VoiceAction.editSelection.rawValue
+    if defaults.object(forKey: editKeyStorage) == nil,
+      existingSlot(using: "Fn⌃", excluding: .action(.editSelection)) == nil
+    {
+      set(.action(.editSelection), "Fn⌃")
+    }
+
     if let data = defaults.data(forKey: Self.secondaryStorageKey),
       let saved = try? JSONDecoder().decode([SecondaryShortcut].self, from: data)
     {
@@ -1155,6 +1163,10 @@ import SwiftUI
   }
 
   private func handleTapEvent(type: CGEventType, event: CGEvent) -> Bool {
+    // 放行 VoxKey 自身合成的按键（如选区采集 ⌘A / ⌘C），避免误判为组合键冲突并取消录音。
+    if event.getIntegerValueField(.eventSourceUserData) == ContextCapture.syntheticEventUserData {
+      return false
+    }
     let relevantMods: CGEventFlags = [.maskControl, .maskAlternate, .maskShift, .maskCommand]
     let flags = event.flags
 
@@ -1215,7 +1227,22 @@ import SwiftUI
         let match = fnComboBindings.first(where: {
           $0.value.keyCode == keyCode && $0.value.extraModifiers == extra
         })
-      else { return false }
+      else {
+        // 按住 Fn+修饰键（如 Fn⌃）期间又按了未绑定的第三键（如 macOS 窗口平铺 Fn+Control+方向键/F/C），
+        // 立即静默放弃刚启动的录音并放行按键，避免与系统三键冲突。
+        let pureModFnSlots = activeFnComboSlots.filter { fnComboBindings[$0]?.keyCode == nil }
+        if !pureModFnSlots.isEmpty {
+          for slot in pureModFnSlots {
+            activeFnComboSlots.remove(slot)
+            downSlots.remove(slot)
+            if activeSlot == slot {
+              resetGestureState()
+              Voice.shared.discardIfListening()
+            }
+          }
+        }
+        return false
+      }
       if !isRepeat {
         activeFnComboSlots.insert(match.key)
         handle(match.key, true)

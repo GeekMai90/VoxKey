@@ -260,6 +260,24 @@ import Foundation
     precondition(userParts?.first?["type"] == "input_text")
     precondition(assistantParts?.first?["type"] == "output_text")
 
-    print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换、多轮问答及概览统计测试全部通过")
+    // 11. 验证选区语音编辑动作编码与历史记录 selectedSource 向后兼容解码
+    let editEntry = HistoryEntry(
+      action: .editSelection,
+      original: "改得更正式一点",
+      selectedSource: "明天下午三点开会",
+      output: "您好，明天下午三点我们将召开会议。"
+    )
+    let encodedEdit = try! JSONEncoder().encode(editEntry)
+    let decodedEdit = try! JSONDecoder().decode(HistoryEntry.self, from: encodedEdit)
+    precondition(decodedEdit.action == .editSelection)
+    precondition(decodedEdit.selectedSource == "明天下午三点开会")
+    precondition(decodedEdit.output == "您好，明天下午三点我们将召开会议。")
+    let legacyHistoryJSON =
+      #"{"id":"00000000-0000-0000-0000-000000000001","date":0,"action":"dictation","original":"旧原文","output":"旧结果"}"#
+      .data(using: .utf8)!
+    let decodedLegacyHistory = try! JSONDecoder().decode(HistoryEntry.self, from: legacyHistoryJSON)
+    precondition(decodedLegacyHistory.selectedSource == nil && decodedLegacyHistory.output == "旧结果")
+
+    print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换、多轮问答、选区编辑及概览统计测试全部通过")
   }
 }

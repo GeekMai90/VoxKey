@@ -123,7 +123,10 @@ struct VoiceHUD: View {
         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
       } else if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
         HStack(spacing: 5) {
-          Image(systemName: voice.activeMode?.symbol ?? "sparkles")
+          Image(
+            systemName: voice.active == .editSelection
+              ? "wand.and.stars" : (voice.activeMode?.symbol ?? "sparkles")
+          )
             .font(.system(size: 10, weight: .semibold))
           Text(voice.modeSwitchToast)
             .font(.system(size: 11, weight: .semibold))
@@ -619,6 +622,11 @@ struct VoiceHUD: View {
         .help("快速问答")
         .accessibilityLabel("快速问答")
 
+    case .editSelection:
+      modeBadge(symbol: "wand.and.stars", tint: Color(red: 0.52, green: 0.44, blue: 0.96))
+        .help("选区语音编辑")
+        .accessibilityLabel("选区语音编辑")
+
     case .translate:
       modeBadge(symbol: "translate")
         .help("翻译为英文")
@@ -629,10 +637,13 @@ struct VoiceHUD: View {
     }
   }
 
-  private func modeBadge(symbol: String) -> some View {
+  private func modeBadge(
+    symbol: String,
+    tint: Color = Color(red: 0.18, green: 0.78, blue: 0.44)
+  ) -> some View {
     ZStack {
       Circle()
-        .fill(Color(red: 0.18, green: 0.78, blue: 0.44))
+        .fill(tint)
         .frame(width: 22, height: 22)
       Image(systemName: symbol)
         .font(.system(size: 11, weight: .semibold))
