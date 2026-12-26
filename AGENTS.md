@@ -26,6 +26,7 @@
   - `Speech/SpeechDiagnostics.swift`：音频采集与 WebSocket 传输毫秒级脱敏诊断（OSLog `audio-path` 分类）。
   - `Speech/SpeechProvider.swift`、`SpeechAudio.swift`：ASR 协议抽象与 PCM/WAV 音频编码、静音切分。
   - `Text/CJKSpacing.swift`、`DictationGuard.swift`、`DictationPolishAdvisor.swift`、`TokenEstimate.swift`、`ReleaseNotesFormatter.swift`：中英文混排空格、句末标点裁剪、防跑偏与关键实体/否定极性/专名防篡改守卫、本地智能跳润色决策、热词 100-token 预算装盒、应用内更新日志清洗与摘要提取。
+  - `Commands/VoiceCommandModels.swift`、`VoiceCommandMatcher.swift`、`VoiceCommandTemplateRenderer.swift`、`VoiceCommandAIProtocol.swift`、`HotKeyMigration.swift`：语音指令数据模型与八类动作配置、本地整句/最长前缀匹配、单遍变量模板与 URL 安全编码、结构化参数校验与 JSON 打包、Function Calling/JSON 分类协议校验、语音指令与选区编辑快捷键升级迁移逻辑。
 - **`Sources/VoxKey/`**（macOS App 主工程）：
   - **入口与菜单栏**：`VoxKeyApp.swift`（`@main`，含 `--update-helper` CLI 入口、`VoxKeyAppDelegate`、菜单栏快捷控制与主窗口/更新窗口 Scene）。
   - **主流程编排与悬浮胶囊**：`Services/Voice.swift`（录音/处理状态机、自适应尾音、流式管线、润色超时直出原文、流式问答节流）、`Services/VoicePanel.swift`（悬浮胶囊多屏独立位置记忆、居中磁吸与触感反馈）、`Services/TextInsertion.swift`（`Destination` 双通道上屏、`PasteReadWatcher` 粘贴回执与自动发送前窗口校验）、`Services/RecordingWaveform.swift`（实时音量波形算法）、`Services/SpeechBridge.swift`（主工程模型到 `VoxKeyKit` 的适配桥接）。
@@ -35,8 +36,9 @@
   - **模型与文本处理**：`Models/AIServiceSettings.swift`、`Services/TextAction.swift`（DeepSeek / 火山方舟 / OpenAI 兼容润色与翻译）、`Services/QuickAskService.swift`（流式快速问答）、`Services/ChatGPTAuthService.swift`（ChatGPT OAuth 与快速问答）。
   - **模式、提示词、词典、历史与设置模型**：`Models/Modes.swift`、`Models/PromptLibrary.swift`、`Models/DictionaryStore.swift`（置顶词、模式作用域、30 天半衰期频次排序、编译替换规则缓存、自动学词撤销与黑名单）、`Models/HistoryStore.swift`、`Models/OverviewStats.swift`、`Models/SettingsSection.swift`（侧边栏分区、`AppAppearance` 亮暗主题、`AppDockIcon` Dock 图标显示开关）。
   - **自更新器**：`Services/Updater.swift`、`Services/AppUpdater.swift`（改编自 FocusKey，Ed25519 清单验签 + 原子替换回滚 + 自动检查更新频率调度）。
-  - **UI 视图**：`Views/MainWindowView.swift`、`OverviewView.swift`、`VoiceHUDView.swift`、`UpdateWindowView.swift`、`ShortcutsSettingsView.swift`、`Modes/`（`ModesView.swift`、`ModeInspectorDrawer.swift`）、`Settings/`（`SettingsView.swift` 含一键诊断与关于卡片、`SettingsComponents.swift`）、`AIServices/`（`AISettingsView.swift`、`AIServiceConfigSheets.swift`）、`Dictionary/`（`DictionaryView.swift`、`DictionarySheets.swift`）、`PromptEditorView.swift`、`HistoryView.swift`、`MarkdownContentView.swift`。
-- **`Tests/` & `Tools/`**：5 套回归测试脚本（`run_tests.sh`）与 Apple 芯片与 Intel 分架构 DMG 打包/验签/资产核验工具。
+  - **语音指令自动化**：`Models/VoiceCommandStore.swift`（`voice-commands.json` 原子持久化与损坏保护）、`Services/VoiceCommandCoordinator.swift`（混合触发状态机、三档确认、歧义选择、快速问答兜底与预览/试运行）、`Services/VoiceCommandAIService.swift`（Function Calling 与流式回答融合、JSON 兼容降级、独立参数提取）、`Services/VoiceCommandExecutor.swift`（A1–A8 八类动作准备/执行与安全校验）、`Services/ShortcutsBridge.swift`（`/usr/bin/shortcuts` 列表/文件夹枚举、ID 校验、临时文件传参及 `SubprocessRunner`）。
+  - **UI 视图**：`Views/MainWindowView.swift`、`OverviewView.swift`、`VoiceHUDView.swift`、`UpdateWindowView.swift`、`ShortcutsSettingsView.swift`、`Modes/`（`ModesView.swift`、`ModeInspectorDrawer.swift`）、`VoiceCommands/`（`VoiceCommandsView.swift`、`VoiceCommandInspectorDrawer.swift`、`VoiceCommandTestSheet.swift`、`VoiceCommandHUDCardView.swift`）、`Settings/`（`SettingsView.swift` 含一键诊断与关于卡片、`SettingsComponents.swift`）、`AIServices/`（`AISettingsView.swift` 含语音指令模型设置、`AIServiceConfigSheets.swift`）、`Dictionary/`（`DictionaryView.swift`、`DictionarySheets.swift`）、`PromptEditorView.swift`、`HistoryView.swift`、`MarkdownContentView.swift`。
+- **`Tests/` & `Tools/`**：6 套回归测试脚本（`run_tests.sh`，含 `VoiceCommandAppTests`）与 Apple 芯片与 Intel 分架构 DMG 打包/验签/资产核验工具。
 
 ---
 

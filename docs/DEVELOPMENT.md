@@ -55,12 +55,13 @@ codesign -dvv /Applications/VoxKey.app 2>&1 | grep -E "Executable|Identifier|Aut
 ```bash
 bash Tests/run_tests.sh
 ```
-当前包含五套自动化测试：
+当前包含六套自动化测试：
 1. `Tests/UpdaterTests.swift`：编译并运行自更新器回归测试（版本比较、清单验签、安全路径与回滚逻辑）。
-2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（含 `VoxKeyKitTests`、`SpeechRecoveryTests`、`ReleaseNotesFormatterTests`，覆盖 CJK 排版、标点裁剪、防跑偏守卫、热词装盒、长录音分段恢复与杂音尾段复核、更新日志清洗）。
+2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（含 `VoxKeyKitTests`、`SpeechRecoveryTests`、`ReleaseNotesFormatterTests`、`DictationGuardAndAdvisorTests`、`VoiceCommandTests`，覆盖 CJK 排版、标点裁剪、防跑偏守卫、热词装盒、长录音分段恢复与杂音尾段复核、更新日志清洗、语音指令本地匹配/模板渲染/参数校验/AI 协议与快捷键迁移）。
 3. `Tests/SkillsCheck.swift`：编译并运行模式迁移、提示词库、变量装盒、应用/URL/触发词路由、词典排序/作用域、历史恢复判定与概览统计回归测试。
 4. `Tests/VoicePanelTests.swift`：验证悬浮胶囊多屏锚点计算、屏幕边界约束与中线磁吸/脱离逻辑。
 5. `Tests/SystemMuterTests.swift`：验证录音时系统音量压低/静音恢复、重复清理隔离与慢速淡变回归。
+6. `Tests/VoiceCommandAppTests.swift`：验证语音指令持久化与损坏恢复、模型跟随与独立指定、快捷指令解析、AppleScript/Shell 参数隔离与超时错误处理、以及 Mock AI/执行器状态机流程。
 
 推送非纯文档变更到 `main` 分支时，`.github/workflows/ci.yml`（忽略 `**.md` 路径）会自动执行 Debug 编译、上述全部五套测试以及发布工具自检。
 
@@ -96,6 +97,7 @@ done
 ### 4.2 应用内一键诊断与错误日志
 - 打开主窗口「**设置 → 故障日志**」：
   - 点击「**一键诊断**」可在本地生成并复制脱敏环境诊断报告（涵盖版本、系统、权限、安全输入、当前麦克风、快捷键、服务名称、待恢复历史数、录音占用与词典统计，不含任何密钥或正文）。
+  - 在「查看错误日志 → 语音指令未命中」查看最近 20 条未命中的时间、原因与转写原文，可单独清空。安全输入会话不记录，内容不进入一键诊断。
   - 点击「**查看错误日志**」可查看并复制 `~/Library/Application Support/VoxKey/failures.log`。
 
 ### 4.3 查看最近听写历史与上屏状态

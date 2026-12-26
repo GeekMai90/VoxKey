@@ -20,12 +20,19 @@ struct VoiceHUD: View {
   private let capsuleHeight: CGFloat = 36
   private let previewWidth: CGFloat = 380
 
+  private var commandCoordinator: VoiceCommandCoordinator { VoiceCommandCoordinator.shared }
+
+  private var isShowingCommandCard: Bool {
+    commandCoordinator.isShowingInteractiveCard && !voice.isAskResult && voice.notice == nil
+  }
+
   private var expandedWidth: CGFloat {
-    voice.isAskResult ? 580 : 388
+    if isShowingCommandCard { return 416 }
+    return voice.isAskResult ? 580 : 388
   }
 
   private var isExpanded: Bool {
-    (voice.active == nil || voice.isAskStreaming) && voice.hudExpanded
+    (voice.active == nil || voice.isAskStreaming || isShowingCommandCard) && voice.hudExpanded
   }
 
   private var isLivePreviewExpanded: Bool {
@@ -121,13 +128,33 @@ struct VoiceHUD: View {
         .buttonStyle(.plain)
         .help("取消当前 AI 润色，直接上屏转写原文")
         .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
+      } else if !isExpanded, voice.active == .voiceCommand,
+        let candidate = commandCoordinator.liveCandidateName, !candidate.isEmpty
+      {
+        HStack(spacing: 5) {
+          Image(systemName: "bolt.fill")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(.orange)
+          Text(candidate)
+            .font(.system(size: 11, weight: .semibold))
+            .lineLimit(1)
+        }
+        .foregroundStyle(.white.opacity(0.95))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Color.black.opacity(0.88), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.orange.opacity(0.38), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.24), radius: 6, y: 2)
+        .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottom)))
       } else if !isExpanded, voice.active != nil, !voice.modeSwitchToast.isEmpty {
         HStack(spacing: 5) {
           Image(
-            systemName: voice.active == .editSelection
-              ? "wand.and.stars"
-              : (voice.active == .ask
-                ? "doc.text.magnifyingglass" : (voice.activeMode?.symbol ?? "sparkles"))
+            systemName: voice.active == .voiceCommand
+              ? "command"
+              : (voice.active == .editSelection
+                ? "wand.and.stars"
+                : (voice.active == .ask
+                  ? "doc.text.magnifyingglass" : (voice.activeMode?.symbol ?? "sparkles")))
           )
             .font(.system(size: 10, weight: .semibold))
           Text(voice.modeSwitchToast)
@@ -158,6 +185,8 @@ struct VoiceHUD: View {
         Group {
           if voice.isAskResult {
             AskExpandedCardView(voice: voice)
+          } else if isShowingCommandCard {
+            VoiceCommandCardView(voice: voice, coordinator: commandCoordinator)
           } else {
             expandedContent
           }
@@ -592,6 +621,11 @@ struct VoiceHUD: View {
       .buttonStyle(.plain)
       .help("\(modeName)（点击切换模式，或按 Option + 1–9）")
       .accessibilityLabel("当前模式：\(modeName)")
+
+    case .voiceCommand:
+      modeBadge(symbol: "command", tint: Color(red: 0.96, green: 0.56, blue: 0.16))
+        .help("语音指令")
+        .accessibilityLabel("语音指令")
 
     case .ask:
       modeBadge(symbol: "questionmark.bubble")

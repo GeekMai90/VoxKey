@@ -103,6 +103,7 @@ enum ContextCapture {
   static func capture(
     frontmostApp: NSRunningApplication?,
     hotwords: [String],
+    commandWords: VoiceCommandHotwords? = nil,
     includeWindowContext: Bool = isEnabled,
     modeID: UUID? = nil
   ) async -> SpeechContext {
@@ -132,6 +133,9 @@ enum ContextCapture {
       orderedHotwords = hotwords
     }
 
+    if let commandWords {
+      return SpeechContext(hotwords: commandWords.merged(with: orderedHotwords), texts: capturedTexts)
+    }
     let fitted = TokenEstimate.fitHotwords(orderedHotwords)
     if fitted.dropped > 0 {
       contextLogger.info(

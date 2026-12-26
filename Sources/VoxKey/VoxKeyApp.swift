@@ -109,6 +109,8 @@ struct VoxKeyApp: App {
     }
     _ = HistoryStore.shared
     _ = DictionaryStore.shared
+    _ = VoiceCommandStore.shared
+    GetNoteQueue.shared.start()
     _ = HotKeys.shared
     _ = AudioDeviceManager.shared
     _ = MenuBarQuickState.shared

@@ -1,5 +1,6 @@
 import Carbon.HIToolbox
 import SwiftUI
+import VoxKeyKit
 
 @MainActor @Observable final class HotKeys {
   static let shared = HotKeys()
@@ -26,6 +27,8 @@ import SwiftUI
 
   private static let signature: OSType = 0x564f_584b
   private static let escapeHotKeyID: UInt32 = UInt32.max
+  private static let confirmReturnHotKeyID: UInt32 = UInt32.max - 1
+  private static let confirmEnterHotKeyID: UInt32 = UInt32.max - 2
   private static let globeKeyCode: Int64 = 179
   private static let holdMinDuration: TimeInterval = 0.20
   private static let doubleTapWindow: TimeInterval = 0.35
@@ -38,6 +41,9 @@ import SwiftUI
 
   private var escapeHotKeyRef: EventHotKeyRef?
   private var escapeHandler: (() -> Void)?
+  private var confirmReturnHotKeyRef: EventHotKeyRef?
+  private var confirmEnterHotKeyRef: EventHotKeyRef?
+  private var confirmHandler: (() -> Void)?
 
   private var singleModifierBindings: [ShortcutSlot: SingleModifierKey] = [:]
   private var fnComboBindings: [ShortcutSlot: FnComboBinding] = [:]
@@ -126,6 +132,12 @@ import SwiftUI
             }
             return
           }
+          if hotKeyID == HotKeys.confirmReturnHotKeyID || hotKeyID == HotKeys.confirmEnterHotKeyID {
+            if pressed {
+              HotKeys.shared.confirmHandler?()
+            }
+            return
+          }
           if let slot = HotKeys.shared.slotByHotKeyID[hotKeyID] {
             HotKeys.shared.handle(slot, pressed)
           }
@@ -148,16 +160,9 @@ import SwiftUI
       }
       if let key = defaults.string(forKey: "shortcut." + action.rawValue), !key.isEmpty {
         let slot: ShortcutSlot = action == .dictation ? .primaryDictation : .action(action)
-        set(slot, key)
+        registerHotKey(for: slot, key: key, updateStorage: false)
+        keys[action] = key
       }
-    }
-
-    // 首次启用「选区语音编辑」时，若用户尚未设置过且 Fn⌃ 未被占用，自动设为默认快捷键。
-    let editKeyStorage = "shortcut." + VoiceAction.editSelection.rawValue
-    if defaults.object(forKey: editKeyStorage) == nil,
-      existingSlot(using: "Fn⌃", excluding: .action(.editSelection)) == nil
-    {
-      set(.action(.editSelection), "Fn⌃")
     }
 
     if let savedReinsert = defaults.string(forKey: "shortcut.reinsertLast"), !savedReinsert.isEmpty
@@ -175,7 +180,9 @@ import SwiftUI
       }
     }
 
+    // 先完整加载全部已有绑定（主键、辅助听写键、模式专用键、动作键和重贴键），再执行一次性迁移。
     syncModeShortcuts()
+    applyVoiceCommandShortcutMigration(defaults: defaults)
 
     NotificationCenter.default.addObserver(
       forName: ModeStoreModel.didChangeNotification, object: nil, queue: .main
@@ -214,6 +221,107 @@ import SwiftUI
         UnregisterEventHotKey(ref)
         escapeHotKeyRef = nil
       }
+    }
+  }
+
+  /// 语音指令等待确认期间临时拦截回车键，在不抢占前台应用焦点的前提下支持按回车确认执行。
+  func setConfirmReturnInterceptActive(_ active: Bool, onConfirm: (() -> Void)? = nil) {
+    if active {
+      confirmHandler = onConfirm
+      if confirmReturnHotKeyRef == nil {
+        let id = EventHotKeyID(signature: Self.signature, id: Self.confirmReturnHotKeyID)
+        RegisterEventHotKey(
+          UInt32(kVK_Return),
+          0,
+          id,
+          GetApplicationEventTarget(),
+          0,
+          &confirmReturnHotKeyRef
+        )
+      }
+      if confirmEnterHotKeyRef == nil {
+        let id = EventHotKeyID(signature: Self.signature, id: Self.confirmEnterHotKeyID)
+        RegisterEventHotKey(
+          UInt32(kVK_ANSI_KeypadEnter),
+          0,
+          id,
+          GetApplicationEventTarget(),
+          0,
+          &confirmEnterHotKeyRef
+        )
+      }
+    } else {
+      confirmHandler = nil
+      if let ref = confirmReturnHotKeyRef {
+        UnregisterEventHotKey(ref)
+        confirmReturnHotKeyRef = nil
+      }
+      if let ref = confirmEnterHotKeyRef {
+        UnregisterEventHotKey(ref)
+        confirmEnterHotKeyRef = nil
+      }
+    }
+  }
+
+  /// 返回当前 VoxKey 已注册的所有快捷键字符串集合，供「模拟快捷键」动作防循环递归检测使用。
+  var allRegisteredShortcutStrings: Set<String> {
+    var result: Set<String> = []
+    for value in keys.values where !value.isEmpty { result.insert(value) }
+    for item in secondaryDictations where !item.key.isEmpty { result.insert(item.key) }
+    for value in modeShortcuts.values where !value.isEmpty { result.insert(value) }
+    if let reinsertLastKey, !reinsertLastKey.isEmpty { result.insert(reinsertLastKey) }
+    return result
+  }
+
+  private func applyVoiceCommandShortcutMigration(defaults: UserDefaults) {
+    let migrationDone = defaults.bool(forKey: VoiceCommandShortcutMigration.migrationFlagKey)
+    guard !migrationDone else { return }
+
+    let editStorageKey = "shortcut." + VoiceAction.editSelection.rawValue
+    let cmdStorageKey = "shortcut." + VoiceAction.voiceCommand.rawValue
+    let storedEdit = defaults.object(forKey: editStorageKey) as? String
+    let storedCmd = defaults.object(forKey: cmdStorageKey) as? String
+
+    var otherOccupied: Set<String> = []
+    for (action, key) in keys
+    where action != .editSelection && action != .voiceCommand && !key.isEmpty {
+      otherOccupied.insert(key)
+    }
+    for item in secondaryDictations where !item.key.isEmpty {
+      otherOccupied.insert(item.key)
+    }
+    for key in modeShortcuts.values where !key.isEmpty {
+      otherOccupied.insert(key)
+    }
+    if let reinsertLastKey, !reinsertLastKey.isEmpty {
+      otherOccupied.insert(reinsertLastKey)
+    }
+
+    let plan = VoiceCommandShortcutMigration.evaluate(
+      VoiceCommandShortcutMigration.State(
+        editSelectionKey: storedEdit,
+        voiceCommandKey: storedCmd,
+        otherOccupiedKeys: otherOccupied,
+        migrationCompleted: false
+      )
+    )
+
+    var allSucceeded = true
+    if let newEdit = plan.newEditSelectionKey {
+      if !registerHotKey(for: .action(.editSelection), key: newEdit, updateStorage: true) {
+        allSucceeded = false
+      }
+    }
+    if let newCmd = plan.newVoiceCommandKey {
+      if !registerHotKey(for: .action(.voiceCommand), key: newCmd, updateStorage: true) {
+        allSucceeded = false
+      }
+    }
+    if let conflict = plan.conflictWarning, !conflict.isEmpty {
+      warning = conflict
+    }
+    if plan.shouldMarkCompleted && allSucceeded {
+      defaults.set(true, forKey: VoiceCommandShortcutMigration.migrationFlagKey)
     }
   }
 

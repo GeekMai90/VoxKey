@@ -430,6 +430,13 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
           } else {
             recovery.quietTailCheck = .none
           }
+        } else if index == segments.count - 1 && index > 0
+          && segment.watch.timedOut && lastCutAtSilence && recovery.missingCount == 0
+        {
+          // 静音切段后的短尾段若因偶发握手/收尾超时失败，仍允许补传返回空终帧时走静默尾段能量复核，
+          // 避免因最后 1~2 秒停顿丢弃前面已完整识别的 35 秒正文。
+          guard SpeechAudio.hasAudibleAudio(segment.pcm) else { continue }
+          recovery.quietTailCheck = .afterSilence
         }
         logger.info("ASR segment \(index) failed, bytes=\(segment.pcm.count), timeout=\(segment.watch.timedOut)")
         recovery.parts.append(.missing(segment.pcm))
@@ -568,6 +575,7 @@ public struct DoubaoSpeechProviderAdapter: SpeechRecognitionProviderAdapter {
       let started = ContinuousClock.now
       try await connection.send(.data(try frame(0x10, config)))
       trace?.configured()
+      watch?.progress()
       receiver = Task {
         do {
           return try await receiveTranscript(from: connection, started: started, diagnostics: trace, watch: watch, onPartial: onPartial)

@@ -213,4 +213,34 @@ struct QuietTailTests {
       }
     }
   }
+
+  @Test("静音切段后短尾段首轮超时、补传确认无语音且无持续人声时保留前段正文")
+  func silenceCutTimedOutQuietTailRecovered() async throws {
+    let first = Data(repeating: 4, count: 34 * 32_000)
+    // 1.7 秒静音尾段（含偶发按键杂音，非持续人声）
+    var tail = Data(count: 54_442)
+    tail.replaceSubrange(320..<960, with: Data(repeating: 1, count: 640))
+    var iterator = AsyncStream<Data> { stream in
+      stream.yield(Data(count: 32_000))
+      stream.yield(tail)
+      stream.finish()
+    }.makeAsyncIterator()
+
+    do {
+      _ = try await DoubaoSpeechProviderAdapter.recognizeStream(
+        firstChunk: first, iterator: &iterator, adaptive: true, onPartial: nil
+      ) { index, stream, watch, _ in
+        for await _ in stream {}
+        if index == 0 { return "前35秒完整识别的正文" }
+        // 模拟首轮尾段因握手抖动触发 SpeechFinishWatch 超时
+        watch.finish(bytes: 0)
+        try? await Task.sleep(for: .milliseconds(4200))
+        throw VoxError("等待豆包识别结果超时")
+      }
+      Issue.record("Expected recovery plan")
+    } catch let plan as SpeechSegmentRecovery {
+      let recovered = try await plan.recover { _ in throw VoxError.emptyTranscript }
+      #expect(recovered == "前35秒完整识别的正文")
+    }
+  }
 }

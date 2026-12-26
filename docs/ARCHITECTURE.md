@@ -11,13 +11,14 @@ flowchart TD
   App["Sources/VoxKey (macOS App · SwiftUI + AppKit)"]
   Kit["Packages/VoxKeyKit (Local Swift Package)"]
 
-  App --> UI["Views (菜单栏 / 设置窗 / 胶囊 HUD / 问答浮窗 / 独立更新窗)"]
-  App --> Core["Services (Voice / VoicePanel / HotKeys / Capture / ContextCapture / TextAction / TextInsertion / QuickAsk / Updater)"]
-  App --> Data["Models (Modes / PromptLibrary / AIServiceSettings / DictionaryStore / HistoryStore / OverviewStats / SettingsSection)"]
+  App --> UI["Views (菜单栏 / 设置窗 / 语音指令页 / 胶囊 HUD / 问答浮窗 / 独立更新窗)"]
+  App --> Core["Services (Voice / VoicePanel / HotKeys / Capture / ContextCapture / TextAction / TextInsertion / QuickAsk / VoiceCommandCoordinator / VoiceCommandExecutor / ShortcutsBridge / Updater)"]
+  App --> Data["Models (Modes / VoiceCommandStore / PromptLibrary / AIServiceSettings / DictionaryStore / HistoryStore / OverviewStats / SettingsSection)"]
 
   Core --> Kit
   Kit --> Speech["Speech (DoubaoSpeechProvider / SpeechRecovery / SpeechDiagnostics / SpeechAudio / SpeechProvider)"]
   Kit --> Text["Text (CJKSpacing / DictationGuard / DictationPolishAdvisor / TokenEstimate / ReleaseNotesFormatter)"]
+  Kit --> Commands["Commands (VoiceCommandModels / VoiceCommandMatcher / VoiceCommandTemplateRenderer / VoiceCommandAIProtocol / HotKeyMigration)"]
 ```
 
 - **`Packages/VoxKeyKit`**：无 AppKit UI 依赖的核心算法、分段恢复、音频路径诊断、更新日志清洗与语音协议实现，可通过 `swift test` 独立测试。
@@ -97,11 +98,22 @@ flowchart LR
 
 ### 2.3 选区语音编辑与智能全选（`VoiceAction.editSelection`、`ContextCapture.swift`）
 
-- 默认快捷键为 `Fn + Control`（`Fn⌃`，可在「设置 → 快捷键」自由修改）；在 `HotKeys.swift` 中内置三键防误触（按住 `Fn⌃` 紧接第三键如 macOS 窗口平铺时自动静默放弃录音并放行），并标记合成事件（`eventSourceUserData`）避免自触发。
+- 默认快捷键为 `Fn + Option`（`Fn⌥`，旧版默认 `Fn⌃` 在首次升级且 `Fn⌥` 空闲时一次性自动迁移，可在「设置 → 快捷键」自由修改）；在 `HotKeys.swift` 中内置三键防误触（按住 `Fn⌃`/`Fn⌥` 紧接第三键如 macOS 窗口平铺时自动静默放弃录音并放行），并标记合成事件（`eventSourceUserData`）避免自触发。
 - **智能选区捕获**（`ContextCapture.captureSelectionOrSelectAll`）：
   - 若当前已有选中文本（部分选中或已全选），直接读取（AX 优先，微信 4.x / Electron 走 `⌘C` 并即时还原剪贴板），**不重复执行全选**；
   - 若光标停在有内容的输入框且未选中任何文字，自动全选输入框文本（原生应用直接通过 `kAXSelectedTextRangeAttribute` 零剪贴板全选；微信/Electron 走 `⌘A + ⌘C` 并即时还原剪贴板），并在胶囊上方提示「已自动全选 · N 字」。
 - 语音指令与原选区通过 XML 标签盒隔离发送给当前文本处理模型，改写结果经 `Destination.insert` 原地替换选区（永不触发自动发送），同时在 `HistoryEntry.selectedSource` 持久化原选区文本，历史详情支持「复制原选区」与前后差异对比。
+
+### 2.3.1 语音指令与混合触发自动化链路（`VoiceAction.voiceCommand`、`VoiceCommandCoordinator.swift`）
+
+- 独立入口快捷键默认为 `Fn + Control`（`Fn⌃`），与普通听写完全隔离：录音与 ASR 复用现有 `Capture`、`SystemMuter` 与豆包流式转写，但不写入 `HistoryStore` 或 `Recordings/`、不计入听写统计、不替换「重贴上次结果」、不走常规听写润色与自动学词。
+- 流式候选匹配在后台串行处理，间隔至少 180 毫秒，只取最新字幕。取消或收到最终转写时丢弃候选，执行只取完整转写。麦克风测试在录音开始时绑定预览回调，识别结束后直接返回测试面板，跳过真实指令路由与问答。
+- **混合触发与单次请求融合**：
+  1. `VoiceCommandHotwords` 按最近 64 次指令使用情况优先覆盖各指令核心词，再合并上下文排序后的词典与别名。`VoiceCommandMatcher` 比较句首与句尾候选，明确的句尾笔记指令优先。脚本、快捷指令、快捷键、路径、文字输入和 URL Scheme 仅允许原文触发，AI 选择这些动作必须确认。
+  2. 本地已选中指令但声明了 AI 提取参数时，仅针对该指令参数 Schema 调用参数提取，且仍判定为本地命中；
+  3. 句尾触发词按最长匹配检查否定词，明确否定时终止执行，不再尝试短词或 AI。其他未命中在开启 AI 兜底时，仅将「已启用且开启 AI 智能匹配」的指令候选发给已配置的「语音指令模型」（默认跟随快速问答模型，可在「模型服务」单独指定）；支持 Function Calling 的服务在单次流式请求中完成指令选择、歧义澄清、缺参提示或直接流式问答，不支持工具调用的服务自动降级并缓存兼容标记为 JSON 分类 + 流式问答；
+  4. 无合适指令时按独立问答开关选择仅提示或复用快速问答浮窗展示流式回答，支持复制、一键插入与多轮追问（追问沿用本轮模型且不再触发自动化）。
+- **准备 / 确认 / 执行三阶段分离**：`VoiceCommandPreparer` 生成不可变 `PreparedVoiceCommandAction` 供预览与确认共享；时间、重复规则和配置快照随准备结果保留，执行前检查指令和脚本是否变化。确认卡片保持非激活（`acceptsKeyInput = false`）并通过临时 Carbon 回车/Esc 拦截完成确认与取消，避免抢占原应用焦点；`SystemVoiceCommandExecutor` 与 `ShortcutsBridge` 完整实现 A1–A8 八类动作（脚本与数据严格分离传参、快捷指令按唯一标识符校验并用独立临时文件传参、模拟快捷键防循环递归并等待实体修饰键释放、输入文字与结果上屏复核切窗与安全输入状态）。
 
 ### 2.4 悬浮胶囊位置管理（`Services/VoicePanel.swift`）
 
@@ -124,9 +136,13 @@ flowchart LR
 
 | 路径 | 管理者 | 内容说明 |
 |---|---|---|
-| `ai-services.json` | `AIServiceStore` (`Models/AIServiceSettings.swift`) | 语音服务、文本模型服务、快速问答服务配置及 API Key（权限限制当前用户；首次启动自动从旧 Keychain 迁移并清理） |
+| `ai-services.json` | `AIServiceStore` (`Models/AIServiceSettings.swift`) | 语音服务、文本模型服务、快速问答服务配置、语音指令模型选择及 API Key（权限限制当前用户；首次启动自动从旧 Keychain 迁移并清理） |
+| `voice-command-activity.json` | `VoiceCommandActivity` (`Services/FailureLog.swift`) | 本机最近 100 条执行元数据，权限 0600。队列任务用同一 ID 跟踪回执，清空记录不影响队列 |
+| `voice-commands.json` | `VoiceCommandStore` (`Models/VoiceCommandStore.swift`) | 语音指令配置文档（含格式版本号与全部指令；`0o600` 原子写入，解析失败时保留原件并暂停覆写） |
 | `history.json` | `HistoryStore` (`Models/HistoryStore.swift`) | 历史记录（异步加载、300 ms 防抖原子写入、最多 5,000 条；包含原文、最终输出、耗时、目标 App、上屏方式、失败信息） |
 | `Recordings/*.wav` | `HistoryStore` / `RecordingFile` | 录音原始 WAV（默认保留 7 天，可在设置中改 1/7/30 天/永久或关闭；未完成/失败/未确认记录优先保留） |
+| `getnote-pending.json` | `GetNoteQueue` | 私有待保存队列。记录正文、标题、标签、知识库、指令 ID 与凭据指纹，不复制密钥。提交前持久化发送状态，重启后只自动恢复尚未发送的任务。 |
+| `voice-command-misses.json` | `VoiceCommandMissLog` | 最近 20 条指令未命中的时间、原因与转写，仅本机保存，跳过安全输入，独立清空 |
 | `failures.log` | `FailureLog` (`Services/FailureLog.swift`) | 本地错误日志，供「设置 → 故障日志」查看与复制 |
 
 ### 3.2 主要 `UserDefaults` 存储
@@ -151,6 +167,7 @@ flowchart LR
 | `context-capture` | `Services/ContextCapture.swift` | 窗口上下文、浏览器 URL 与热词预算裁剪 |
 | `system-muter` | `Services/SystemMuter.swift` | 系统音量压低、静音恢复、会话隔离与蓝牙兜底 |
 | `dictionary-auto-learn` | `Services/DictionaryAutoLearn.swift` | 上屏后编辑观测与词条自动学习 |
+| `voice-commands` | `Services/VoiceCommandCoordinator.swift`, `VoiceCommandExecutor.swift`, `VoiceCommandAIService.swift`, `ShortcutsBridge.swift` | 语音指令匹配、快捷指令/脚本执行状态与耗时（零正文/秘密） |
 | `Updater` | `Services/Updater.swift` | 更新检查、验签、下载与原子替换 |
 
 此外，用户可在「设置 → 故障日志 → 一键诊断」中本地生成并复制**脱敏环境诊断报告**（汇总版本、系统、权限、安全输入、麦克风、快捷键、当前服务名称、历史待恢复数、录音目录占用与词典统计，自动排除 API Key、正文与录音）。

@@ -33,6 +33,10 @@ enum InstalledAppScanner {
   private nonisolated(unsafe) static var cachedApps: [InstalledAppInfo]?
   private nonisolated(unsafe) static var cachedAt: Date?
 
+  static func cachedSnapshot() -> [InstalledAppInfo] {
+    cacheLock.withLock { cachedApps ?? [] }
+  }
+
   static func scan(forceRefresh: Bool = false) async -> [InstalledAppInfo] {
     if !forceRefresh {
       let cached: [InstalledAppInfo]? = cacheLock.withLock {
