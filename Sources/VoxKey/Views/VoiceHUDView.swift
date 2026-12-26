@@ -903,6 +903,96 @@ private struct AskTurnCardView: View {
   @State private var showContextSnippet = false
   @State private var copyResetTask: Task<Void, Never>?
 
+  private var insertButton: some View {
+    let title: String = insertFeedback?.message ?? "插入"
+    let icon: String = insertFeedback.map { $0.inserted ? "checkmark" : "doc.on.clipboard" } ?? "text.insert"
+    return Button(action: onInsert) {
+      HStack(spacing: 4) {
+        Image(systemName: icon)
+          .font(.system(size: 10.5, weight: .semibold))
+        Text(title)
+          .font(.system(size: 11, weight: .medium))
+      }
+      .foregroundStyle(
+        insertFeedback != nil
+          ? Color(red: 0.36, green: 0.88, blue: 0.56)
+          : Color.white.opacity(insertHover ? 0.96 : 0.78)
+      )
+      .padding(.horizontal, 9)
+      .frame(height: 25)
+      .background(
+        insertFeedback != nil
+          ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+          : Color.white.opacity(insertHover ? 0.16 : 0.08),
+        in: Capsule()
+      )
+      .overlay(
+        Capsule()
+          .strokeBorder(
+            insertFeedback != nil
+              ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+              : Color.white.opacity(0.10),
+            lineWidth: 0.75
+          )
+      )
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .onHover { insertHover = $0 }
+    .help("直接插入到当前光标处（不可写入时自动复制）")
+  }
+
+  private var copyButton: some View {
+    Button {
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(turn.answer, forType: .string)
+      copyResetTask?.cancel()
+      withAnimation(.easeOut(duration: 0.18)) {
+        copied = true
+      }
+      copyResetTask = Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(1500))
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeOut(duration: 0.2)) {
+          copied = false
+        }
+      }
+    } label: {
+      HStack(spacing: 4) {
+        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+          .font(.system(size: 10.5, weight: .semibold))
+        Text(copied ? "已复制" : "复制")
+          .font(.system(size: 11, weight: .medium))
+      }
+      .foregroundStyle(
+        copied
+          ? Color(red: 0.36, green: 0.88, blue: 0.56)
+          : Color.white.opacity(copyHover ? 0.96 : 0.78)
+      )
+      .padding(.horizontal, 9)
+      .frame(height: 25)
+      .background(
+        copied
+          ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
+          : Color.white.opacity(copyHover ? 0.16 : 0.08),
+        in: Capsule()
+      )
+      .overlay(
+        Capsule()
+          .strokeBorder(
+            copied
+              ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
+              : Color.white.opacity(0.10),
+            lineWidth: 0.75
+          )
+      )
+      .contentShape(Capsule())
+    }
+    .buttonStyle(.plain)
+    .onHover { copyHover = $0 }
+    .help("复制此回答")
+  }
+
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       if !turn.question.isEmpty {
@@ -1025,93 +1115,8 @@ private struct AskTurnCardView: View {
             }
             .buttonStyle(.plain)
           } else if !turn.answer.isEmpty {
-            Button(action: onInsert) {
-              HStack(spacing: 4) {
-                Image(
-                  systemName: insertFeedback == nil
-                    ? "text.insert"
-                    : (insertFeedback!.inserted ? "checkmark" : "doc.on.clipboard")
-                )
-                .font(.system(size: 10.5, weight: .semibold))
-                Text(insertFeedback?.message ?? "插入")
-                  .font(.system(size: 11, weight: .medium))
-              }
-              .foregroundStyle(
-                insertFeedback != nil
-                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
-                  : Color.white.opacity(insertHover ? 0.96 : 0.78)
-              )
-              .padding(.horizontal, 9)
-              .frame(height: 25)
-              .background(
-                insertFeedback != nil
-                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
-                  : Color.white.opacity(insertHover ? 0.16 : 0.08),
-                in: Capsule()
-              )
-              .overlay(
-                Capsule()
-                  .strokeBorder(
-                    insertFeedback != nil
-                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
-                      : Color.white.opacity(0.10),
-                    lineWidth: 0.75
-                  )
-              )
-              .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .onHover { insertHover = $0 }
-            .help("直接插入到当前光标处（不可写入时自动复制）")
-
-            Button {
-              NSPasteboard.general.clearContents()
-              NSPasteboard.general.setString(turn.answer, forType: .string)
-              copyResetTask?.cancel()
-              withAnimation(.easeOut(duration: 0.18)) {
-                copied = true
-              }
-              copyResetTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(1500))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeOut(duration: 0.2)) {
-                  copied = false
-                }
-              }
-            } label: {
-              HStack(spacing: 4) {
-                Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                  .font(.system(size: 10.5, weight: .semibold))
-                Text(copied ? "已复制" : "复制")
-                  .font(.system(size: 11, weight: .medium))
-              }
-              .foregroundStyle(
-                copied
-                  ? Color(red: 0.36, green: 0.88, blue: 0.56)
-                  : Color.white.opacity(copyHover ? 0.96 : 0.78)
-              )
-              .padding(.horizontal, 9)
-              .frame(height: 25)
-              .background(
-                copied
-                  ? Color(red: 0.22, green: 0.78, blue: 0.45).opacity(0.18)
-                  : Color.white.opacity(copyHover ? 0.16 : 0.08),
-                in: Capsule()
-              )
-              .overlay(
-                Capsule()
-                  .strokeBorder(
-                    copied
-                      ? Color(red: 0.36, green: 0.88, blue: 0.56).opacity(0.32)
-                      : Color.white.opacity(0.10),
-                    lineWidth: 0.75
-                  )
-              )
-              .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .onHover { copyHover = $0 }
-            .help("复制此回答")
+            insertButton
+            copyButton
           }
         }
 
