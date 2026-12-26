@@ -55,12 +55,14 @@ codesign -dvv /Applications/VoxKey.app 2>&1 | grep -E "Executable|Identifier|Aut
 ```bash
 bash Tests/run_tests.sh
 ```
-包含三项测试：
+当前包含五套自动化测试：
 1. `Tests/UpdaterTests.swift`：编译并运行自更新器回归测试（版本比较、清单验签、安全路径与回滚逻辑）。
-2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（CJK 排版、标点裁剪、防跑偏守卫、语音协议辅助逻辑等）。
-3. `Tests/SkillsCheck.swift`：编译并运行模式迁移、提示词库、变量装盒、应用/URL/触发词路由与防跑偏回归测试。
+2. `swift test --package-path Packages/VoxKeyKit`：运行 `VoxKeyKit` 单元测试（含 `VoxKeyKitTests`、`SpeechRecoveryTests`、`ReleaseNotesFormatterTests`，覆盖 CJK 排版、标点裁剪、防跑偏守卫、热词装盒、长录音分段恢复与杂音尾段复核、更新日志清洗）。
+3. `Tests/SkillsCheck.swift`：编译并运行模式迁移、提示词库、变量装盒、应用/URL/触发词路由、词典排序/作用域、历史恢复判定与概览统计回归测试。
+4. `Tests/VoicePanelTests.swift`：验证悬浮胶囊多屏锚点计算、屏幕边界约束与中线磁吸/脱离逻辑。
+5. `Tests/SystemMuterTests.swift`：验证录音时系统音量压低/静音恢复、重复清理隔离与慢速淡变回归。
 
-推送到 `main` 分支时，`.github/workflows/ci.yml` 会自动执行 Debug 编译、上述完整测试套件以及发布工具自检。
+推送非纯文档变更到 `main` 分支时，`.github/workflows/ci.yml`（忽略 `**.md` 路径）会自动执行 Debug 编译、上述全部五套测试以及发布工具自检。
 
 ### 3.2 发布工具自检与本地隔离打包演练
 ```bash
@@ -75,17 +77,25 @@ SIGN_ID=- bash Tools/package-release.sh --output-dir build
 
 ### 4.1 查看实时/历史系统日志（`OSLog`）
 ```bash
-# 查看过去 1 小时上屏相关日志（定位某应用无法自动上屏首选）
+# 查看过去 1 小时音频采集、队列峰值与 WebSocket 握手/发送耗时（定位识别慢或弱网问题首选）
+/usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "audio-path"' --last 1h --style compact
+
+# 查看过去 1 小时上屏相关日志（定位某应用无法自动上屏或自动发送被拦截首选）
 /usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "text-insertion"' --last 1h --style compact
 
-# 查看语音性能与 ASR 耗时日志
+# 查看语音性能、分段恢复与文本/问答处理耗时日志
 /usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "voice-performance"' --last 1h --style compact
 
 # 查看全部 VoxKey 日志
 /usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey"' --last 30m --style compact
 ```
 
-### 4.2 查看最近听写历史与上屏状态
+### 4.2 应用内一键诊断与错误日志
+- 打开主窗口「**设置 → 故障日志**」：
+  - 点击「**一键诊断**」可在本地生成并复制脱敏环境诊断报告（涵盖版本、系统、权限、安全输入、当前麦克风、快捷键、服务名称、待恢复历史数、录音占用与词典统计，不含任何密钥或正文）。
+  - 点击「**查看错误日志**」可查看并复制 `~/Library/Application Support/VoxKey/failures.log`。
+
+### 4.3 查看最近听写历史与上屏状态
 ```bash
 python3 -c '
 import json, os
@@ -103,5 +113,7 @@ for item in data[:10]:
 1. 在 `project.yml` 更新 `MARKETING_VERSION`（严格 `X.Y.Z`）与 `CURRENT_PROJECT_VERSION`。
 2. 在 `docs/releases/vX.Y.Z.md` 按 [`docs/RELEASE_NOTES_GUIDE.md`](RELEASE_NOTES_GUIDE.md) 撰写面向用户的本版本发布说明（避免工程术语，应用内更新窗口会自动渲染 Markdown 并过滤下载与校验区块）。
 3. 合并改动到 `main` 分支并推送。
-4. 创建并推送对应版本标签（例如 `git tag v0.2.1 && git push origin v0.2.1`）。
-5. GitHub Actions（`.github/workflows/release.yml`）使用 `release` 环境中的签名证书与 Ed25519 清单私钥自动构建 Universal（`arm64 + x86_64`）DMG、生成 `.sha256` 与 `.manifest.json`，校验草稿后公开 Release。
+4. 创建并推送对应版本标签（例如 `git tag v0.2.6 && git push origin v0.2.6`）。
+5. GitHub Actions（`.github/workflows/release.yml`）按两阶段自动发布：
+   - **verify**：执行完整测试、发布工具自检、无密钥干跑以及临时自签名证书的干净 Mac 验签与 Updater 干跑；
+   - **publish**（受保护 `release` 环境）：使用受保护的代码签名证书与 Ed25519 清单私钥自动构建 Universal（`arm64 + x86_64`）DMG、生成 `.sha256` 与 `.manifest.json`，先创建 Draft Release 逐一核验三项附件与签名，通过后正式公开为 Latest Release 并再次复核远端标签提交与全部产物。

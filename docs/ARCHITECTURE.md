@@ -11,19 +11,19 @@ flowchart TD
   App["Sources/VoxKey (macOS App · SwiftUI + AppKit)"]
   Kit["Packages/VoxKeyKit (Local Swift Package)"]
 
-  App --> UI["Views (菜单栏 / 设置窗 / 胶囊 HUD / 问答浮窗)"]
-  App --> Core["Services (Voice / HotKeys / Capture / ContextCapture / TextAction / QuickAsk / Updater)"]
-  App --> Data["Models (Modes / PromptLibrary / AIServiceSettings / DictionaryStore / HistoryStore)"]
+  App --> UI["Views (菜单栏 / 设置窗 / 胶囊 HUD / 问答浮窗 / 独立更新窗)"]
+  App --> Core["Services (Voice / VoicePanel / HotKeys / Capture / ContextCapture / TextAction / TextInsertion / QuickAsk / Updater)"]
+  App --> Data["Models (Modes / PromptLibrary / AIServiceSettings / DictionaryStore / HistoryStore / OverviewStats / SettingsSection)"]
 
   Core --> Kit
-  Kit --> Speech["Speech (DoubaoSpeechProvider / SpeechAudio / SpeechProvider)"]
-  Kit --> Text["Text (CJKSpacing / DictationGuard / TokenEstimate)"]
+  Kit --> Speech["Speech (DoubaoSpeechProvider / SpeechRecovery / SpeechDiagnostics / SpeechAudio / SpeechProvider)"]
+  Kit --> Text["Text (CJKSpacing / DictationGuard / DictationPolishAdvisor / TokenEstimate / ReleaseNotesFormatter)"]
 ```
 
-- **`Packages/VoxKeyKit`**：无 AppKit UI 依赖的核心算法与语音协议实现，可通过 `swift test` 独立测试。
-- **`Sources/VoxKey/Models`**：持久化数据模型与存储管理器（`AIServiceStore`、`ModeStoreModel`、`PromptLibraryModel`、`DictionaryStore`、`HistoryStore`）。
-- **`Sources/VoxKey/Services`**：系统集成与业务编排单例（均以 `@MainActor` 或显式并发原语管理状态）。
-- **`Sources/VoxKey/Views`**：SwiftUI 设置页与 AppKit `NSPanel` 悬浮窗（录音胶囊、快速问答灵动岛、错误/兜底提示）。
+- **`Packages/VoxKeyKit`**：无 AppKit UI 依赖的核心算法、分段恢复、音频路径诊断、更新日志清洗与语音协议实现，可通过 `swift test` 独立测试。
+- **`Sources/VoxKey/Models`**：持久化数据模型与存储管理器（`AIServiceStore`、`ModeStoreModel`、`PromptLibraryModel`、`DictionaryStore`、`HistoryStore`、`OverviewStats`、`SettingsSection` 含主题与 Dock 图标控制）。
+- **`Sources/VoxKey/Services`**：系统集成与业务编排单例（均以 `@MainActor` 或显式并发原语管理状态），通过 `SpeechBridge.swift` 桥接主工程模型与 `VoxKeyKit`。
+- **`Sources/VoxKey/Views`**：SwiftUI 设置页、独立「软件更新」窗口（`UpdateWindowView`）与 AppKit `VoicePanel`（`NSPanel`）悬浮窗（录音胶囊、快速问答灵动岛、错误/兜底提示）。
 
 ---
 
@@ -34,52 +34,74 @@ flowchart TD
 ```mermaid
 flowchart LR
   HK["HotKeys 触发"] --> Cap["Capture 录音 + SystemMuter 压低/静音"]
-  HK --> Ctx["ContextCapture 并行采集窗口/选区/剪贴板"]
-  Cap --> ASR["DoubaoSpeechProvider 流式识别"]
+  HK --> Ctx["ContextCapture 并行采集窗口/选区/URL"]
+  Cap --> Tail["自适应尾音收尾 (0 / 80 / 220 ms)"]
+  Tail --> ASR["DoubaoSpeechProvider 流式识别\n(滚动切段 + 仅补传失败段)"]
   Ctx --> ASR
-  ASR --> Mode["ModeStoreModel 路由模式\n(强制模式 / 应用 / URL / 触发词 / 默认)"]
+  ASR --> Mode["ModeStoreModel 路由模式\n(强制模式 / URL / 应用 / 触发词 / 默认)"]
   Mode --> Guard{"短句阈值 / 直出模式?"}
-  Guard -- 是 --> Post["词典替换 + CJKSpacing + 句末标点裁剪"]
-  Guard -- 否 --> LLM["TextAction 文本润色或翻译"]
+  Guard -- 是 --> Post["场景词典替换 + CJKSpacing + 句末标点裁剪"]
+  Guard -- 否 --> LLM["TextAction 文本润色或翻译\n(>8s 可立即使用原文)"]
   LLM --> Post
   Post --> Dest["Destination.insert 双通道上屏"]
-  Dest --> AutoSend["可选自动发送 (Enter / ⌘Enter)"]
-  Dest --> Learn["DictionaryAutoLearn 观察纠错"]
-  Dest --> Hist["HistoryStore 分阶段落盘"]
+  Dest --> AutoSend["可选自动发送 (90ms 后复核切窗与安全状态)"]
+  Dest --> Learn["DictionaryAutoLearn 观察纠错 + 频次统计"]
+  Dest --> Hist["HistoryStore 分阶段落盘 (300ms 防抖)"]
 ```
 
 关键设计点：
-1. **流式 ASR 与滚动切段**（`DoubaoSpeechProvider.swift`）：
-   - 按下热键即预建 WebSocket 连接并注入热词与窗口上下文（`dialog_ctx`）。
-   - 实时区分「已定稿（definite utterances）」与「识别中」字幕。
+1. **启动并行化与自适应尾音**（`Voice.swift`、`Capture.swift`）：
+   - 按下热键即并行预连接豆包 WebSocket、采集窗口上下文/选区文本与前台浏览器 URL；若 URL 规则命中了新模式，立即按新模式与上下文重算热词表。
+   - 松键停录时 HUD 立刻进入处理态，后台根据最近一次有效发声距今的静音时长自适应补录尾音（静音 ≥300 ms 立即 0 ms 收尾，≥120 ms 补录 80 ms，否则补录 220 ms），兼顾低延迟与尾字保护。
+2. **流式 ASR、滚动切段与分段恢复**（`DoubaoSpeechProvider.swift`、`SpeechRecovery.swift`）：
+   - 预建连接并注入热词与窗口上下文（`dialog_ctx`），支持服务端热词表（`boosting_table_id`）与纠错表（`correct_table_id`）。
+   - 实时区分「已定稿（definite utterances）」与「识别中」字幕；预览区按模式复用已定稿格式化缓存，减少重复词典与排版计算。
    - 单次最长 300 秒。约 35 秒后优先在已定稿句尾或静音处切段，52 秒强制切段。
-   - 速度优先的实时听写从分段封口开始计时，覆盖尾包发送。按分段长度（≤10、≤20、≤35、>35 秒）设 4、5、6、8 秒无进展期限。发送音频成功或字幕内容、定稿状态有变化时续期，封口后总上限 15 秒。准确率优先保留尾包发送后 15 秒，批量识别保留 25 秒。
-   - 自动恢复只有一轮。单段失败时使用本地音频，多段时按实际上传流保留音频（包括保活包），按顺序只补失败段。单个补传段超过 20 秒时仍可按静音拆成不同子段并行识别。所有必要段成功才合并，不使用临时字幕作为最终结果。手动重转仍处理整条录音。
+   - 速度优先的实时听写由 `SpeechFinishWatch` 从分段封口开始计时，覆盖尾包发送：按分段长度（≤10、≤20、≤35、>35 秒）设 4、5、6、8 秒无进展期限，发送音频成功或字幕/定稿状态变化时续期，封口后总上限 15 秒；准确率优先保留尾包发送后 15 秒，批量识别保留 25 秒。
+   - 实时流提前失败时立即关闭转发管道避免双倍 PCM 内存占用，继续录完本地音频后进入单轮自动恢复：单段失败重传本地音频；多段失败仅按序补传失败段（`SpeechSegmentRecovery`），不丢弃已成功片段且不使用临时字幕充当最终结果。
+   - 切段边界保护：跨段拼接（`joinSegments`）在相邻 ASCII 字母/数字间自动补空格避免英文/数字粘连；末尾不足 100 ms（< 3,200 B）的残段直接跳过；静音切段（≤2 秒）或 52 秒硬切段（≤1.5 秒）后若末段两次返回空终帧且仅含短促碰撞杂音（`hasOnlyBriefImpulses`），容忍为空尾段以免拖垮整段长录音。
+   - 批量识别与手动重转超过 20 秒时按静音切分，并发度上限为 **3**（`maxConcurrentSegments = 3`）。
    - 国内服务（豆包、火山方舟、DeepSeek）配置直连 `URLSession`，绕过本地 HTTP 代理降低延迟。
-2. **模式路由优先级**（`Models/Modes.swift`）：
-   - 专属快捷键强制指定的模式 > 前台浏览器 URL 匹配 > 前台应用 Bundle ID 匹配 > 转写文本开头的语音触发词匹配 > 全局「默认模式」。
-   - 支持「短句跳过润色」（默认少于 5 字且不计标点空白时直出原文）。
-3. **双通道自动上屏**（`Services/TextInsertion.swift` 中的 `Destination` 与 `PasteReadWatcher`）：
+3. **动态热词、场景词典与自动学词**（`Models/DictionaryStore.swift`、`Services/DictionaryAutoLearn.swift`、`TokenEstimate.swift`）：
+   - 词典词条支持**手动置顶**（`pinned`）、**模式作用域**（`modeIDs`，为空则全局生效）和本地命中频次统计（`useCount` / `lastUsedAt`）。
+   - 热词按「模式过滤 → 置顶词 → 窗口上下文命中 → 30 天半衰期近期活跃度（含 7 天新词冷启动保护）」排布，再经 `TokenEstimate.fitHotwords`（100 tokens 预算，遇到超预算长词跳过并继续装入后续短词）送入 ASR。
+   - 确定性替换规则与词条别名按模式编译缓存（`compiledReplacementsCache`），修改词典或删除模式时自动失效并清理失效的模式引用。
+   - 自动学词监听上屏后的手动修改，保留最近 20 条学习记录（`recentAutoLearned`），支持一键撤销与加入禁止学习列表（`autoLearnBlocklist`）。
+4. **模式路由、智能跳过润色与防篡改守卫**（`Models/Modes.swift`、`DictationPolishAdvisor.swift`、`DictationGuard.swift`、`Voice.swift`）：
+   - 路由优先级：专属快捷键/手动锁定强制指定的模式 > 转写文本开头的语音触发词匹配 > 前台浏览器 URL 匹配 > 前台应用 Bundle ID 匹配 > 全局「默认模式」。
+   - **本地智能跳过润色**（`DictationPolishAdvisor`）：除「少于 N 字短句跳过」外，每个模式可独立开启「智能跳过润色」（默认模式与微信聊天默认开启，邮件/汇报/编程等结构化模式默认关闭），对 32 字以内且无口头禅、无改口、无口吃重复、无排版/列举指令与断句需求的干净语句直接跳过大模型润色（涉及选区/剪贴板转换的模式绝不跳过）。
+   - **润色防篡改守卫**（`DictationGuard`）：在原有防越界回答与防过度扩写基础上，自动核对润色前后的数字、金额、百分比、版本号/IP、网址、邮箱、否定极性与当前模式词典专名（兼容合法中文数字 ITN、千分位、有序列表编号与口述改口），异常篡改时自动回退转写原文并记录脱敏日志；每个模式支持独立开关「防篡改保护」（默认开启）。
+   - 常规听写润色超过 **8 秒**仍未返回时，胶囊展示「**立即使用原文**」操作，点击后立即取消润色并按当前模式词典与排版直出上屏。
+5. **双通道自动上屏与自动发送**（`Services/TextInsertion.swift`）：
    - **安全门禁**：若前台应用 `pid` 变化、焦点为 `kAXSecureTextFieldSubrole` 或 `IsSecureEventInputEnabled()` 为真，一律拒绝上屏。
    - **通道 A（AX 优先）**：若获取到焦点 `AXUIElement` 且非 `com.openai.codex` / Electron，优先写入 `kAXSelectedTextAttribute` 并校验 `kAXValueAttribute` 是否变化。
    - **通道 B（增强型剪贴板粘贴）**：当拿不到 `AXUIElement`（如微信 4.x Qt 自绘输入框）、或为 Codex/Electron、或 AX 写入无变化时，进入 `pasteFallback`：
-     1. 备份当前 `NSPasteboard.general`；
-     2. 通过 `PasteReadWatcher`（`NSPasteboardItemDataProvider` 延迟提供文本）写入剪贴板，并标记 `TransientType` / `AutoGeneratedType` / `ConcealedType` + `.currentHostOnly`；
-     3. 等待 45 ms 后投递完整 4 步按键（`cmdDown → vDown → vUp → cmdUp`，10 ms 间隔，`.cghidEventTap`）；
-     4. 等待目标应用读取剪贴板回执（超时 600 ms，读到即立即返回）：
-        - **已读取 / 粘贴前已被剪贴板工具读取** → 返回 `.inserted`，1.2 s 后若 `changeCount` 未变则恢复原剪贴板；
-        - **超时未读取**（如光标未点进输入框）→ 立即恢复原剪贴板并返回 `.unavailable`，由外层 `InsertionFallbackCopy` 正式写入剪贴板并弹出 HUD 提示「已复制，可直接 ⌘V」。
+     1. 备份当前 `NSPasteboard.general`（设置 **5 MB** 体积上限，避免大图/PDF 阻塞主线程）；
+     2. 通过 `PasteReadWatcher`（`NSPasteboardItemDataProvider` 延迟提供文本）写入剪贴板，并标记 `TransientType` / `AutoGeneratedType` / `ConcealedType` / `source` + `.currentHostOnly`；
+     3. 等待 **15 ms** 后投递完整 4 步按键（`cmdDown → vDown → vUp → cmdUp`，10 ms 间隔，`.cghidEventTap`）；
+     4. 等待目标应用读取剪贴板回执（超时 600 ms，读到即返回）：
+        - **命令后已读取** → 返回 `.inserted`，后台 1.2 s 后若 `changeCount` 未变则恢复原剪贴板；
+        - **命令前已被读取**（常见于剪贴板管理器）→ 若目标支持 AX 正文观测且 60 ms 后确认内容未变，返回 `.unconfirmed`；对微信/Electron 等不暴露 AX 正文的应用直接视为 `.inserted` 避免误弹窗；
+        - **超时未读取** → 立即恢复原剪贴板并返回 `.unavailable`，由外层 `InsertionFallbackCopy` 正式写入剪贴板并提示「已复制，可直接 ⌘V」。
+   - **自动发送防护**（`sendAutoKey`）：等待 90 ms 后复核任务未取消、前台 `pid` 未变、未进入安全输入/密码框，且焦点窗口标题（`focusedWindowTitle`）与上屏时一致，方才投递 `Enter` / `⌘Enter`。
 
-### 2.2 快速问答链路（Quick Ask）
+### 2.2 流式快速问答链路（`Services/QuickAskService.swift`）
 
-- 触发后复用同一套录音与豆包 ASR 链路获取问题文本。
-- 由 `Services/QuickAskService.swift` 路由至所选问答服务（支持 **ChatGPT 订阅 OAuth**，见 `ChatGPTAuthService.swift`，含思考强度与 Fast 模式；或通用 API 模型）。
-- 结果在 `Voice.swift` 管理的无边框灵动岛浮窗中通过 `Views/MarkdownContentView.swift` 渲染（支持 GFM 表格与任务列表），支持双击 `Esc` 关闭和一键复制，不执行自动上屏。
+- 触发后复用同一套录音与豆包 ASR 链路获取问题文本，并自动注入用户本地日期时间与时区上下文。
+- 由 `QuickAskService` 路由至所选问答服务（支持 **ChatGPT 订阅 OAuth**，见 `ChatGPTAuthService.swift`，含思考强度、联网搜索与 Fast 模式；或通用 OpenAI 兼容 API 模型）。
+- 支持全链路**实时流式输出**（`onDelta` 回调 + 50 ms UI 节流）：收到首字即展开灵动岛浮窗并通过 `Views/MarkdownContentView.swift` 增量渲染 Markdown（支持 GFM 表格与任务列表），支持随时点击「停止」保留已生成内容、双击 `Esc` 关闭和一键复制，不执行自动上屏。
 
-### 2.3 自动更新器（`Services/Updater.swift` & `AppUpdater.swift`）
+### 2.3 悬浮胶囊位置管理（`Services/VoicePanel.swift`）
 
-- 检查 GitHub Releases 最新正式版，下载并验证 **Ed25519 清单签名**、DMG SHA-256、App Bundle ID、版本号与架构。
-- 启动自身带 `--update-helper` 参数进入 CLI 替换助手，执行原子替换并在新版启动确认失败时回滚旧版。
+- 录音胶囊与灵动岛由自定义 `VoicePanel`（无边框非激活 `NSPanel`）承载，支持全屏辅助与跨桌面显示；隐藏时自动暂停动画降低待机 CPU。
+- 以可见胶囊底边中心为锚点，按显示器硬件 UUID（`CGDisplayCreateUUIDFromDisplayID`）独立记录相对位置，屏幕分辨率或外接显示器变化时自动重新定位。
+- 拖动靠近屏幕水平中线（≤18 pt）时自动磁吸居中、显示对齐线并触发触控板 `.alignment` 触感反馈，继续横向拖动超过 36 pt 即可脱离；在「设置 → 通用 → 胶囊位置」可一键重置所有显示器位置。
+
+### 2.4 自动更新器（`Services/Updater.swift`、`AppUpdater.swift`、`UpdateWindowView.swift`）
+
+- 支持按用户配置频率（每天 / 每 3 天 / 每周 / 仅手动）自动后台检查 GitHub Releases 最新正式版，并在侧边栏展示经 `ReleaseNotesFormatter` 清洗的轻提醒卡片；点击打开独立「软件更新」窗口查看完整更新内容与下载进度。
+- 下载并严格校验 **Ed25519 清单签名**、DMG SHA-256、App Bundle ID、版本号与本机架构切片代码摘要。
+- 启动自身带 `--update-helper` 参数进入 CLI 替换助手，执行原子替换并在新版启动确认失败时自动回滚旧版。
 
 ---
 
@@ -90,27 +112,32 @@ flowchart LR
 | 路径 | 管理者 | 内容说明 |
 |---|---|---|
 | `ai-services.json` | `AIServiceStore` (`Models/AIServiceSettings.swift`) | 语音服务、文本模型服务、快速问答服务配置及 API Key（权限限制当前用户；首次启动自动从旧 Keychain 迁移并清理） |
-| `history.json` | `HistoryStore` (`Models/HistoryStore.swift`) | 历史记录（最多 5,000 条；包含原文、最终输出、耗时、目标 App、上屏方式、失败信息） |
-| `Recordings/*.wav` | `HistoryStore` / `RecordingFile` | 录音原始 WAV（默认保留 7 天，可在设置中改 1/7/30 天/永久或关闭；失败/未确认记录优先保留） |
+| `history.json` | `HistoryStore` (`Models/HistoryStore.swift`) | 历史记录（异步加载、300 ms 防抖原子写入、最多 5,000 条；包含原文、最终输出、耗时、目标 App、上屏方式、失败信息） |
+| `Recordings/*.wav` | `HistoryStore` / `RecordingFile` | 录音原始 WAV（默认保留 7 天，可在设置中改 1/7/30 天/永久或关闭；未完成/失败/未确认记录优先保留） |
+| `failures.log` | `FailureLog` (`Services/FailureLog.swift`) | 本地错误日志，供「设置 → 故障日志」查看与复制 |
 
 ### 3.2 主要 `UserDefaults` 存储
 
-- **模式与提示词**：`ModeStoreModel`、`PromptLibraryModel`（兼容旧版 `prompts` 字典无损迁移）。
+- **模式与提示词**：`ModeStoreModel`、`PromptLibraryModel`（带内存缓存，兼容旧版 `prompts` 字典无损迁移）。
 - **快捷键**：`shortcut.<action>`、触发模式与次级快捷键配置（`HotKeys.swift`）。
-- **词典与自动学词**：`words`、替换规则、自动学词开关与候选队列（`DictionaryStore.swift`、`DictionaryAutoLearn.swift`）。
-- **偏好开关**：麦克风 UID/名称（`Capture.swift`）、系统音频压低/静音模式（`SystemMuter.swift`）、窗口上下文开关（`ContextCapture.swift`）、CJK 空格与短句阈值、失败自动复制开关（`dictation.autoCopyOnInsertionFailure`）、豆包准确率优先开关。
+- **词典与自动学词**：`dictionary.entries.v1`、`dictionary.replacementRules.v1`、`dictionary.autoLearn.*`（开关、阈值、近 20 条记录、禁止学习列表）及同步维护的兼容热词数组 `words`。
+- **界面与窗口**：`app.appearance`（亮暗主题）、`app.showDockIcon`（Dock 图标显示开关）、`voicePanelPositions`（各显示器胶囊位置）。
+- **更新与偏好开关**：`updater.checkFrequency`（自动检查频率）、麦克风 UID/名称（`Capture.swift`）、提示音与音量（`SoundFeedback.swift`）、系统音频压低/静音模式（`SystemMuter.swift`）、窗口上下文开关（`ContextCapture.swift`）、失败自动复制开关（`dictation.autoCopyOnInsertionFailure`）、豆包准确率优先开关、录音保存与保留天数。
 
 ---
 
-## 4. 日志观测（`OSLog`）
+## 4. 日志观测（`OSLog`）与一键诊断
 
-所有日志统一使用 `subsystem: "com.geekmai.VoxKey"`，按模块分为以下 `category`：
+所有结构化日志统一使用 `subsystem: "com.geekmai.VoxKey"`，按模块分为以下 `category`：
 
 | Category | 对应文件 | 用途 |
 |---|---|---|
-| `text-insertion` | `Services/TextInsertion.swift` | 上屏路径选择、AX 结果、`PasteReadWatcher` 回执、自动发送回车 |
-| `voice-performance` | `Services/Voice.swift`, `Capture.swift`, `DoubaoSpeechProvider.swift` | 录音启动、ASR 耗时、文本处理耗时、整体端到端延迟 |
-| `context-capture` | `Services/ContextCapture.swift` | 窗口上下文与热词预算裁剪 |
-| `system-muter` | `Services/SystemMuter.swift` | 系统音量压低、静音与恢复、蓝牙兜底 |
+| `audio-path` | `Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechDiagnostics.swift` | 毫秒级采集首帧、PCM 队列峰值、WebSocket 握手/发送/首字/终帧耗时与包计数（零正文/密钥） |
+| `voice-performance` | `Services/Voice.swift`, `Capture.swift`, `DoubaoSpeechProvider.swift` | 启动耗时、ASR 等待耗时、分段失败与恢复、文本处理/问答耗时、整体端到端延迟 |
+| `text-insertion` | `Services/TextInsertion.swift` | 上屏路径选择、AX 核验、`PasteReadWatcher` 回执、自动发送切窗/安全校验 |
+| `context-capture` | `Services/ContextCapture.swift` | 窗口上下文、浏览器 URL 与热词预算裁剪 |
+| `system-muter` | `Services/SystemMuter.swift` | 系统音量压低、静音恢复、会话隔离与蓝牙兜底 |
 | `dictionary-auto-learn` | `Services/DictionaryAutoLearn.swift` | 上屏后编辑观测与词条自动学习 |
 | `Updater` | `Services/Updater.swift` | 更新检查、验签、下载与原子替换 |
+
+此外，用户可在「设置 → 故障日志 → 一键诊断」中本地生成并复制**脱敏环境诊断报告**（汇总版本、系统、权限、安全输入、麦克风、快捷键、当前服务名称、历史待恢复数、录音目录占用与词典统计，自动排除 API Key、正文与录音）。
