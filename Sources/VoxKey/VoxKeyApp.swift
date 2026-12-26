@@ -155,6 +155,23 @@ struct VoxKeyApp: App {
       openWindow(id: "main")
       NSApp.activate()
     }
+    .commands {
+      CommandGroup(replacing: .appInfo) {
+        Button("关于 VoxKey", systemImage: "info.circle") {
+          openWindow(id: "about")
+        }
+      }
+    }
+
+    Window("关于 VoxKey", id: "about") {
+      AboutWindowView()
+        .preferredColorScheme(appearance.colorScheme)
+    }
+    .windowStyle(.hiddenTitleBar)
+    .windowResizability(.contentSize)
+    .defaultLaunchBehavior(.suppressed)
+    .restorationBehavior(.disabled)
+
     Window("软件更新", id: "updates") {
       SoftwareUpdateWindowView()
         .preferredColorScheme(appearance.colorScheme)
@@ -302,6 +319,11 @@ struct VoxKeyApp: App {
         NSApp.activate()
       }
       .keyboardShortcut(",", modifiers: .command)
+
+      Button("关于 VoxKey") {
+        openWindow(id: "about")
+        NSApp.activate()
+      }
 
       if let release = AppUpdater.shared.availableRelease {
         Button("发现新版本 v\(release.version.raw)…") {

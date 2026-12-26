@@ -1,5 +1,6 @@
 name: VoxKey
 options:
+  developmentLanguage: zh-Hans
   bundleIdPrefix: com.geekmai
   deploymentTarget:
     macOS: "26.0"
