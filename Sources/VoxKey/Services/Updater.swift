@@ -2000,7 +2000,7 @@ enum Updater {
         let assetURL = asset.flatMap { URL(string: $0.browserDownloadURL) }.flatMap { isAllowedDownloadURL($0) ? $0 : nil }
         let manifest = selectManifestAsset(from: dto.assets, matchingAssetName: asset?.name, version: remoteVersion)
         let manifestURL = manifest.flatMap { URL(string: $0.browserDownloadURL) }.flatMap { isAllowedDownloadURL($0) ? $0 : nil }
-        let sha = asset.flatMap { extractSHA256(digest: $0.digest, body: dto.body ?? "") }
+        let sha = asset.flatMap { extractSHA256(digest: $0.digest, body: dto.body ?? "", assetName: $0.name) }
         let publishedAt = dto.publishedAt.flatMap { ISO8601DateFormatter().date(from: $0) }
         let release = UpdateRelease(
             version: remoteVersion,
@@ -2333,7 +2333,7 @@ enum Updater {
         })
     }
 
-    static func extractSHA256(digest: String?, body: String) -> String? {
+    static func extractSHA256(digest: String?, body: String, assetName: String) -> String? {
         if let digest {
             let lower = digest.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if lower.hasPrefix("sha256:") {
@@ -2343,7 +2343,17 @@ enum Updater {
                 return lower
             }
         }
-        let lowerBody = body.lowercased()
+        // 分架构发布时只允许回退到同名镜像所在行，避免误读另一个安装包的摘要。
+        let lines = body.split(whereSeparator: \.isNewline).filter {
+            $0.contains(".dmg`") && $0.contains("SHA-256")
+        }
+        let lowerBody: String
+        if lines.isEmpty {
+            lowerBody = body.lowercased() // 兼容旧版单包说明
+        } else {
+            guard let line = lines.first(where: { $0.contains("`\(assetName)`") }) else { return nil }
+            lowerBody = line.lowercased()
+        }
         guard let marker = lowerBody.range(of: "sha-256") ?? lowerBody.range(of: "sha256") else { return nil }
         let tail = lowerBody[marker.upperBound...]
         var hex = ""

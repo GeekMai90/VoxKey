@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-[INPUT]: GitHub Release JSON 文件路径、预期标签/草稿状态/提交与全部预期附件（文件名、字节数、SHA-256）
-[OUTPUT]: 严格核验 Release 元数据与全部附件上传状态、大小及 SHA-256（缺失 digest 时回读远端附件计算，绝不跳过），并内置 --self-test 模拟草稿测试
+[INPUT]: GitHub Release JSON 文件路径、预期标签/草稿状态/提交与分架构打包目录或显式附件列表
+[OUTPUT]: 严格核验 Release 元数据与全部附件上传状态、大小及 SHA-256（分架构 DMG 要求 API digest，其他附件缺失时回读），并内置 --self-test 模拟草稿测试
 [POS]: 供 .github/workflows/release.yml 的 verify 与 publish 作业共用，彻底避免 stdin 与 heredoc 冲突
 [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
 """
@@ -140,21 +140,50 @@ def parse_asset_spec(spec: str) -> Tuple[str, int, str]:
     raise ValueError(f"Invalid --asset format (expected name::path or name::size::sha256): {spec}")
 
 
+def split_asset_specs(root: Path, tag: str, release: dict) -> List[Tuple[str, int, str]]:
+    version = tag.removeprefix("v")
+    specs = []
+    for arch in ("arm64", "x86_64"):
+        stem = f"VoxKey-{version}-{arch}"
+        dmg = root / f"{stem}.dmg"
+        sha = root / f"{stem}.dmg.sha256"
+        manifest = root / f"{stem}.manifest.json"
+        digest = sha256_file(dmg)
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if (data.get("assetName") != dmg.name or data.get("version") != version
+                or data.get("architectures") != [arch] or data.get("sha256") != digest
+                or not data.get("appCDHash")):
+            raise AssertionError(f"Wrong manifest for {dmg.name}")
+        if sha.read_text(encoding="utf-8").split() != [digest, dmg.name]:
+            raise AssertionError(f"Wrong checksum file for {dmg.name}")
+        for path in (dmg, sha, manifest):
+            specs.append((path.name, path.stat().st_size, sha256_file(path)))
+
+    # 旧版优先选择 universal 并只读取正文首个摘要，不能混入旧包或依赖回读替代 DMG digest。
+    assets = release.get("assets", [])
+    if {item["name"] for item in assets} != {spec[0] for spec in specs}:
+        raise AssertionError("Expected exactly two DMGs and their matching checksums and manifests")
+    for item in assets:
+        if item["name"].endswith(".dmg") and not str(item.get("digest") or "").strip():
+            raise AssertionError(f"Missing DMG digest for legacy updaters: {item['name']}")
+    return specs
+
+
 def run_self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="fk-verify-assets-test-") as td:
         root = Path(td)
-        f_dmg = root / "VoxKey-0.8.0-universal.dmg"
-        f_man = root / "VoxKey-0.8.0-universal.manifest.json"
-        f_sha = root / "VoxKey-0.8.0-universal.dmg.sha256"
-        f_dmg.write_bytes(b"fake-dmg-bytes-0.8.0")
-        f_man.write_bytes(b'{"version":"0.8.0"}')
-        f_sha.write_bytes(b"0000  VoxKey-0.8.0-universal.dmg\n")
-
-        specs = [
-            parse_asset_spec(f"{f_dmg.name}::{f_dmg}"),
-            parse_asset_spec(f"{f_man.name}::{f_man}"),
-            parse_asset_spec(f"{f_sha.name}::{f_sha}"),
-        ]
+        specs = []
+        for arch in ("arm64", "x86_64"):
+            stem = f"VoxKey-0.8.0-{arch}"
+            dmg = root / f"{stem}.dmg"
+            dmg.write_bytes(arch.encode())
+            digest = sha256_file(dmg)
+            sha = root / f"{stem}.dmg.sha256"
+            sha.write_text(f"{digest}  {dmg.name}\n")
+            manifest = root / f"{stem}.manifest.json"
+            manifest.write_text(json.dumps(dict(version="0.8.0", assetName=dmg.name, appCDHash="a"*40,
+                                                architectures=[arch], sha256=digest)))
+            specs.extend(parse_asset_spec(f"{p.name}::{p}") for p in (dmg, sha, manifest))
 
         def make_release(assets: list, draft: bool = True) -> dict:
             return {
@@ -177,10 +206,11 @@ def run_self_test() -> int:
             for idx, (name, size, sha) in enumerate(specs)
         ]
 
-        # 1) 三附件完整且摘要一致 -> 必须通过（含从文件读取 JSON，验证无 stdin 冲突）
+        # 1) 六附件完整且摘要一致 -> 必须通过（含从文件读取 JSON，验证无 stdin 冲突）
         json_file = root / "draft-ok.json"
         json_file.write_text(json.dumps(make_release(full_assets)), encoding="utf-8")
         loaded = json.loads(json_file.read_text(encoding="utf-8"))
+        assert split_asset_specs(root, "v0.8.0", loaded) == specs
         verified = verify_release_data(
             loaded,
             expect_tag="v0.8.0",
@@ -189,7 +219,7 @@ def run_self_test() -> int:
             expect_target_commitish="deadbeef" * 5,
             expect_release_id=123456,
         )
-        assert len(verified) == 3, f"Expected 3 verified assets, got {verified}"
+        assert len(verified) == 6, f"Expected 6 verified assets, got {verified}"
 
         # 2) 缺失一个附件 -> 必须失败
         missing_failed = False
@@ -244,7 +274,7 @@ def run_self_test() -> int:
             expected_assets=specs,
             fetch_asset_sha256=lambda aid, _n: sha_map[aid],
         )
-        assert len(verified_fb) == 3
+        assert len(verified_fb) == 6
 
         fb_mismatch_failed = False
         try:
@@ -272,7 +302,20 @@ def run_self_test() -> int:
             draft_state_failed = "draft state mismatch" in str(e)
         assert draft_state_failed, "Draft mismatch must fail"
 
-    print("verify-release-assets.py self-test: 6/6 scenarios passed (complete, missing, digest-mismatch, no-digest-blocked, readback-ok/fail, draft-state)")
+        def reject_split(assets: list) -> None:
+            try:
+                split_asset_specs(root, "v0.8.0", make_release(assets))
+            except AssertionError:
+                return
+            raise AssertionError("Invalid split release accepted")
+
+        reject_split(full_assets[:3])
+        reject_split(full_assets + [{"name": "unexpected.dmg"}])
+        reject_split([dict(a, digest=None) if a["name"].endswith("x86_64.dmg") else a for a in full_assets])
+        (root / "VoxKey-0.8.0-x86_64.manifest.json").write_bytes((root / "VoxKey-0.8.0-arm64.manifest.json").read_bytes())
+        reject_split(full_assets)
+
+    print("verify-release-assets.py self-test passed (six assets, digest, read-back, draft state, split pairing)")
     return 0
 
 
@@ -285,18 +328,20 @@ def main() -> int:
     parser.add_argument("--expect-target-commitish", help="Expected target_commitish")
     parser.add_argument("--expect-release-id", type=int, help="Expected numeric release ID")
     parser.add_argument("--repo", help="GitHub owner/repo for read-back SHA-256 fallback if API digest is missing")
+    parser.add_argument("--split-dir", type=Path, help="Verify both native DMGs and their four sidecars")
     parser.add_argument("--asset", action="append", default=[], help="Expected asset spec: name::local_path or name::size::sha256")
     args = parser.parse_args()
 
     if args.self_test:
         return run_self_test()
 
-    if not args.release_json or not args.expect_tag or not args.expect_draft or not args.asset:
-        parser.error("--release-json, --expect-tag, --expect-draft, and at least one --asset are required")
+    if not args.release_json or not args.expect_tag or not args.expect_draft or bool(args.asset) == bool(args.split_dir):
+        parser.error("--release-json, --expect-tag, --expect-draft, and either --split-dir or --asset are required")
 
     release_path = Path(args.release_json)
     release = json.loads(release_path.read_text(encoding="utf-8"))
-    expected_assets = [parse_asset_spec(s) for s in args.asset]
+    expected_assets = (split_asset_specs(args.split_dir, args.expect_tag, release)
+                       if args.split_dir else [parse_asset_spec(s) for s in args.asset])
     fetcher = (lambda aid, _name: download_asset_sha256_via_gh(args.repo, aid)) if args.repo else None
 
     verified = verify_release_data(

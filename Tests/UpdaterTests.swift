@@ -1,6 +1,6 @@
 /**
  * [INPUT]: Sources/VoxKey/Services/Updater.swift 与临时目录内构建的模拟二进制、DMG 与 URLProtocol 响应
- * [OUTPUT]: 覆盖 8 项安全、回滚、helper 边界、Mach-O 部署目标与生产路径回归场景的自动化断言结果
+ * [OUTPUT]: 覆盖 8 项安全、回滚、helper 边界、分架构安装包、独立摘要、Mach-O 部署目标与生产路径回归场景的自动化断言结果
  * [POS]: 定时器测试以注入时钟与真实回调核对重调度；在隔离临时目录与独立 UserDefaults suite 中运行，不触碰已安装应用与用户目录
  * [PROTOCOL]: 变更时更新此头部，然后检查 AGENTS.md
  */
@@ -389,6 +389,24 @@ struct UpdaterTestRunner {
         func asset(_ name: String) -> [Updater.GitHubReleaseDTO.Asset] {
             [Updater.GitHubReleaseDTO.Asset(name: name, size: 100, digest: nil, browserDownloadURL: baseURL + name)]
         }
+
+        let hashes = ["arm64": String(repeating: "a", count: 64), "x86_64": String(repeating: "b", count: 64)]
+        let splitAssets = HostArchitecture.allCases.flatMap { arch in
+            ["dmg", "manifest.json", "dmg.sha256"].flatMap { asset("VoxKey-0.8.0-\(arch.rawValue).\($0)") }
+        }
+        let notes = hashes.map { "- `VoxKey-0.8.0-\($0.key).dmg` SHA-256 `\($0.value)`" }.joined(separator: "\n")
+        for arch in HostArchitecture.allCases {
+            let stem = "VoxKey-0.8.0-\(arch.rawValue)"
+            let selected = Updater.selectAsset(from: splitAssets, for: arch)
+            expect(selected?.name == stem + ".dmg", "select native DMG for \(arch)")
+            let manifest = Updater.selectManifestAsset(from: splitAssets, matchingAssetName: selected?.name, version: AppVersion("0.8.0")!)
+            expect(manifest?.name == stem + ".manifest.json", "match native manifest for \(arch)")
+            expect(Updater.extractSHA256(digest: nil, body: notes, assetName: stem + ".dmg") == hashes[arch.rawValue], "native checksum for \(arch)")
+        }
+        expect(Updater.extractSHA256(digest: nil, body: notes, assetName: "other.dmg") == nil, "never borrow another DMG checksum")
+        let legacySHA = String(repeating: "f", count: 64)
+        expect(Updater.extractSHA256(digest: nil, body: "SHA-256: \(legacySHA)", assetName: "legacy.dmg") == legacySHA, "single DMG fallback")
+        expect(Updater.extractSHA256(digest: "sha256:" + legacySHA, body: notes, assetName: "other.dmg") == legacySHA, "GitHub digest takes priority")
 
         expect(Updater.selectAsset(from: asset("VoxKey-0.8.0-intel.dmg"), for: .arm64) == nil, "arm64 rejects intel")
         expect(Updater.selectAsset(from: asset("VoxKey-0.8.0-x86.dmg"), for: .arm64) == nil, "arm64 rejects x86")

@@ -67,7 +67,10 @@ bash Tests/run_tests.sh
 ### 3.2 发布工具自检与本地隔离打包演练
 ```bash
 python3 Tools/verify-release-assets.py --self-test
-SIGN_ID=- bash Tools/package-release.sh --output-dir build
+SIGN_ID=- bash Tools/package-release.sh --output-dir build/dry-run
+for arch in arm64 x86_64; do
+  bash Tools/sign-release-manifest.sh dry-run --dmg "build/dry-run/VoxKey-$(awk -F'"' '/MARKETING_VERSION/{print $2}' project.yml)-$arch.dmg"
+done
 ```
 > 注意：`SIGN_ID=-` 产出的临时签名 DMG 仅用于打包流程演练，不要直接覆盖本机日常使用的 `/Applications/VoxKey.app`。
 
@@ -116,4 +119,6 @@ for item in data[:10]:
 4. 创建并推送对应版本标签（例如 `git tag v0.2.6 && git push origin v0.2.6`）。
 5. GitHub Actions（`.github/workflows/release.yml`）按两阶段自动发布：
    - **verify**：执行完整测试、发布工具自检、无密钥干跑以及临时自签名证书的干净 Mac 验签与 Updater 干跑；
-   - **publish**（受保护 `release` 环境）：使用受保护的代码签名证书与 Ed25519 清单私钥自动构建 Universal（`arm64 + x86_64`）DMG、生成 `.sha256` 与 `.manifest.json`，先创建 Draft Release 逐一核验三项附件与签名，通过后正式公开为 Latest Release 并再次复核远端标签提交与全部产物。
+   - **publish**（受保护 `release` 环境）：分别为 `arm64` 和 `x86_64` 生成 DMG、`.dmg.sha256` 和 `.manifest.json`。草稿和公开后的 Latest 均须核对标签、提交及六个附件。旧版更新器依赖 GitHub 的单文件摘要选择正确校验值，两个 DMG 都必须有匹配的 API digest。
+
+打包时保留 Release 的 `-O` 优化，链接阶段启用 `DEAD_CODE_STRIPPING`。从同一次构建拆出两种架构，分别执行 `strip -S -x`，再签名和校验，使用 ULMO 压缩镜像。各架构签名清单分别绑定文件名、SHA-256、架构和 appCDHash。包含两种架构的 `.app.dSYM.zip` 在输出目录独立保存，正式流水线验证 UUID 后单独上传至 Actions 构建产物，保留期设为 90 天，不放入 DMG 或 Release 附件。

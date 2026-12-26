@@ -117,7 +117,7 @@ jobs:
         shell: bash
         run: python3 Tools/verify-release-assets.py --self-test
 
-      - name: Dry-run universal packaging and ephemeral Ed25519 manifest verification
+      - name: Dry-run split packaging and ephemeral Ed25519 manifest verification
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -128,9 +128,11 @@ jobs:
           rm -rf "$DRY_DIR"
           mkdir -p "$DRY_DIR"
           bash Tools/package-release.sh --isolated --expected-version "$VERSION" --output-dir "$DRY_DIR"
-          bash Tools/sign-release-manifest.sh dry-run --dmg "$DRY_DIR/VoxKey-${VERSION}-universal.dmg"
+          for arch in arm64 x86_64; do
+            bash Tools/sign-release-manifest.sh dry-run --dmg "$DRY_DIR/VoxKey-${VERSION}-${arch}.dmg"
+          done
 
-      - name: Dry-run ephemeral self-signed universal packaging, clean-Mac verify & Ed25519 manifest check
+      - name: Dry-run ephemeral self-signed split packaging, clean-Mac verify & Ed25519 manifest check
         shell: bash
         env:
           VERSION: ${{ steps.meta.outputs.version }}
@@ -246,31 +248,34 @@ jobs:
             exit 1
           fi
 
-          DMG_PATH="$SELF_DIR/dist/VoxKey-${VERSION}-universal.dmg"
-          ATTACH_PLIST="$SELF_DIR/attach.plist"
-          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
-          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
-          rm -f "$ATTACH_PLIST"
-          MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+          for arch in arm64 x86_64; do
+            DMG_PATH="$SELF_DIR/dist/VoxKey-${VERSION}-${arch}.dmg"
+            ATTACH_PLIST="$SELF_DIR/attach.plist"
+            hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+            MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+            rm -f "$ATTACH_PLIST"
+            MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+            [[ "$(lipo -archs "$MOUNTED_APP/Contents/MacOS/VoxKey")" == "$arch" ]]
 
-          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
-          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
-          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
-            echo "::error::Self-signed dry-run app unexpectedly fell back to ad-hoc cdhash!"
-            exit 1
-          fi
-          EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${EPHEMERAL_SHA1_LOWER}\""
-          if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
-            echo "::error::Unexpected Designated Requirement: ${DR_OUT}"
-            exit 1
-          fi
+            codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+            DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+            if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+              echo "::error::Self-signed dry-run app unexpectedly fell back to ad-hoc cdhash!"
+              exit 1
+            fi
+            EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${EPHEMERAL_SHA1_LOWER}\""
+            if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+              echo "::error::Unexpected Designated Requirement: ${DR_OUT}"
+              exit 1
+            fi
 
-          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
-          MOUNT_POINT=""
+            hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+            MOUNT_POINT=""
 
-          # 在无临时钥匙串的干净环境中运行生产 Updater 严格验签 + 双架构兼容 + 篡改拒绝干跑。
-          bash Tools/sign-release-manifest.sh dry-run --dmg "$DMG_PATH"
-          echo "Ephemeral self-signed clean-Mac verification and Updater dry-run passed (DR=${EXPECTED_DR})."
+            # 在无临时钥匙串的干净环境中运行生产 Updater 严格验签 + 双架构兼容 + 篡改拒绝干跑。
+            bash Tools/sign-release-manifest.sh dry-run --dmg "$DMG_PATH"
+            echo "Ephemeral self-signed clean-Mac verification and Updater dry-run passed (DR=${EXPECTED_DR})."
+          done
 
       - name: Clean temporary dry-run artifacts
         if: always()
@@ -381,7 +386,7 @@ jobs:
           fi
 
       # 最小密钥暴露面：仅本打包签名步骤接触代码签名证书 Secrets；签名完成后立即恢复钥匙串搜索列表并删除临时钥匙串，再以干净环境验证签名与 DR，绝不回退临时签名。
-      - name: Build universal app, sign with protected certificate, verify & package DMG
+      - name: Build separate arm64 and x86_64 apps, sign with protected certificate, verify & package DMG
         id: pkg
         shell: bash
         env:
@@ -501,46 +506,53 @@ jobs:
             exit 1
           fi
 
-          DMG_NAME="VoxKey-${VERSION}-universal.dmg"
-          DMG_PATH="$DIST_DIR/$DMG_NAME"
-          SHA_PATH="$DIST_DIR/${DMG_NAME}.sha256"
+          for arch in arm64 x86_64; do
+            DMG_NAME="VoxKey-${VERSION}-${arch}.dmg"
+            DMG_PATH="$DIST_DIR/$DMG_NAME"
+            (cd "$DIST_DIR" && shasum -a 256 -c "${DMG_NAME}.sha256")
 
-          ATTACH_PLIST="$RUNNER_TEMP/publish-dmg-attach.plist"
-          hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
-          MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
-          rm -f "$ATTACH_PLIST"
-          MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+            ATTACH_PLIST="$RUNNER_TEMP/publish-dmg-attach.plist"
+            hdiutil attach "$DMG_PATH" -nobrowse -readonly -noautoopen -plist > "$ATTACH_PLIST"
+            MOUNT_POINT="$(python3 -c 'import plistlib,sys; p=plistlib.load(open(sys.argv[1],"rb")); print(next(e["mount-point"] for e in p.get("system-entities",[]) if "mount-point" in e))' "$ATTACH_PLIST")"
+            rm -f "$ATTACH_PLIST"
+            MOUNTED_APP="$MOUNT_POINT/VoxKey.app"
+            [[ "$(lipo -archs "$MOUNTED_APP/Contents/MacOS/VoxKey")" == "$arch" ]]
 
-          codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
-          DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
-          if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
-            echo "::error::Signed VoxKey.app unexpectedly fell back to ad-hoc cdhash designated requirement!"
-            exit 1
-          fi
-          if [[ "$SIGNING_MODE" == "developer-id" ]]; then
-            if ! printf '%s\n' "$DR_OUT" | grep -Fq 'anchor apple generic'; then
-              echo "::error::Developer ID signed VoxKey.app is missing expected anchor apple generic requirement."
+            codesign --verify --deep --strict --verbose=2 "$MOUNTED_APP"
+            DR_OUT="$(codesign -d -r- "$MOUNTED_APP" 2>&1)"
+            if printf '%s\n' "$DR_OUT" | grep -qi 'cdhash'; then
+              echo "::error::Signed VoxKey.app unexpectedly fell back to ad-hoc cdhash designated requirement!"
               exit 1
             fi
-          else
-            EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${CERT_SHA1_LOWER}\""
-            if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
-              echo "::error::Signed VoxKey.app designated requirement does not match expected certificate leaf SHA-1."
-              exit 1
+            if [[ "$SIGNING_MODE" == "developer-id" ]]; then
+              if ! printf '%s\n' "$DR_OUT" | grep -Fq 'anchor apple generic'; then
+                echo "::error::Developer ID signed VoxKey.app is missing expected anchor apple generic requirement."
+                exit 1
+              fi
+            else
+              EXPECTED_DR="designated => identifier \"com.geekmai.VoxKey\" and certificate leaf = H\"${CERT_SHA1_LOWER}\""
+              if ! printf '%s\n' "$DR_OUT" | grep -Fq "$EXPECTED_DR"; then
+                echo "::error::Signed VoxKey.app designated requirement does not match expected certificate leaf SHA-1."
+                exit 1
+              fi
             fi
-          fi
 
-          hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
-          MOUNT_POINT=""
+            hdiutil detach "$MOUNT_POINT" -quiet || hdiutil detach "$MOUNT_POINT" -force -quiet
+            MOUNT_POINT=""
+          done
 
-          SHA_HEX="$(awk '{print $1}' "$SHA_PATH")"
           echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
           echo "dist_dir=$DIST_DIR" >> "$GITHUB_OUTPUT"
-          echo "dmg_name=$DMG_NAME" >> "$GITHUB_OUTPUT"
-          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
-          echo "sha_path=$SHA_PATH" >> "$GITHUB_OUTPUT"
-          echo "dmg_sha256=$SHA_HEX" >> "$GITHUB_OUTPUT"
           echo "Built, signed, and verified VoxKey ${VERSION} (mode=${SIGNING_MODE}, clean-keychain=ok)."
+
+      - name: Archive matching dSYM separately from public release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VoxKey-${{ steps.meta.outputs.version }}-symbols
+          path: ${{ steps.pkg.outputs.dist_dir }}/VoxKey-${{ steps.meta.outputs.version }}.app.dSYM.zip
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
 
       - name: Precompile ReleaseManifestTool without secrets
         id: tool
@@ -554,12 +566,10 @@ jobs:
 
       # 最小密钥暴露面：本步骤仅执行预编译的签名二进制并通过内存 stdin 传入 Ed25519 私钥，不运行 swiftc、Python 或其他子进程。
       - name: Sign Ed25519 manifest via memory pipe (minimal secret scope)
-        id: manifest
         shell: bash
         env:
           ED25519_PRIVATE_KEY: ${{ secrets.VOXKEY_RELEASE_ED25519_PRIVATE_KEY }}
           TOOL_BIN: ${{ steps.tool.outputs.bin }}
-          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
           DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -569,32 +579,34 @@ jobs:
             echo "::error::Missing VOXKEY_RELEASE_ED25519_PRIVATE_KEY in protected 'release' environment."
             exit 1
           fi
-          MANIFEST_NAME="VoxKey-${VERSION}-universal.manifest.json"
-          MANIFEST_PATH="$DIST_DIR/$MANIFEST_NAME"
-          printf '%s' "$ED25519_PRIVATE_KEY" | \
-            "$TOOL_BIN" sign --dmg "$DMG_PATH" --output "$MANIFEST_PATH" --key-stdin
-          echo "manifest_name=$MANIFEST_NAME" >> "$GITHUB_OUTPUT"
-          echo "manifest_path=$MANIFEST_PATH" >> "$GITHUB_OUTPUT"
+          for arch in arm64 x86_64; do
+            STEM="$DIST_DIR/VoxKey-$VERSION-$arch"
+            printf '%s' "$ED25519_PRIVATE_KEY" | "$TOOL_BIN" sign --dmg "$STEM.dmg" --output "$STEM.manifest.json" --key-stdin
+          done
 
       - name: Verify signed manifest and tamper rejection without secrets
         shell: bash
         env:
           TOOL_BIN: ${{ steps.tool.outputs.bin }}
-          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
-          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
-          "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$MANIFEST_PATH"
+          for arch in arm64 x86_64; do
+            DMG_PATH="$DIST_DIR/VoxKey-$VERSION-$arch.dmg"
+            MANIFEST_PATH="$DIST_DIR/VoxKey-$VERSION-$arch.manifest.json"
+            "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$MANIFEST_PATH"
 
-          BAD_MANIFEST="$RUNNER_TEMP/tampered-check.manifest.json"
-          python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["version"]="9.9.9"; json.dump(d, open(sys.argv[2],"w"))' \
-            "$MANIFEST_PATH" "$BAD_MANIFEST"
-          if "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$BAD_MANIFEST" >/dev/null 2>&1; then
+            BAD_MANIFEST="$RUNNER_TEMP/tampered-check.manifest.json"
+            python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); d["version"]="9.9.9"; json.dump(d, open(sys.argv[2],"w"))' \
+              "$MANIFEST_PATH" "$BAD_MANIFEST"
+            if "$TOOL_BIN" verify --dmg "$DMG_PATH" --manifest "$BAD_MANIFEST" >/dev/null 2>&1; then
+              rm -f "$BAD_MANIFEST"
+              echo "::error::Tampered manifest unexpectedly passed verification!"
+              exit 1
+            fi
             rm -f "$BAD_MANIFEST"
-            echo "::error::Tampered manifest unexpectedly passed verification!"
-            exit 1
-          fi
-          rm -f "$BAD_MANIFEST"
+          done
 
       - name: Prepare release notes
         shell: bash
@@ -602,28 +614,32 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
           MIN_OS: ${{ steps.meta.outputs.min_os }}
-          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
-          DMG_SHA256: ${{ steps.pkg.outputs.dmg_sha256 }}
-          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
           SIGNING_MODE: ${{ steps.pkg.outputs.signing_mode }}
         run: |
           set -euo pipefail
           NOTES_PATH="$RUNNER_TEMP/release-notes.md"
           CURATED="docs/releases/${TAG}.md"
-          if [[ -f "$CURATED" ]]; then
-            cp "$CURATED" "$NOTES_PATH"
-          else
-            cat > "$NOTES_PATH" <<EOF
-          [下载 VoxKey ${VERSION} 通用安装包（DMG）](https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${DMG_NAME})
+          BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
+          cat > "$NOTES_PATH" <<EOF
+          [下载 VoxKey ${VERSION} · Apple 芯片版（DMG）](${BASE_URL}/VoxKey-${VERSION}-arm64.dmg)
 
+          [下载 VoxKey ${VERSION} · Intel 版（DMG）](${BASE_URL}/VoxKey-${VERSION}-x86_64.dmg)
+
+          EOF
+          if [[ -f "$CURATED" ]]; then
+            # 历史模板自带通用包链接，统一由流水线生成下载入口。
+            sed '/^\[下载 VoxKey .*\](.*\.dmg)$/d' "$CURATED" >> "$NOTES_PATH"
+          else
+            cat >> "$NOTES_PATH" <<EOF
           ## 安装与升级
 
-          适用于 macOS ${MIN_OS} 及以上，支持 Apple 芯片和 Intel。退出旧版，打开 DMG，将 VoxKey 拖入 Applications，再从「应用程序」启动。
+          适用于 macOS ${MIN_OS} 及以上。按「关于本机」显示的芯片选择版本，打开镜像并将 VoxKey 拖入「应用程序」。
           EOF
           fi
 
           if [[ "$SIGNING_MODE" == "self-signed" ]]; then
-            SIGN_NOTE="此版本使用固定自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单（绑定整包 DMG SHA-256、版本、双架构与最低系统版本，由应用内更新器校验镜像并核对本机架构切片代码摘要）。首次通过浏览器手动下载打开仍需先核实来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次；如无法自动输入，请在系统设置中核对辅助功能授权。"
+            SIGN_NOTE="此版本使用固定自签名代码签名证书（未经 Apple 公证），并附带 Ed25519 发布签名清单（绑定整包 DMG SHA-256、版本、对应架构与最低系统版本，由应用内更新器校验镜像并核对本机架构切片代码摘要）。首次通过浏览器手动下载打开仍需先核实来源并参阅 [Apple 的安全打开说明](https://support.apple.com/zh-cn/102445) 放行一次；如无法自动输入，请在系统设置中核对辅助功能授权。"
           elif [[ "$SIGNING_MODE" == "developer-id" ]]; then
             SIGN_NOTE="此版本使用 Developer ID 证书签名并附带 Ed25519 发布签名清单供应用内更新器验签。更新后如语音输入未生效，请在「系统设置 → 隐私与安全性 → 辅助功能」中重新核对授权。"
           else
@@ -639,23 +655,21 @@ jobs:
 
           ${SIGN_NOTE}
 
-          - 安装包：\`${DMG_NAME}\`
-          - SHA-256：\`${DMG_SHA256}\`
-          - 签名清单：\`${MANIFEST_NAME}\`
           EOF
+          for arch in arm64 x86_64; do
+            STEM="VoxKey-$VERSION-$arch"
+            SHA_HEX="$(awk '{print $1}' "$DIST_DIR/$STEM.dmg.sha256")"
+            printf -- '- `%s.dmg` SHA-256 `%s` · [签名清单](%s/%s.manifest.json)\n' "$STEM" "$SHA_HEX" "$BASE_URL" "$STEM" >> "$NOTES_PATH"
+          done
 
-      - name: Create draft release by ID, verify all 3 uploaded assets, then publish
+      - name: Create draft release by ID, verify all 6 uploaded assets, then publish
         id: release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
           VERSION: ${{ steps.meta.outputs.version }}
-          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
-          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
-          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
-          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
-          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
         run: |
           set -euo pipefail
           NOTES_PATH="$RUNNER_TEMP/release-notes.md"
@@ -679,7 +693,7 @@ jobs:
           fi
           echo "Created draft release id=${RELEASE_ID}"
 
-          # 2. 按唯一 Release ID 逐个上传三个产物。
+          # 2. 按唯一 Release ID 逐个上传六个产物。
           upload_asset() {
             local file_path="$1"
             local file_name="$2"
@@ -695,11 +709,14 @@ jobs:
               --data-binary "@${file_path}" \
               "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=${encoded_name}" >/dev/null
           }
-          upload_asset "$DMG_PATH" "$DMG_NAME" "application/x-apple-diskimage"
-          upload_asset "$MANIFEST_PATH" "$MANIFEST_NAME" "application/json"
-          upload_asset "$SHA_PATH" "${DMG_NAME}.sha256" "text/plain"
+          for arch in arm64 x86_64; do
+            STEM="VoxKey-$VERSION-$arch"
+            upload_asset "$DIST_DIR/$STEM.dmg" "$STEM.dmg" "application/x-apple-diskimage"
+            upload_asset "$DIST_DIR/$STEM.manifest.json" "$STEM.manifest.json" "application/json"
+            upload_asset "$DIST_DIR/$STEM.dmg.sha256" "$STEM.dmg.sha256" "text/plain"
+          done
 
-          # 3. 按唯一 Release ID 读取草稿 JSON 到文件，校验全部 3 个附件的状态、大小和 SHA-256（缺 digest 自动回读）。
+          # 3. 按唯一 Release ID 读取草稿 JSON 到文件，校验全部 6 个附件的状态、大小和 SHA-256（DMG 必须有 digest，其他附件缺失时回读）。
           gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$DRAFT_JSON"
           python3 Tools/verify-release-assets.py \
             --release-json "$DRAFT_JSON" \
@@ -708,9 +725,7 @@ jobs:
             --expect-draft true \
             --expect-target-commitish "$GITHUB_SHA" \
             --repo "$GITHUB_REPOSITORY" \
-            --asset "${DMG_NAME}::${DMG_PATH}" \
-            --asset "${MANIFEST_NAME}::${MANIFEST_PATH}" \
-            --asset "${DMG_NAME}.sha256::${SHA_PATH}"
+            --split-dir "$DIST_DIR"
 
           # 4. 全部校验通过后，按唯一 Release ID 正式公开为 Latest Release。
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
@@ -719,17 +734,13 @@ jobs:
 
           echo "release_id=$RELEASE_ID" >> "$GITHUB_OUTPUT"
 
-      - name: Post-publish verification of latest release, tag commit, and all 3 assets
+      - name: Post-publish verification of latest release, tag commit, and all 6 assets
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ steps.release.outputs.release_id }}
           TAG: ${{ steps.meta.outputs.tag }}
-          DMG_PATH: ${{ steps.pkg.outputs.dmg_path }}
-          DMG_NAME: ${{ steps.pkg.outputs.dmg_name }}
-          SHA_PATH: ${{ steps.pkg.outputs.sha_path }}
-          MANIFEST_PATH: ${{ steps.manifest.outputs.manifest_path }}
-          MANIFEST_NAME: ${{ steps.manifest.outputs.manifest_name }}
+          DIST_DIR: ${{ steps.pkg.outputs.dist_dir }}
         run: |
           set -euo pipefail
           LATEST_JSON="$RUNNER_TEMP/latest-release.json"
@@ -749,7 +760,7 @@ jobs:
             exit 1
           fi
 
-          # 核实 /releases/latest 返回的正是本次 RELEASE_ID、目标标签、非草稿、目标提交且三附件完整一致。
+          # 核实 /releases/latest 返回的正是本次 RELEASE_ID、目标标签、非草稿、目标提交且六附件完整一致。
           gh api "repos/${GITHUB_REPOSITORY}/releases/latest" > "$LATEST_JSON"
           python3 Tools/verify-release-assets.py \
             --release-json "$LATEST_JSON" \
@@ -758,9 +769,7 @@ jobs:
             --expect-draft false \
             --expect-target-commitish "$GITHUB_SHA" \
             --repo "$GITHUB_REPOSITORY" \
-            --asset "${DMG_NAME}::${DMG_PATH}" \
-            --asset "${MANIFEST_NAME}::${MANIFEST_PATH}" \
-            --asset "${DMG_NAME}.sha256::${SHA_PATH}"
+            --split-dir "$DIST_DIR"
 
           echo "Post-publish verification passed for latest Release id=${RELEASE_ID} tag=${TAG} commit=${GITHUB_SHA}."
 

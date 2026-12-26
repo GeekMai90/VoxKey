@@ -211,12 +211,13 @@ struct VoiceHUD: View {
       }
 
       if usesRainbowRim {
-        let interval = (isExpanded && voice.isAskResult) ? (1.0 / 24) : (1.0 / 60)
-        TimelineView(.animation(minimumInterval: interval, paused: reduceMotion)) { context in
-          let elapsed = max(0, context.date.timeIntervalSince(voice.rimStarted))
-          let speed = (isExpanded && voice.isAskResult) ? 8.0 : 30.0
-          rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
-        }
+        RainbowRim(
+          started: voice.rimStarted, cornerRadius: cornerRadius, isExpanded: isExpanded,
+          isLivePreviewExpanded: isLivePreviewExpanded,
+          paused: isExpanded && !voice.isAskStreaming && !voice.isCapturingOrProcessing,
+          reduceMotion: reduceMotion
+        )
+        .id(voice.rimStarted)
         .allowsHitTesting(false)
       } else if voice.notice != nil {
         Capsule(style: .circular)
@@ -519,33 +520,6 @@ struct VoiceHUD: View {
     .padding(14)
   }
 
-  private func rim(angle: Angle) -> some View {
-    let ice = Color(red: 0.42, green: 0.88, blue: 1)
-    let gradient = AngularGradient(
-      stops: [
-        .init(color: ice, location: 0),
-        .init(color: Color(red: 0.42, green: 0.56, blue: 1), location: 0.10),
-        .init(color: Color(red: 0.69, green: 0.52, blue: 1), location: 0.34),
-        .init(color: Color(red: 1, green: 0.56, blue: 0.74), location: 0.46),
-        .init(color: Color(red: 1, green: 0.77, blue: 0.60), location: 0.54),
-        .init(color: Color(red: 0.88, green: 0.67, blue: 1), location: 0.67),
-        .init(color: Color(red: 0.57, green: 0.72, blue: 1), location: 0.88),
-        .init(color: ice, location: 1),
-      ], center: .center, angle: angle)
-    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-    let strokeWidth: CGFloat = isExpanded ? 1.25 : (isLivePreviewExpanded ? 1.0 : 1.5)
-    let glowWidth: CGFloat = isExpanded ? 2.5 : (isLivePreviewExpanded ? 2.0 : 3.0)
-    let glowOpacity: Double = isExpanded ? 0.30 : (isLivePreviewExpanded ? 0.28 : 0.42)
-    return shape
-      .strokeBorder(gradient, lineWidth: strokeWidth)
-      .background(
-        shape
-          .strokeBorder(gradient, lineWidth: glowWidth)
-          .blur(radius: isExpanded ? 2.5 : 2)
-          .opacity(glowOpacity)
-      )
-  }
-
   private func processingTitle(elapsed: Double, animated: Bool) -> some View {
     let title = Text(voice.processingLabel)
       .font(.system(size: 12.5, weight: .medium))
@@ -689,6 +663,67 @@ struct VoiceHUD: View {
         .frame(width: 25, height: 27)
         .contentShape(Rectangle())
     }.buttonStyle(.plain).accessibilityLabel(label).help(label)
+  }
+}
+
+private struct RainbowRim: View {
+  let started: Date
+  let cornerRadius: CGFloat
+  let isExpanded: Bool
+  let isLivePreviewExpanded: Bool
+  let paused: Bool
+  let reduceMotion: Bool
+
+  @State private var pausedAt: Date?
+  @State private var pausedDuration: TimeInterval = 0
+
+  var body: some View {
+    let interval = isExpanded ? (1.0 / 24) : (1.0 / 60)
+    TimelineView(.animation(minimumInterval: interval, paused: paused || reduceMotion)) { context in
+      let elapsed = max(0, (pausedAt ?? context.date).timeIntervalSince(started) - pausedDuration)
+      let speed = isExpanded ? 8.0 : 30.0
+      rim(angle: .degrees(reduceMotion ? 0 : elapsed * speed))
+        // 只合成边框，为外发光预留空间，避免裁切或改变胶囊尺寸。
+        .padding(8)
+        .drawingGroup()
+        .padding(-8)
+    }
+    .onChange(of: paused, initial: true) {
+      // 阅读期间固定角度，追问时从停下的位置继续，避免按墙钟时间跳色。
+      if paused {
+        pausedAt = .now
+      } else if let pausedAt {
+        pausedDuration += Date.now.timeIntervalSince(pausedAt)
+        self.pausedAt = nil
+      }
+    }
+  }
+
+  private func rim(angle: Angle) -> some View {
+    let ice = Color(red: 0.42, green: 0.88, blue: 1)
+    let gradient = AngularGradient(
+      stops: [
+        .init(color: ice, location: 0),
+        .init(color: Color(red: 0.42, green: 0.56, blue: 1), location: 0.10),
+        .init(color: Color(red: 0.69, green: 0.52, blue: 1), location: 0.34),
+        .init(color: Color(red: 1, green: 0.56, blue: 0.74), location: 0.46),
+        .init(color: Color(red: 1, green: 0.77, blue: 0.60), location: 0.54),
+        .init(color: Color(red: 0.88, green: 0.67, blue: 1), location: 0.67),
+        .init(color: Color(red: 0.57, green: 0.72, blue: 1), location: 0.88),
+        .init(color: ice, location: 1),
+      ], center: .center, angle: angle)
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let strokeWidth: CGFloat = isExpanded ? 1.25 : (isLivePreviewExpanded ? 1.0 : 1.5)
+    let glowWidth: CGFloat = isExpanded ? 2.5 : (isLivePreviewExpanded ? 2.0 : 3.0)
+    let glowOpacity: Double = isExpanded ? 0.30 : (isLivePreviewExpanded ? 0.28 : 0.42)
+    return shape
+      .strokeBorder(gradient, lineWidth: strokeWidth)
+      .background(
+        shape
+          .strokeBorder(gradient, lineWidth: glowWidth)
+          .blur(radius: isExpanded ? 2.5 : 2)
+          .opacity(glowOpacity)
+      )
   }
 }
 

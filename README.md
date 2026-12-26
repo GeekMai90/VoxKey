@@ -37,8 +37,8 @@ macOS 26 简体中文语音输入与快速问答工具。使用 Swift 6、Xcode 
 
 ## 发布和升级
 
-[下载最新正式版 DMG](https://github.com/GeekMai90/VoxKey/releases/latest)。支持 macOS 26 及以上的 Apple 芯片与 Intel Mac。打开镜像，将 VoxKey 拖入应用程序文件夹。此后可在「设置 → 软件更新」中设置自动检查更新频率（每天、每 3 天、每周或仅手动），发现新版本时侧边栏会轻提醒，也可随时在菜单栏选择「检查更新」。点击「下载并安装」后，应用会校验 Ed25519 清单签名、镜像 SHA-256、应用身份、版本和架构，再自动重启。若新版启动确认失败，更新助手会尝试原子换回旧版。当前位置无法原地替换时，将提供已验证的文件供手动安装。
+[下载最新正式版 DMG](https://github.com/GeekMai90/VoxKey/releases/latest)。支持 macOS 26 及以上。在「 → 关于本机」查看芯片，Apple 芯片选 `arm64.dmg`，Intel 处理器选 `x86_64.dmg`。旧版的 `universal.dmg` 兼容两种芯片。打开镜像，将 VoxKey 拖入应用程序文件夹。此后可在「设置 → 软件更新」中设置自动检查更新频率（每天、每 3 天、每周或仅手动），发现新版本时侧边栏会轻提醒，也可随时在菜单栏选择「检查更新」。点击「下载并安装」后，应用会校验 Ed25519 清单签名、镜像 SHA-256、应用身份、版本和架构，再自动重启。若新版启动确认失败，更新助手会尝试原子换回旧版。当前位置无法原地替换时，将提供已验证的文件供手动安装。
 
-维护者在 `project.yml` 更新版本并合入主分支后，推送对应的稳定标签（例如 `v0.2.5`）。PR 和手动运行只做隔离验证。正式发布由 GitHub 的 `release` 环境提供证书及独立清单密钥，生成 DMG、SHA-256 和签名清单，先核验草稿，公开后再核实标签提交、Latest 和三个附件。
+维护者在 `project.yml` 更新版本并合入主分支后，推送对应的稳定标签（例如 `v0.2.5`）。PR 和手动运行只做隔离验证。正式发布由 GitHub 的 `release` 环境提供证书及独立清单密钥，为两种架构分别生成 DMG、SHA-256 和签名清单，先核验草稿，公开后再核实标签提交、Latest 和全部六个附件。
 
 本机可运行 `bash Tests/run_tests.sh`、`python3 Tools/verify-release-assets.py --self-test` 和 `SIGN_ID=- bash Tools/package-release.sh --output-dir build` 进行隔离演练。更新器、测试和发布工具改编自 [FocusKey](https://github.com/GeekMai90/FocusKey)，保留其 [MIT 许可](Tools/FocusKey-LICENSE)。

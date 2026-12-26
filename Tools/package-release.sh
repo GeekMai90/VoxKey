@@ -36,7 +36,7 @@ rm -rf "$BUILD_ROOT/Packages/VoxKeyKit/.build"
     xcodegen generate
     xcodebuild -quiet -project VoxKey.xcodeproj -scheme VoxKey -configuration Release \
         -derivedDataPath "$TMP_WORK/dd" ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
-        CODE_SIGNING_ALLOWED=NO build
+        DEAD_CODE_STRIPPING=YES DEBUG_INFORMATION_FORMAT=dwarf-with-dsym CODE_SIGNING_ALLOWED=NO build
 )
 APP_BUNDLE="$TMP_WORK/dd/Build/Products/Release/VoxKey.app"
 PLIST="$APP_BUNDLE/Contents/Info.plist"
@@ -58,33 +58,37 @@ if [[ -n "$EXPECTED_VERSION" && "$VERSION" != "$EXPECTED_VERSION" ]]; then
     exit 1
 fi
 
-codesign --force --sign "${SIGN_ID:--}" --entitlements "$BUILD_ROOT/Sources/VoxKey/VoxKey.entitlements" "$APP_BUNDLE"
-codesign --verify --deep --strict "$APP_BUNDLE"
-
-ARCH_INFO="$(lipo -info "$APP_BUNDLE/Contents/MacOS/VoxKey")"
-echo "    $ARCH_INFO"
-if [[ "$ARCH_INFO" != *"arm64"* || "$ARCH_INFO" != *"x86_64"* ]]; then
-    echo "ERROR: Built binary is not universal (arm64 + x86_64): $ARCH_INFO" >&2
-    exit 1
-fi
-
 mkdir -p "$OUTPUT_DIR"
-DMG_STAGE="$TMP_WORK/dmg-stage"
-mkdir -p "$DMG_STAGE"
-ditto "$APP_BUNDLE" "$DMG_STAGE/VoxKey.app"
-ln -s /Applications "$DMG_STAGE/Applications"
+DSYM="$APP_BUNDLE.dSYM"
+# dSYM 必须来自同一次链接，在剥离前留存，单独归档，不放入用户安装包。
+SYMBOLS="$OUTPUT_DIR/VoxKey-${VERSION}.app.dSYM.zip"
+ditto -c -k --keepParent "$DSYM" "$TMP_WORK/symbols.zip"
+mv "$TMP_WORK/symbols.zip" "$SYMBOLS"
 
-DMG_NAME="VoxKey-${VERSION}-universal.dmg"
-DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
-SHA_PATH="$OUTPUT_DIR/${DMG_NAME}.sha256"
+for arch in arm64 x86_64; do
+    STAGE="$TMP_WORK/$arch"
+    APP="$STAGE/VoxKey.app"
+    BIN="$APP/Contents/MacOS/VoxKey"
+    mkdir "$STAGE"
+    ditto "$APP_BUNDLE" "$APP"
+    ln -s /Applications "$STAGE/Applications"
 
-rm -f "$DMG_PATH" "$SHA_PATH"
-hdiutil create -volname "VoxKey ${VERSION}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+    # 拆分和剥离都会改变可执行文件，必须在最终签名前完成。
+    lipo "$APP_BUNDLE/Contents/MacOS/VoxKey" -thin "$arch" -output "$BIN"
+    xcrun strip -S -x "$BIN"
+    codesign --force --sign "${SIGN_ID:--}" --entitlements "$BUILD_ROOT/Sources/VoxKey/VoxKey.entitlements" "$APP"
+    codesign --verify --deep --strict "$APP"
+    [[ "$(lipo -archs "$BIN")" == "$arch" ]] || { echo "Wrong architecture: $arch" >&2; exit 1; }
+    uuid="$(xcrun dwarfdump --uuid "$BIN" | awk '{print $2}')"
+    if [[ -z "$uuid" ]] || ! xcrun dwarfdump --uuid "$DSYM" | grep -F "UUID: $uuid ($arch) " >/dev/null; then
+        echo "Missing matching dSYM for $arch" >&2
+        exit 1
+    fi
 
-SHA256_HEX="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA256_HEX" "$DMG_NAME" > "$SHA_PATH"
-
-echo "==> Packaged:"
-echo "    DMG: $DMG_PATH"
-echo "    SHA-256: $SHA256_HEX"
-echo "    SHA file: $SHA_PATH"
+    DMG_NAME="VoxKey-${VERSION}-$arch.dmg"
+    DMG_PATH="$OUTPUT_DIR/$DMG_NAME"
+    hdiutil create -volname "VoxKey $VERSION $arch" -srcfolder "$STAGE" -ov -format ULMO "$DMG_PATH" >/dev/null
+    (cd "$OUTPUT_DIR" && shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256")
+    echo "==> Packaged $DMG_PATH ($arch, UUID $uuid)"
+done
+echo "==> Symbols: $SYMBOLS"

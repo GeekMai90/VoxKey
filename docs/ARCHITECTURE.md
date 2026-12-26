@@ -112,6 +112,7 @@ flowchart LR
 ### 2.5 自动更新器（`Services/Updater.swift`、`AppUpdater.swift`、`UpdateWindowView.swift`）
 
 - 支持按用户配置频率（每天 / 每 3 天 / 每周 / 仅手动）自动后台检查 GitHub Releases 最新正式版，并在侧边栏展示经 `ReleaseNotesFormatter` 清洗的轻提醒卡片；点击打开独立「软件更新」窗口查看完整更新内容与下载进度。
+- 新版按本机芯片选取 `arm64` 或 `x86_64` 镜像及同名清单，兼容旧版通用镜像。优先使用 GitHub 附件摘要，分架构发布说明中的备用摘要按 DMG 文件名匹配。
 - 下载并严格校验 **Ed25519 清单签名**、DMG SHA-256、App Bundle ID、版本号与本机架构切片代码摘要。
 - 启动自身带 `--update-helper` 参数进入 CLI 替换助手，执行原子替换并在新版启动确认失败时自动回滚旧版。
 

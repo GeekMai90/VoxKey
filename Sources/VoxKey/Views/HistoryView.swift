@@ -415,6 +415,8 @@ private struct DifferenceView: View {
 
 private struct RecordingPlayer: View {
   let url: URL
+  @State private var isPlaying = false
+  @State private var currentTime: TimeInterval = 0
   @State private var player: AVAudioPlayer?
   @State private var bars = [Double]()
   @State private var rate: Float = 1
@@ -423,47 +425,61 @@ private struct RecordingPlayer: View {
     VStack(alignment: .leading) {
       if player == nil && error == nil { ProgressView().controlSize(.small) }
       if let player {
-        TimelineView(.periodic(from: .now, by: 0.1)) { _ in
-          HStack {
-            Button(
-              player.isPlaying ? "暂停" : "播放",
-              systemImage: player.isPlaying ? "pause.fill" : "play.fill"
-            ) {
-              if player.isPlaying {
-                player.pause()
-              } else {
-                player.rate = rate
-                if !player.play() { error = "播放失败" }
+        let duration = player.duration
+        let progress = duration > 0 ? currentTime / duration : 0
+        HStack {
+          Button(
+            isPlaying ? "暂停" : "播放",
+            systemImage: isPlaying ? "pause.fill" : "play.fill"
+          ) {
+            if player.isPlaying {
+              player.pause()
+            } else {
+              player.rate = rate
+              if !player.play() { error = "播放失败" }
+            }
+            currentTime = player.currentTime
+            isPlaying = player.isPlaying
+          }.labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle)
+          Text(timestamp(currentTime))
+          GeometryReader { geo in
+            Canvas { context, size in
+              let step = size.width / CGFloat(max(1, bars.count))
+              for (i, level) in bars.enumerated() {
+                let h = max(2, size.height * level)
+                let rect = CGRect(
+                  x: CGFloat(i) * step, y: (size.height - h) / 2, width: max(1, step - 1),
+                  height: h)
+                context.fill(
+                  Path(roundedRect: rect, cornerRadius: 1),
+                  with: .color(
+                    Double(i) / Double(bars.count) < progress
+                      ? .accentColor : .secondary.opacity(0.45)))
               }
-            }.labelStyle(.iconOnly).buttonStyle(.borderedProminent).buttonBorderShape(.circle)
-            Text(timestamp(player.currentTime))
-            GeometryReader { geo in
-              Canvas { context, size in
-                let step = size.width / CGFloat(max(1, bars.count))
-                for (i, level) in bars.enumerated() {
-                  let h = max(2, size.height * level)
-                  let rect = CGRect(
-                    x: CGFloat(i) * step, y: (size.height - h) / 2, width: max(1, step - 1),
-                    height: h)
-                  context.fill(
-                    Path(roundedRect: rect, cornerRadius: 1),
-                    with: .color(
-                      Double(i) / Double(bars.count) < player.currentTime / player.duration
-                        ? .accentColor : .secondary.opacity(0.45)))
-                }
-              }.contentShape(Rectangle()).gesture(
-                DragGesture(minimumDistance: 0).onChanged { value in
-                  player.currentTime =
-                    min(1, max(0, value.location.x / max(1, geo.size.width))) * player.duration
-                })
-            }.frame(height: 30)
-            Text(timestamp(player.duration))
-            Picker("倍速", selection: $rate) {
-              ForEach([Float(0.5), 1, 1.5, 2], id: \.self) { speed in
-                Text(String(format: "%g×", speed)).tag(speed)
-              }
-            }.labelsHidden().frame(width: 72).onChange(of: rate) { player.rate = rate }
-          }.monospacedDigit().padding(8).background(.quaternary, in: .capsule)
+            }.contentShape(Rectangle()).gesture(
+              DragGesture(minimumDistance: 0).onChanged { value in
+                player.currentTime =
+                  min(1, max(0, value.location.x / max(1, geo.size.width))) * duration
+                currentTime = player.currentTime
+              })
+          }.frame(height: 30)
+          Text(timestamp(duration))
+          Picker("倍速", selection: $rate) {
+            ForEach([Float(0.5), 1, 1.5, 2], id: \.self) { speed in
+              Text(String(format: "%g×", speed)).tag(speed)
+            }
+          }.labelsHidden().frame(width: 72).onChange(of: rate) { player.rate = rate }
+        }.monospacedDigit().padding(8).background(.quaternary, in: .capsule)
+        .task(id: isPlaying) {
+          guard isPlaying else { return }
+          while !Task.isCancelled {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            currentTime = player.currentTime
+            if !player.isPlaying {
+              isPlaying = false
+              return
+            }
+          }
         }
       }
       if let error { Text(error).foregroundStyle(.orange) }
@@ -488,7 +504,10 @@ private struct RecordingPlayer: View {
         audio.enableRate = true
         player = audio
       } catch { self.error = "无法读取录音：" + error.localizedDescription }
-    }.onDisappear { player?.stop() }
+    }.onDisappear {
+      player?.stop()
+      isPlaying = false
+    }
   }
 }
 

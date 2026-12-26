@@ -36,7 +36,7 @@
   - **模式、提示词、词典、历史与设置模型**：`Models/Modes.swift`、`Models/PromptLibrary.swift`、`Models/DictionaryStore.swift`（置顶词、模式作用域、30 天半衰期频次排序、编译替换规则缓存、自动学词撤销与黑名单）、`Models/HistoryStore.swift`、`Models/OverviewStats.swift`、`Models/SettingsSection.swift`（侧边栏分区、`AppAppearance` 亮暗主题、`AppDockIcon` Dock 图标显示开关）。
   - **自更新器**：`Services/Updater.swift`、`Services/AppUpdater.swift`（改编自 FocusKey，Ed25519 清单验签 + 原子替换回滚 + 自动检查更新频率调度）。
   - **UI 视图**：`Views/MainWindowView.swift`、`OverviewView.swift`、`VoiceHUDView.swift`、`UpdateWindowView.swift`、`ShortcutsSettingsView.swift`、`Modes/`（`ModesView.swift`、`ModeInspectorDrawer.swift`）、`Settings/`（`SettingsView.swift` 含一键诊断与关于卡片、`SettingsComponents.swift`）、`AIServices/`（`AISettingsView.swift`、`AIServiceConfigSheets.swift`）、`Dictionary/`（`DictionaryView.swift`、`DictionarySheets.swift`）、`PromptEditorView.swift`、`HistoryView.swift`、`MarkdownContentView.swift`。
-- **`Tests/` & `Tools/`**：5 套回归测试脚本（`run_tests.sh`）与 Universal DMG 打包/验签/资产核验工具。
+- **`Tests/` & `Tools/`**：5 套回归测试脚本（`run_tests.sh`）与 Apple 芯片与 Intel 分架构 DMG 打包/验签/资产核验工具。
 
 ---
 
