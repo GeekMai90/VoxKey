@@ -154,22 +154,24 @@ struct SpeechStallRegressionTests {
     #expect(!slot.claimTransport(index: 1))
     let pipe = AsyncStream<Data>.makeStream()
     let a = Data(repeating: 5, count: 32_000), b = Data(repeating: 6, count: 32_000)
-    let task = Task {
-      pipe.continuation.yield(a)
-      try await Task.sleep(for: .milliseconds(950))
-      slot.won(index: 0)
-      pipe.continuation.yield(b)
-      pipe.continuation.finish()
-    }
+    pipe.continuation.yield(a)
     let result = try await SpeechStreamRace.recognize(pipe.stream, primary: SpeechFinishWatch(),
                                                        slot: slot, index: 1) { stream, _, backup in
       var data = Data()
-      for await packet in stream { data.append(packet) }
+      for await packet in stream {
+        let first = data.isEmpty
+        data.append(packet)
+        guard !backup && first else { continue }
+        // 主连接实际收到首包后才模拟阻塞，排除任务排队消耗的时间。
+        try await Task.sleep(for: .milliseconds(950))
+        slot.won(index: 0)
+        pipe.continuation.yield(b)
+        pipe.continuation.finish()
+      }
       #expect(data == a + b)
       if !backup { try await Task.sleep(for: .seconds(2)) }
       return backup ? "完整后文" : "阻塞"
     }
-    try await task.value
     #expect(result == "完整后文")
     #expect(!slot.available && !slot.claimTransport(index: 2))
   }

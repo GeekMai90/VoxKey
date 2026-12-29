@@ -349,22 +349,25 @@ struct SpeechStreamRaceTests {
   func catchUp() async throws {
     let watch = SpeechFinishWatch()
     let pipe = AsyncStream<Data>.makeStream()
-    let sender = Task {
-      pipe.continuation.yield(Self.prefix.prefix(32_000))
-      try await Task.sleep(for: .milliseconds(950))
-      pipe.continuation.yield(Self.prefix.suffix(16_000))
-      try await Task.sleep(for: .milliseconds(100))
-      pipe.continuation.yield(Self.tail)
-      pipe.continuation.finish()
-    }
+    pipe.continuation.yield(Self.prefix.prefix(32_000))
     let text = try await SpeechStreamRace.recognize(pipe.stream, primary: watch) { input, _, backup in
       var audio = Data()
-      for await chunk in input { audio.append(chunk) }
+      for await chunk in input {
+        let first = audio.isEmpty
+        audio.append(chunk)
+        guard !backup && first else { continue }
+        try await Task.sleep(for: .milliseconds(950))
+        pipe.continuation.yield(Self.prefix.suffix(16_000))
+        try await Task.sleep(for: .milliseconds(100))
+        pipe.continuation.yield(Self.tail)
+        pipe.continuation.finish()
+      }
+      // 收尾超时也能启动备用，必须在主流结束时就确认已由上传积压触发。
+      if !backup { #expect(watch.backupStarted) }
       #expect(audio == Self.prefix + Self.tail)
       if !backup { try await Task.sleep(for: .seconds(3)) }
       return backup ? "完整结果含尾音" : "主连接"
     }
-    try await sender.value
     #expect(text == "完整结果含尾音")
     #expect(watch.backupStarted)
   }
