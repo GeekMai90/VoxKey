@@ -282,6 +282,27 @@ struct SpeechStreamRaceTests {
   private static let prefix = Data(repeating: 7, count: 48_000)
   private static let tail = Data(repeating: 19, count: 3_202)
 
+  @Test("准备分段耗时不计入上传阻塞，首包过大也不能抢占备用名额")
+  func delayedFirstPacket() {
+    let watch = SpeechFinishWatch()
+    let first = ContinuousClock.now + .seconds(5)
+    #expect(!watch.stalled(bytes: 52 * 32_000, now: first))
+    #expect(!watch.stalled(bytes: 52 * 32_000, now: first + .milliseconds(799)))
+    #expect(watch.stalled(bytes: 52 * 32_000, now: first + .milliseconds(800)))
+  }
+
+  @Test("首包上传先于积压检查时，首次响应的等待时间也从音频开始算")
+  func delayedFirstUpload() {
+    let watch = SpeechFinishWatch()
+    let first = ContinuousClock.now + .seconds(5)
+    #expect(!watch.stalled(bytes: 0))
+    watch.uploaded(80_000, now: first)
+    #expect(!watch.stalled(bytes: 80_000, now: first + .milliseconds(2499)))
+    #expect(watch.stalled(bytes: 80_000, now: first + .milliseconds(2500)))
+    watch.responded(now: first + .seconds(3))
+    #expect(!watch.stalled(bytes: 80_000, now: first + .seconds(4)))
+  }
+
   @Test("发送积压和阻塞必须同时成立，提前终帧不得接收")
   func thresholds() {
     let watch = SpeechFinishWatch()

@@ -243,8 +243,8 @@ final class SpeechFinishWatch: Sendable {
     var expired = false
     var protected = false, tail = false, backup = false, received = false
     var sent = 0
-    var lastUpload = ContinuousClock.now
-    var lastResponse = ContinuousClock.now
+    var firstAudio: ContinuousClock.Instant?
+    var lastUpload: ContinuousClock.Instant?
     var textChanged: ContinuousClock.Instant?
     var confirmedChanged: ContinuousClock.Instant?
     var tailSent: ContinuousClock.Instant?
@@ -271,13 +271,18 @@ final class SpeechFinishWatch: Sendable {
   var backupStarted: Bool { state.withLock { $0.backup } }
   func markBackup() { state.withLock { $0.backup = true } }
 
-  func uploaded(_ bytes: Int) {
-    state.withLock { $0.sent += bytes; $0.lastUpload = .now }
+  func uploaded(_ bytes: Int, now: ContinuousClock.Instant = .now) {
+    guard bytes > 0 else { return }
+    state.withLock { s in
+      // 上传回调可能早于首包入队后的积压检查。
+      if s.firstAudio == nil { s.firstAudio = now }
+      s.sent += bytes
+      s.lastUpload = now
+    }
   }
   func responded(changed: Bool = false, confirmed: Bool = false, now: ContinuousClock.Instant = .now) {
     state.withLock { s in
       s.received = true
-      s.lastResponse = now
       if changed { s.textChanged = now }
       if confirmed { s.confirmedChanged = now }
     }
@@ -327,8 +332,12 @@ final class SpeechFinishWatch: Sendable {
   }
   func stalled(bytes: Int, now: ContinuousClock.Instant = .now) -> Bool {
     state.withLock { s in
-      let blocked = bytes - s.sent >= 48_000 && now - s.lastUpload >= .milliseconds(800)
-      let noReply = !s.received && s.sent >= 80_000 && now - s.lastResponse >= .milliseconds(2500)
+      // 分段准备和等待首包的时间不属于网络阻塞。
+      guard bytes > 0 else { return false }
+      let first = s.firstAudio ?? now
+      s.firstAudio = first
+      let blocked = bytes - s.sent >= 48_000 && now - (s.lastUpload ?? first) >= .milliseconds(800)
+      let noReply = !s.received && s.sent >= 80_000 && now - first >= .milliseconds(2500)
       return blocked || noReply
     }
   }
