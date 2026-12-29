@@ -303,6 +303,27 @@ import Foundation
       .data(using: .utf8)!
     let decodedLegacyHistory = try! JSONDecoder().decode(HistoryEntry.self, from: legacyHistoryJSON)
     precondition(decodedLegacyHistory.selectedSource == nil && decodedLegacyHistory.output == "旧结果")
+    precondition(decodedLegacyHistory.boundaryDraft == nil)
+    precondition(decodedLegacyHistory.attempts == nil)
+    var retried = HistoryEntry(action: .dictation, speechTime: 22, total: 22, failure: "首次失败")
+    let metrics = SpeechDiagnostics()
+    metrics.retrying()
+    retried.record(.live, elapsed: 22, succeeded: false, trace: metrics)
+    retried.failure = nil
+    retried.total = 38
+    retried.original = "重试成功"
+    retried.output = retried.original
+    retried.record(.replay, elapsed: 38, succeeded: true, inserted: true)
+    let restored = try! JSONDecoder().decode(HistoryEntry.self, from: JSONEncoder().encode(retried))
+    let attempts = restored.attempts!
+    precondition(attempts.count == 2 && attempts[0].kind == .live && !attempts[0].recognized)
+    precondition(attempts[0].metrics?.automaticRetries == 1 && !attempts[0].produced)
+    precondition(attempts[1].produced && attempts[1].inserted == true)
+    precondition(attempts.map(\.seconds).reduce(0,+) == 60)
+    let draft = HistoryEntry(action: .dictation, failure: "分段未确认", boundaryDraft: "前文【待核对】后文")
+    let saved = try! JSONDecoder().decode(HistoryEntry.self, from: JSONEncoder().encode(draft))
+    precondition(saved.boundaryDraft == draft.boundaryDraft && saved.needsRecovery)
+    precondition(saved.original.isEmpty && saved.output.isEmpty && saved.status == "分段待核对")
 
     print("模式迁移、提示词库、变量装盒、路由、防跑偏、词典替换、多轮问答、选区编辑及概览统计测试全部通过")
   }

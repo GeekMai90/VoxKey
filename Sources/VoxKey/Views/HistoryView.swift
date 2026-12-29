@@ -203,6 +203,9 @@ private struct HistoryDetail: View {
           ) {
             if !entry.original.isEmpty {
               Text(entry.original).foregroundStyle(.secondary).textSelection(.enabled)
+            } else if let draft = entry.boundaryDraft {
+              Text("待核对草稿（未上屏）").foregroundStyle(.orange)
+              Text(draft).foregroundStyle(.secondary).textSelection(.enabled)
             }
             HStack {
               Menu("重新转写", systemImage: "arrow.clockwise") {
@@ -211,7 +214,11 @@ private struct HistoryDetail: View {
                 }
               }.fixedSize().disabled(entry.audioSaved != true || services == nil)
               Spacer()
-              Button("复制原文") { copy(entry.original) }.disabled(entry.original.isEmpty)
+              if let draft = entry.boundaryDraft {
+                Button("复制草稿") { copy(draft) }
+              } else {
+                Button("复制原文") { copy(entry.original) }.disabled(entry.original.isEmpty)
+              }
             }
           }
           stage(
@@ -342,6 +349,10 @@ private struct HistoryDetail: View {
       LabeledContent("上屏方式或状态", value: entry.insertion ?? "—")
       LabeledContent("上屏确认", value: seconds(entry.insertTime))
       LabeledContent("停录后总耗时", value: seconds(entry.total))
+      if let attempts = entry.attempts, let first = attempts.first, first.kind == .live, attempts.count > 1 {
+        LabeledContent("首次处理", value: (first.produced ? "成功 · " : "失败 · ") + seconds(first.seconds))
+        LabeledContent("累计处理等待", value: seconds(attempts.reduce(0) { $0 + $1.seconds }))
+      }
       if let time = entry.retryTime { LabeledContent("最近重试", value: seconds(time)) }
     }.padding(20).frame(width: 340)
   }

@@ -1,5 +1,6 @@
 import AppKit
 import Observation
+import VoxKeyKit
 
 struct HistoryEntry: Codable, Identifiable, Sendable {
   var id = UUID()
@@ -23,6 +24,35 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
   var failure: String?
   var skipped: Bool?
   var retryTime: Double?
+  // 仅供人工核对，不能用作润色、上屏或统计的原文。
+  var boundaryDraft: String?
+
+  // attempts 为空的旧记录无法推断首次结果。后续重试只追加明细，绝不反推首次成功。
+  struct Attempt: Codable, Sendable {
+    enum Kind: String, Codable, Sendable { case live, replay, original, speech, text }
+    let kind: Kind
+    let ended: Date
+    let seconds: Double
+    let recognized: Bool
+    let produced: Bool
+    let inserted: Bool?
+    let speechSeconds: Double?
+    let textSeconds: Double?
+    let metrics: SpeechDiagnostics.Metrics?
+  }
+  var attempts: [Attempt]?
+
+  mutating func record(_ kind: Attempt.Kind, elapsed: Double, succeeded: Bool,
+                       inserted: Bool? = nil, trace: SpeechDiagnostics? = nil) {
+    guard action == .dictation else { return }
+    let recognized = kind == .speech ? succeeded : !original.isEmpty
+    let attempt = Attempt(kind: kind, ended: Date(), seconds: max(0, elapsed),
+      recognized: recognized, produced: succeeded && !output.isEmpty, inserted: inserted,
+      speechSeconds: kind == .text || kind == .original ? nil : kind == .speech ? elapsed : speechTime,
+      textSeconds: kind == .speech ? nil : kind == .text ? elapsed : textTime, metrics: trace?.metrics)
+    if attempts == nil { attempts = [] }
+    attempts?.append(attempt)
+  }
 
   var audioURL: URL {
     URL.applicationSupportDirectory.appending(path: "VoxKey/Recordings/\(id.uuidString).wav")
@@ -35,6 +65,7 @@ struct HistoryEntry: Codable, Identifiable, Sendable {
     failure != nil || output.isEmpty || isUnconfirmedOrNotInserted
   }
   var status: String {
+    if boundaryDraft != nil { return "分段待核对" }
     if failure != nil {
       if !output.isEmpty { return "重试失败，已保留原结果" }
       return original.isEmpty ? "转写失败" : "文本处理失败"
@@ -345,9 +376,12 @@ extension HistoryStore {
     guard self.entry(id) != nil, busy.insert(id).inserted else { return }
     defer { busy.remove(id) }
     let start = Date()
+    let trace = entry.action == .dictation ? SpeechDiagnostics() : nil
+    var kind = HistoryEntry.Attempt.Kind.text
     do {
       switch choice {
       case .speech(let service):
+        kind = .speech
         let adapter = service.provider.makeAdapter()
         let capabilities = adapter.capabilities(for: service)
         if capabilities.requiresAPIKey,
@@ -360,12 +394,15 @@ extension HistoryStore {
         let words =
           capabilities.supportsHotwords ? (UserDefaults.standard.stringArray(forKey: "words") ?? []) : []
         let name = service.historyName
-        let text = try await adapter.recognize(
-          service: service, words: words,
-          audio: AsyncStream {
-            $0.yield(data)
-            $0.finish()
-          })
+        var context = SpeechContext(hotwords: words)
+        context.protectLiveDictation = entry.action == .dictation
+        let input = context
+        let text = try await SpeechDiagnostics.$current.withValue(trace) {
+          try await adapter.recognize(
+            service: service, words: words, context: input,
+            audio: AsyncStream { $0.yield(data); $0.finish() }, onPartial: nil)
+        }
+        if entry.action == .dictation && MoneyGuard.isBroken(text) { throw SpeechReview.amount }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
           throw VoxError("没有识别到语音")
         }
@@ -374,6 +411,7 @@ extension HistoryStore {
           ? CJKSpacing.apply(DictionaryStore.shared.applyReplacements(to: text)) : ""
         update(id) {
           $0.original = text
+          $0.boundaryDraft = nil
           $0.output = formattedOutput
           $0.speechModel = name
           $0.speechTime = Date().timeIntervalSince(start)
@@ -386,6 +424,7 @@ extension HistoryStore {
           $0.insertTime = nil
           $0.total = nil
           $0.retryTime = $0.speechTime
+          $0.record(.speech, elapsed: $0.speechTime ?? 0, succeeded: true, trace: trace)
         }
       case .text(let service, let skill, let prompt):
         let words = DictionaryStore.shared.prioritizedWords()
@@ -415,6 +454,7 @@ extension HistoryStore {
           $0.insertTime = nil
           $0.total = nil
           $0.retryTime = $0.textTime
+          $0.record(.text, elapsed: $0.textTime ?? 0, succeeded: true)
         }
       case .quickAsk(let service):
         let messages = QuickAskPrompts.conversationMessages(
@@ -442,6 +482,8 @@ extension HistoryStore {
       update(id) {
         $0.failure = error.localizedDescription
         $0.retryTime = Date().timeIntervalSince(start)
+        if $0.original.isEmpty, let draft = (error as? SpeechReview)?.boundaryDraft { $0.boundaryDraft = draft }
+        $0.record(kind, elapsed: $0.retryTime ?? 0, succeeded: false, trace: trace)
       }
     }
   }

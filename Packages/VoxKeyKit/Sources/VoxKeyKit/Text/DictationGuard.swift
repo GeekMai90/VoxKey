@@ -4,6 +4,7 @@ import Foundation
 public enum DictationGuardViolation: String, Equatable, Sendable {
   case assistantReply
   case excessiveExpansion
+  case incompleteTranscript
   case alteredURLOrEmail
   case fabricatedURLOrEmail
   case alteredNumber
@@ -17,6 +18,13 @@ public enum DictationGuardViolation: String, Equatable, Sendable {
 public struct DictationGuardResult: Equatable, Sendable {
   public let text: String
   public let violation: DictationGuardViolation?
+
+  public private(set) var restoredQuantity = false
+
+  fileprivate init(restoring text: String) {
+    self.init(text: text)
+    restoredQuantity = true
+  }
 
   public var didFallback: Bool { violation != nil }
 
@@ -134,6 +142,17 @@ public enum DictationGuard {
     protectedTerms: [String] = [],
     enableIntegrityGuard: Bool = true
   ) -> DictationGuardResult {
+    let result = assess(polished: polished, original: original, protectedTerms: protectedTerms,
+                        enableIntegrityGuard: enableIntegrityGuard)
+    guard enableIntegrityGuard, result.violation == .alteredNumber,
+      let restored = restoreQuantity(source: original, candidate: polished, terms: protectedTerms)
+    else { return result }
+    return DictationGuardResult(restoring: restored)
+  }
+
+  private static func assess(
+    polished: String, original: String, protectedTerms: [String], enableIntegrityGuard: Bool
+  ) -> DictationGuardResult {
     let cleaned = polished.trimmingCharacters(in: .whitespacesAndNewlines)
     let source = original.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleaned.isEmpty, !source.isEmpty else {
@@ -149,6 +168,18 @@ public enum DictationGuard {
       }
     }
 
+    // 其他位置的“应该是/不对”不授权模型改写、删除或对调金额。
+    if MoneyGuard.isBroken(cleaned) || !MoneyGuard.preserves(original: source, output: cleaned) {
+      return DictationGuardResult(text: original, violation: .alteredNumber)
+    }
+    let hasSelfCorrection = containsSelfCorrection(in: lowerSource)
+    let coverage = hasSelfCorrection ? removingOldQuantity(source) : source
+    if enableIntegrityGuard && coverage.count >= 24 && cleaned.count * 4 < coverage.count * 3
+      && TranscriptIntegrity.hasGap(coverage, in: cleaned)
+      && (coverage.count >= 60 || TranscriptIntegrity.compact(cleaned).isSubsequence(of: TranscriptIntegrity.compact(coverage))) {
+      return DictationGuardResult(text: original, violation: .incompleteTranscript)
+    }
+
     let sourceCount = meaningfulCount(source)
     let outputCount = meaningfulCount(cleaned)
     let maxAllowed =
@@ -162,8 +193,6 @@ public enum DictationGuard {
     guard enableIntegrityGuard else {
       return DictationGuardResult(text: cleaned)
     }
-
-    let hasSelfCorrection = containsSelfCorrection(in: lowerSource)
 
     // 1. 网址与邮箱防篡改 / 防虚构
     if let urlViolation = checkURLsAndEmails(
@@ -185,9 +214,41 @@ public enum DictationGuard {
 
     // 3. 数字、金额、百分比与长号段防篡改 / 防虚构
     if let numberViolation = checkNumbers(
-      original: source, polished: cleaned, hasSelfCorrection: hasSelfCorrection)
+      original: MoneyGuard.normalized(source), polished: MoneyGuard.normalized(cleaned),
+      hasSelfCorrection: hasSelfCorrection)
     {
       return DictationGuardResult(text: original, violation: numberViolation)
+    }
+
+    // 改口只允许合并明示的旧数量。其他条件仍需按顺序比较，不能只看数字集合。
+    let quantities = facts(source, collapseCorrection: hasSelfCorrection)
+    let revised = facts(cleaned, collapseCorrection: hasSelfCorrection)
+    // 口语的“一个”可以是冠词。仅在润色时允许删去，明确写出的数字仍受上面的数字检查保护。
+    if quantities != revised && !(source.contains("一个") &&
+      quantities.filter({ $0 != "1个" }) == revised.filter({ $0 != "1个" }) &&
+      revised.count < quantities.count) {
+      return DictationGuardResult(text: original, violation: .alteredNumber)
+    }
+    let before = negations(source), after = negations(cleaned)
+    if before == after, !before.isEmpty, movedNegation(source, cleaned) {
+      return DictationGuardResult(text: original, violation: .negationDropped)
+    }
+    if before != after {
+      // 保留已有的单条件同义改写，但不能凭其他句中的否定词放行。
+      let compact = TranscriptIntegrity.compact(cleaned)
+      let hide = before == ["不要"] && after.isEmpty &&
+        TranscriptIntegrity.compact(source.replacingOccurrences(of: "不要显示", with: "隐藏")) == compact
+      let correction = before == ["不"] && after.isEmpty && source.hasPrefix("不是")
+        && source.components(separatedBy: "，是").count == 2
+        && source.components(separatedBy: "，是").last.map {
+          let revision = TranscriptIntegrity.compact($0)
+          return revision.count >= 2 && compact.contains(revision)
+            && !compact.contains(TranscriptIntegrity.compact(String(source.dropFirst(2).prefix { $0 != "，" })))
+        } == true
+      if !hide && !correction {
+        return DictationGuardResult(text: original, violation:
+          before.count < after.count ? .negationFabricated : .negationDropped)
+      }
     }
 
     // 4. 否定极性反转防护（自修正语句不做严格拦截）
@@ -205,6 +266,144 @@ public enum DictationGuard {
     }
 
     return DictationGuardResult(text: cleaned)
+  }
+
+  // 日期、比例、数量均保留单位、次序与重复次数。金额另由 MoneyGuard 精确核对。
+  private static let fact = try! NSRegularExpression(
+    pattern: #"(百分之)?([负−-]?(?:\d+(?:,\d{3})*(?:\.\d+)?|[零〇一二两三四五六七八九十百千万亿点]+))\s*(%|％|年|月|日|号|台|件|套|份|本|个|人|次|天|周|小时|分钟|千克|公斤|公里|厘米|毫米|米|吨|页|条|组|批|箱|张|辆|只|支|部|块|项|万台|万件|万人)?"#)
+  private static let correction = try! NSRegularExpression(
+    pattern: #"(\d{1,6})\s*(台|件|套|个|份|本|人|次|天)[\s，,。]*(?:(?:呃|嗯)[\s，,。]*)?(?:(?:不对|我?说错了|应该是|改成|更正为|我是说|准确来说|哦不)[\s，,。]*)+(?=\d{1,6}\s*\2)"#)
+  private static let quantity = try! NSRegularExpression(
+    pattern: #"(?<![\d.+%负\-])\d{1,6}[ \t]*(台|件|套|份|本|个|人|次)(?:[\s，,。]*(?:对|不对|说错了|更正为|应该是|改成|我是说)(?:[\s，,。]*应该是)?[\s，,。]*\d{1,6}[ \t]*\1)?"#)
+  private static let negatives = try! NSRegularExpression(
+    pattern: #"不允许|不要求|不需要|不可以|不要|不能|不得|不必|无需|无须|禁止|切勿|不(?!对[，,。\s]|对$)|没有|没|未|别(?!人)|勿|(?i:(?<![a-z])(?:not|never|cannot|don't|can't)(?![a-z]))"#)
+
+  // 只在比较时统一常见的单位年限。“三年”与“3 年”不能让其他已核对的局部修复失效。
+  private static let singleYear = try! NSRegularExpression(
+    pattern: #"(?<![\d零〇一二两三四五六七八九十百千万亿点])[一二两三四五六七八九](?=\s*年)"#)
+
+  private static let echoedYear = try! NSRegularExpression(
+    pattern: #"(?<![\d.])([1-9])\s*年([，。]\s*([一二两三四五六七八九])\s*年)(?=[，。；]|$)"#)
+
+  private static func comparisonText(_ text: String) -> String {
+    let normalized = MoneyGuard.normalized(text).replacingOccurrences(
+      of: #"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)"#, with: "$1年$2月$3日", options: .regularExpression)
+    let result = NSMutableString(string: normalized)
+    // 仅认同值的混写复述，如“3年。三年，”。“三年后”另有含义，必须单独保留。
+    for item in echoedYear.matches(in: normalized, range: NSRange(normalized.startIndex..., in: normalized)).reversed() {
+      if let number = parseChineseNumber(result.substring(with: item.range(at: 3))),
+        String(Int(number)) == result.substring(with: item.range(at: 1)) {
+        result.deleteCharacters(in: item.range(at: 2))
+      }
+    }
+    let value = result as String
+    for item in singleYear.matches(in: value, range: NSRange(value.startIndex..., in: value)).reversed() {
+      if let number = parseChineseNumber(result.substring(with: item.range)) {
+        result.replaceCharacters(in: item.range, with: String(Int(number)))
+      }
+    }
+    return result as String
+  }
+
+  private static func removingOldQuantity(_ text: String) -> String {
+    correction.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+  }
+
+  private static func facts(_ text: String, collapseCorrection: Bool) -> [String] {
+    var value = comparisonText(text)
+    if collapseCorrection {
+      value = removingOldQuantity(value)
+    }
+    let ns = value as NSString
+    return fact.matches(in: value, range: NSRange(location: 0, length: ns.length)).compactMap {
+      guard $0.range(at: 1).location != NSNotFound || $0.range(at: 3).location != NSNotFound else { return nil }
+      let raw = ns.substring(with: $0.range(at: 2)).replacingOccurrences(of: ",", with: "")
+      let unit = $0.range(at: 3).location == NSNotFound ? "%" : ns.substring(with: $0.range(at: 3))
+      let sign = raw.first.map { "负−-".contains($0) } == true ? "-" : ""
+      let body = String(raw.dropFirst(sign.count))
+      let number = Decimal(string: body, locale: Locale(identifier: "en_US_POSIX")).map { NSDecimalNumber(decimal: $0).stringValue }
+        ?? parseChineseNumber(body).map { NSDecimalNumber(value: $0).stringValue } ?? body
+      return sign + number + ($0.range(at: 1).location != NSNotFound || unit == "％" ? "%" : unit)
+    }
+  }
+
+  // 复核不是润色。保留改口前后的原话，不允许用一份看似完整的新稿覆盖有冲突的原稿。
+  static func agreesWithRecognition(_ source: String, _ candidate: String, prefix: Bool = false) -> Bool {
+    guard !source.isEmpty, source != candidate else { return true }
+    // 仅当新增内容确实位于定稿正文之后才允许多出条件；不能让一句中间插入的“不”冒充新尾句。
+    func agrees(_ a: [String], _ b: [String]) -> Bool {
+      if a == b { return true }
+      guard prefix, b.starts(with: a) else { return false }
+      return TranscriptIntegrity.compact(comparisonText(candidate))
+        .hasPrefix(TranscriptIntegrity.compact(comparisonText(source)))
+    }
+    let before = negations(source)
+    guard agrees(before, negations(candidate)), before.isEmpty || !movedNegation(source, candidate),
+      agrees(facts(source, collapseCorrection: false), facts(candidate, collapseCorrection: false))
+    else { return false }
+    if !prefix {
+      guard MoneyGuard.values(source) == MoneyGuard.values(candidate),
+        checkNumbers(original: comparisonText(source), polished: comparisonText(candidate),
+                     hasSelfCorrection: false) == nil else { return false }
+    }
+    return true
+  }
+
+  // 正反问句本身没有否定断言。“能不能”后的真正否定条件仍需单独检查。
+  private static let question = try! NSRegularExpression(pattern: #"([\p{Han}])不\1|有没有"#)
+  private static func negations(_ text: String) -> [String] {
+    let value = question.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text), withTemplate: " ")
+    return extractNormalizedMatches(negatives, in: value).map { $0 == "没有" ? "没" : $0 }
+  }
+
+  // 否定词数量没变，但除它之外正文完全一样，说明否定的对象变了。
+  private static func movedNegation(_ source: String, _ output: String) -> Bool {
+    func stripped(_ text: String) -> String {
+      TranscriptIntegrity.compact(negatives.stringByReplacingMatches(
+        in: text, range: NSRange(text.startIndex..., in: text), withTemplate: ""))
+    }
+    let a = source.replacingOccurrences(of: "没有", with: "没")
+    let b = output.replacingOccurrences(of: "没有", with: "没")
+    return TranscriptIntegrity.compact(a) != TranscriptIntegrity.compact(b) && stripped(a) == stripped(b)
+  }
+
+  /// 两边都能唯一定位同一个数量短语时，原样放回整处改口。不能依据“对，应该是”猜测漏掉了“不”。
+  private static func restoreQuantity(source: String, candidate: String, terms: [String]) -> String? {
+    func spans(_ text: String) -> [Range<String.Index>] {
+      quantity.matches(in: text, range: NSRange(text.startIndex..., in: text)).compactMap {
+        Range($0.range, in: text)
+      }
+    }
+    func compact(_ text: Substring) -> String {
+      String(text.filter { !$0.isWhitespace && !"，。；、".contains($0) })
+    }
+    let before = spans(source), after = spans(candidate)
+    guard !before.isEmpty, before.count == after.count else { return nil }
+    let changed = zip(before, after).filter { compact(source[$0]) != compact(candidate[$1]) }
+    guard changed.count == 1, let (a, b) = changed.first,
+      source[a].last == candidate[b].last else { return nil }
+    // 避免把不同条目的数字拼到一起。短锚点、重复锚点、单位改变和多处争议一律整篇回退。
+    let left = String(compact(source[..<a.lowerBound]).suffix(5))
+    let right = String(compact(source[a.upperBound...]).prefix(5))
+    let raw = compact(source[...]), output = compact(candidate[...])
+    guard left.count >= 4, right.count >= 4,
+      compact(candidate[..<b.lowerBound]).hasSuffix(left),
+      compact(candidate[b.upperBound...]).hasPrefix(right),
+      [left, right].allSatisfy({ key in
+        [raw, output].allSatisfy { $0.range(of: key) == $0.range(of: key, options: .backwards) }
+      }) else { return nil }
+
+    let fixed = candidate.replacingCharacters(in: b, with: source[a])
+    let src = comparisonText(source), dst = comparisonText(fixed)
+    guard extractNumericTokens(in: src) == extractNumericTokens(in: dst),
+      facts(source, collapseCorrection: false) == facts(fixed, collapseCorrection: false), negations(source) == negations(fixed),
+      extractVersionsAndIPs(in: source) == extractVersionsAndIPs(in: fixed),
+      checkURLsAndEmails(original: source, polished: fixed, hasSelfCorrection: false) == nil,
+      !hasAlteredProtectedTerm(original: source, polished: fixed, terms: terms),
+      !TranscriptIntegrity.hasGap(src, in: dst) else { return nil }
+    let checked = assess(polished: fixed, original: source, protectedTerms: terms,
+                         enableIntegrityGuard: true)
+    return checked.didFallback ? nil : checked.text
   }
 
   public static func maxOutputTokens(for original: String) -> Int {
@@ -293,11 +492,32 @@ public enum DictationGuard {
     let polHasChineseNumerals = polishedBody.contains { chineseNumeralChars.contains($0) }
 
     // A. 检查原文中的阿拉伯数字是否被润色篡改或丢弃
-    if !hasSelfCorrection && !origTokens.isEmpty {
+    if !origTokens.isEmpty {
+      // “120 台，不对，应该是 128 台”只允许略去 120，不影响同段其他数字。
+      let ranges = hasSelfCorrection ? arabicNumberRegex.matches(in: originalBody,
+        range: NSRange(originalBody.startIndex..., in: originalBody)).map(\.range) : []
       let polChineseValues = polHasChineseNumerals ? extractChineseNumericValues(in: polishedBody) : []
-      for orig in origTokens {
-        if matchesAnyToken(orig, in: polTokens) {
-          continue
+      for (index, orig) in origTokens.enumerated() {
+        if matchesAnyToken(orig, in: polTokens) { continue }
+        if index + 1 < ranges.count, !orig.isPercent, !orig.isLongIdentifier,
+          matchesAnyToken(origTokens[index + 1], in: polTokens) {
+          let start = NSMaxRange(ranges[index])
+          let between = (originalBody as NSString).substring(with:
+            NSRange(location: start, length: ranges[index + 1].location - start))
+          if between.count <= 24, between.range(
+            of: #"^\s*(?:台|个|件|套|点|分|天|人|次|份|本)?[\s，,。]*(?:(?:呃|嗯)[\s，,。]*)?(?:(?:不对|我?说错了|应该是|改成|更正为|我是说|准确来说|哦不|no wait|i mean)[\s，,。]*)+$"#,
+            options: [.regularExpression, .caseInsensitive]) != nil {
+            let gap = between.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let unit = gap.first, "台个件套点分天人次份本".contains(unit) {
+              let after = (originalBody as NSString).substring(from: NSMaxRange(ranges[index + 1]))
+              let revised = origTokens[index + 1].raw + String(unit)
+              let compact = String(polishedBody.filter { !$0.isWhitespace })
+              guard after.trimmingCharacters(in: .whitespacesAndNewlines).first == unit,
+                compact.range(of: #"(?<![\d.])"# + NSRegularExpression.escapedPattern(for: revised),
+                              options: .regularExpression) != nil else { return .alteredNumber }
+            }
+            continue
+          }
         }
         // 允许极少数等价的中文数字写法（如 10 -> 十），但长号段（手机号/订单号等 >=7 位整数）与百分比必须保留精确阿拉伯数字。
         if !orig.isLongIdentifier && !orig.isPercent,
@@ -450,7 +670,7 @@ public enum DictationGuard {
     return values
   }
 
-  private static func parseChineseNumber(_ text: String) -> Double? {
+  static func parseChineseNumber(_ text: String) -> Double? {
     guard !text.isEmpty else { return nil }
     let digits: [Character: Double] = [
       "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3,

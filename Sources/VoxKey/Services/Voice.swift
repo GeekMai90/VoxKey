@@ -32,6 +32,9 @@ struct HUDNotice: Equatable {
       return Self(title: "未检测到语音")
     }
     let title: String
+    if error is SpeechReview {
+      return Self(title: message, seconds: 12)
+    }
     if message.hasPrefix("请先在模型服务") {
       return Self(title: "请检查模型配置", useOriginal: hasOriginal && action == .dictation,
         modelSettings: true, seconds: 8)
@@ -624,7 +627,8 @@ struct HUDNotice: Equatable {
     }
     self.forcedModeID = forcedModeID
     self.modeManuallyLocked = forcedModeID != nil
-    let trace = replay ? nil : SpeechDiagnostics()
+    let trace = replay && action != .dictation ? nil : SpeechDiagnostics()
+    let attemptKind: HistoryEntry.Attempt.Kind = useOriginal ? .original : replay ? .replay : .live
     let capture = Capture()
     capture.diagnostics = trace
     if !replay { mic = capture }
@@ -642,6 +646,9 @@ struct HUDNotice: Equatable {
         }
         history.busy.remove(recordID)
       }
+      let overlap = action == .dictation && !replay && !demoMode && !useOriginal && testCompletion == nil
+        ? DictationPolishOverlap() : nil
+      defer { overlap?.cancel() }
       var textStart: Date?
       var promptContext = PromptContextSnapshot(
         clipboardText: (!replay && !demoMode && action == .dictation)
@@ -904,6 +911,7 @@ struct HUDNotice: Equatable {
                   sampleRate: speechCapabilities.sampleRate
                 )
               }
+              overlap?.captureDrained()
               let drainMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
               performanceLogger.info("Capture drained after stop in \(drainMS) ms")
             }
@@ -942,6 +950,7 @@ struct HUDNotice: Equatable {
                 forMode: finalInitialModeID, matchingContext: speechContext.texts)
               speechContext.hotwords = TokenEstimate.fitHotwords(refreshed).kept
             }
+            speechContext.protectLiveDictation = !demoMode
             speechContext.accuracyFirstOverride = activeMode?.speechLanguage.usesNonStreamMultilingual
             promptContext.screenText = speechContext.texts.joined(separator: "\n")
           }
@@ -956,10 +965,43 @@ struct HUDNotice: Equatable {
             var lastModeID: UUID?
             var lastRawFull = ""
           }
+          if let overlap, speechContext.protectLiveDictation,
+            speechContext.accuracyFirstOverride != true, let pid = initialFrontApp?.processIdentifier
+          {
+            let snapshot = promptContext
+            overlap.configure { [weak self] text in
+              guard let self, self.generation == id, self.phase == .processing,
+                let activeMode = self.activeMode, !IsSecureEventInputEnabled(),
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+              let store = ModeStoreModel.load()
+              // 触发词、跨应用和外部文本转换必须等最终路由，避免错发给别的模型。
+              guard let mode = store.mode(id: activeMode.id), mode == activeMode,
+                mode.llmPolishEnabled, mode.polishGuardEnabled,
+                self.modeManuallyLocked || store.matchTriggerWord(in: text) == nil,
+                let prompt = mode.resolvedPrompt(in: PromptLibraryModel.load()),
+                !prompt.transformsExternalText,
+                !ShortDictation.evaluateSkip(
+                  .dictation, text: text, threshold: mode.shortDictationThreshold,
+                  smartSkipEnabled: mode.smartPolishSkipEnabled).shouldSkip
+              else { return nil }
+              let target = Destination()
+              guard target.pid == pid, !target.secure,
+                let services = try? AIServiceStore.load(),
+                let service = mode.textServiceID.flatMap({ key in
+                  services.textServices.first { $0.id == key }
+                }) ?? services.activeTextService, service.isConfigured else { return nil }
+              var context = snapshot
+              context.vocabulary = DictionaryStore.shared.prioritizedWords(forMode: mode.id)
+              return DictationPolishRequest(
+                text: text, mode: mode, prompt: prompt, service: service, context: context, pid: pid)
+            }
+          }
           let previewCache = PreviewFormatCache()
           let onPartial: @Sendable (SpeechPartialTranscript) -> Void = { [weak self] partial in
             Task { @MainActor [weak self] in
               guard let self, self.generation == id else { return }
+              overlap?.observe(partial)
+              if partial.polishOnly { return }
               let rawFull = partial.fullText
               let currentModeID = action == .dictation ? self.activeMode?.id : nil
               guard rawFull != previewCache.lastRawFull || currentModeID != previewCache.lastModeID
@@ -1031,6 +1073,7 @@ struct HUDNotice: Equatable {
               onPartial: !replay ? onPartial : nil)
           } catch {
             try Task.checkCancellation()
+            overlap?.cancel()
             // 识别流已提前结束：立刻停止向无消费者的 AsyncStream 继续灌入音频，避免双倍 PCM 内存占用。
             streamConsumerClosed = true
             keepAlive?.cancel()
@@ -1038,10 +1081,9 @@ struct HUDNotice: Equatable {
             // 网络提前断开或触发服务端超时时，继续接收完整本地音频直到松键。
             await forward?.value
             try Task.checkCancellation()
-            let canAutoRecover =
-              !replay && self.audio.count >= speechCapabilities.minimumAudioBytes
-              && ((error as? VoxError)?.retryable != false)
-            if canAutoRecover {
+            let recovery = SpeechRecoveryPolicy.action(for: error,
+              exhausted: replay || self.audio.count < speechCapabilities.minimumAudioBytes)
+            if recovery == .recoverMissing || recovery == .retryTransport {
               trace?.retrying()
               recoveringSpeech = true
               let recoveryStart = ContinuousClock.now
@@ -1069,6 +1111,8 @@ struct HUDNotice: Equatable {
               throw error
             }
           }
+          if action == .dictation && MoneyGuard.isBroken(text) { throw SpeechReview.amount }
+          overlap?.finishRecognition(text)
           let asrWaitAfterStop = Date().timeIntervalSince(self.processingStarted)
           let capturedAudioDuration =
             Double(self.audio.count) / Double(speechCapabilities.bytesPerSecond)
@@ -1088,6 +1132,7 @@ struct HUDNotice: Equatable {
           if action != .voiceCommand {
             history.update(recordID) {
               $0.original = text
+              $0.boundaryDraft = nil
               $0.speechTime = asrWaitAfterStop
               if action == .editSelection && !editSelectionSource.isEmpty {
                 $0.selectedSource = editSelectionSource
@@ -1201,6 +1246,7 @@ struct HUDNotice: Equatable {
           }
         let skipShort = skipDecision.shouldSkip
         let shouldPolish = action == .dictation && !llmPolishDisabled && !skipShort && !useOriginal
+        if !shouldPolish { overlap?.cancel() }
         let modeDisplayName = resolvedMode.name.isEmpty ? "默认模式" : resolvedMode.name
 
         history.update(recordID) {
@@ -1388,16 +1434,24 @@ struct HUDNotice: Equatable {
           let protectedTermsArg = action == .dictation ? promptContext.vocabulary : []
           let polishGuardEnabledArg = action == .dictation ? resolvedMode.polishGuardEnabled : true
           let currentOriginal = workingOriginal
-          let currentPolishTask = Task<String, Error> {
-            try await action.process(
-              currentOriginal,
-              promptText: promptText,
-              service: textService,
-              promptItem: promptItemArg,
-              promptContext: promptContextArg,
-              protectedTerms: protectedTermsArg,
-              polishGuardEnabled: polishGuardEnabledArg
-            )
+          let currentPolishTask: Task<String, Error>
+          if let overlap, let promptItemArg, let promptContextArg, let destination {
+            let final = DictationPolishRequest(
+              text: currentOriginal, mode: resolvedMode, prompt: promptItemArg,
+              service: textService, context: promptContextArg, pid: destination.pid)
+            currentPolishTask = overlap.take(matching: final) ?? Task { try await final.run() }
+          } else {
+            currentPolishTask = Task {
+              try await action.process(
+                currentOriginal,
+                promptText: promptText,
+                service: textService,
+                promptItem: promptItemArg,
+                promptContext: promptContextArg,
+                protectedTerms: protectedTermsArg,
+                polishGuardEnabled: polishGuardEnabledArg
+              )
+            }
           }
           polishTask = currentPolishTask
           defer {
@@ -1439,6 +1493,10 @@ struct HUDNotice: Equatable {
           text = TrailingPunctuationTrimmer.trimIfNeeded(
             spaced, bundle: app, isSearchField: destination?.isSearchField == true,
             enabled: resolvedMode.trimTrailingPeriod)
+          if !(resolvedPromptItem?.transformsExternalText ?? false)
+            && (MoneyGuard.isBroken(text) || !MoneyGuard.preserves(original: workingOriginal, output: text)) {
+            throw SpeechReview.amount
+          }
           if !replay && !demoMode {
             DictionaryStore.shared.recordUsage(in: text, modeID: resolvedMode.id)
           }
@@ -1475,6 +1533,9 @@ struct HUDNotice: Equatable {
         let elapsed = Date().timeIntervalSince(processingStarted)
         history.update(recordID) {
           $0.total = elapsed
+          if action == .dictation && !demoMode {
+            $0.record(attemptKind, elapsed: elapsed, succeeded: true, inserted: insertion == .inserted, trace: trace)
+          }
           if action != .ask && !demoMode {
             $0.insertTime = Date().timeIntervalSince(insertStart)
             if insertion == .inserted {
@@ -1487,6 +1548,9 @@ struct HUDNotice: Equatable {
           }
         }
         let finishMS = Int(Date().timeIntervalSince(processingStarted) * 1000)
+        if action == .dictation && !demoMode && !replay && !useOriginal {
+          trace?.dictationFinished(ms: finishMS, succeeded: true)
+        }
         performanceLogger.info("Output handling finished after stop in \(finishMS) ms")
         if insertion == .inserted {
           if action == .dictation, let destination {
@@ -1530,8 +1594,12 @@ struct HUDNotice: Equatable {
           testCompletion(nil, error.localizedDescription)
           return
         }
+        overlap?.cancel()
+        let draft = (error as? SpeechReview)?.boundaryDraft
+        if let draft { latestPartialTranscript = draft }
         if action != .voiceCommand {
           history.update(recordID) {
+            if let draft { $0.boundaryDraft = draft }
             $0.failure = error.localizedDescription
             if hasEnteredProcessing {
               $0.total = Date().timeIntervalSince(processingStarted)
@@ -1540,6 +1608,10 @@ struct HUDNotice: Equatable {
               $0.total = nil
             }
             if let textStart { $0.textTime = Date().timeIntervalSince(textStart) }
+            if action == .dictation && !demoMode, let elapsed = $0.total {
+              $0.record(attemptKind, elapsed: elapsed, succeeded: false, trace: trace)
+              if attemptKind == .live { trace?.dictationFinished(ms: Int(elapsed * 1000), succeeded: false) }
+            }
           }
         }
         VoiceCommandCoordinator.shared.cancelSession()

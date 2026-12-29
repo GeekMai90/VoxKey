@@ -4,6 +4,38 @@ import Testing
 
 @Suite("流式收尾和分段恢复")
 struct SpeechRecoveryTests {
+  @Test("长听写仅提前润色使用前段终稿，预览和最终识别各自保持原有内容")
+  func polishPrefix() async throws {
+    let updates = AsyncStream<SpeechPartialTranscript>.makeStream()
+    let body = Data(repeating: 8, count: 52 * 32000)
+    let tail = Data(repeating: 3, count: 2 * 32000)
+    var it = AsyncStream<Data> { $0.yield(tail); $0.finish() }.makeAsyncIterator()
+    let result = try await DoubaoSpeechProviderAdapter.recognizeStream(
+      firstChunk: body, iterator: &it, adaptive: true, keepShortTail: true,
+      onPartial: { updates.continuation.yield($0) }
+    ) { index, stream, _, partial in
+      for await _ in stream {}
+      if index == 0 {
+        partial(.init(interim: "旧字幕"))
+        return "前段终稿。"
+      }
+      // 模拟第二段持续送来字幕，等待第一段任务交还终稿。
+      for _ in 0..<15 {
+        partial(.init(interim: "后段"))
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      return "后段最终文字。"
+    }
+    updates.continuation.finish()
+    var sawFinalPrefix = false
+    for await update in updates.stream where update.polishText == "前段终稿。后段" {
+      #expect(update.fullText == "旧字幕后段")
+      sawFinalPrefix = true
+    }
+    #expect(sawFinalPrefix)
+    #expect(result == "前段终稿。后段最终文字。")
+  }
+
   @Test("按分段时长分档，有进展可延期但不超过 15 秒")
   func deadline() {
     let start = ContinuousClock.now
@@ -242,5 +274,405 @@ struct QuietTailTests {
       let recovered = try await plan.recover { _ in throw VoxError.emptyTranscript }
       #expect(recovered == "前35秒完整识别的正文")
     }
+  }
+}
+
+@Suite("实时听写异常恢复")
+struct SpeechStreamRaceTests {
+  private static let prefix = Data(repeating: 7, count: 48_000)
+  private static let tail = Data(repeating: 19, count: 3_202)
+
+  @Test("发送积压和阻塞必须同时成立，提前终帧不得接收")
+  func thresholds() {
+    let watch = SpeechFinishWatch()
+    watch.protect()
+    #expect(watch.prematureFinal)
+    watch.uploaded(6400)
+    #expect(!watch.stalled(bytes: 54_400))
+    let later = ContinuousClock.now + .seconds(1)
+    #expect(!watch.stalled(bytes: 54_398, now: later))
+    #expect(watch.stalled(bytes: 54_400, now: later))
+    watch.uploaded(80_000)
+    #expect(watch.stalled(bytes: 86_400, now: later + .seconds(2)))
+    watch.sendingTail()
+    #expect(!watch.prematureFinal)
+    watch.responded()
+    #expect(!watch.shouldRecover(sealedAt: .now))
+    #expect(!watch.stalled(bytes: 86_400, now: later + .seconds(2)))
+  }
+
+  @Test("主连接正常时不重传，静音也不启动备用")
+  func healthy() async throws {
+    let watch = SpeechFinishWatch()
+    let text = try await SpeechStreamRace.recognize(
+      AsyncStream { $0.yield(Self.prefix); $0.finish() }, primary: watch
+    ) { input, _, backup in
+      #expect(!backup)
+      for await _ in input {}
+      return "完整原文"
+    }
+    #expect(text == "完整原文")
+    #expect(!watch.backupStarted)
+    let quiet = SpeechFinishWatch()
+    _ = try await SpeechStreamRace.recognize(
+      AsyncStream { $0.yield(Data(count: 48_000)); $0.finish() }, primary: quiet
+    ) { input, _, _ in
+      for await _ in input {}
+      try await Task.sleep(for: .milliseconds(1650))
+      return "原连接"
+    }
+    #expect(!quiet.backupStarted)
+  }
+
+  @Test("录音中积压后备用流从头追赶，继续完整接收最后一个不满包的尾音")
+  func catchUp() async throws {
+    let watch = SpeechFinishWatch()
+    let pipe = AsyncStream<Data>.makeStream()
+    let sender = Task {
+      pipe.continuation.yield(Self.prefix.prefix(32_000))
+      try await Task.sleep(for: .milliseconds(950))
+      pipe.continuation.yield(Self.prefix.suffix(16_000))
+      try await Task.sleep(for: .milliseconds(100))
+      pipe.continuation.yield(Self.tail)
+      pipe.continuation.finish()
+    }
+    let text = try await SpeechStreamRace.recognize(pipe.stream, primary: watch) { input, _, backup in
+      var audio = Data()
+      for await chunk in input { audio.append(chunk) }
+      #expect(audio == Self.prefix + Self.tail)
+      if !backup { try await Task.sleep(for: .seconds(3)) }
+      return backup ? "完整结果含尾音" : "主连接"
+    }
+    try await sender.value
+    #expect(text == "完整结果含尾音")
+    #expect(watch.backupStarted)
+  }
+
+  @Test("收尾停滞时启动备用，空结果不能抢先覆盖有效结果", arguments: [true, false])
+  func slowFinish(emptyBackup: Bool) async throws {
+    let watch = SpeechFinishWatch()
+    let trace = SpeechDiagnostics()
+    let text = try await SpeechDiagnostics.$current.withValue(trace) {
+      try await SpeechStreamRace.recognize(
+        AsyncStream { $0.yield(Self.tail); $0.finish() }, primary: watch
+      ) { input, _, backup in
+      var audio = Data()
+      for await chunk in input { audio.append(chunk) }
+      #expect(audio == Self.tail)
+      if backup { return emptyBackup ? "  " : "备用完整终帧" }
+      try await Task.sleep(for: .milliseconds(1800))
+      return "原完整终帧"
+      }
+    }
+    #expect(trace.metrics.backupStarts == 1)
+    #expect(trace.metrics.backupWins == (emptyBackup ? 0 : 1))
+    #expect(trace.metrics.backupFailures == (emptyBackup ? 1 : 0))
+    #expect(trace.metrics.bothFailed == 0)
+    #expect(watch.backupStarted)
+    #expect(text == (emptyBackup ? "原完整终帧" : "备用完整终帧"))
+  }
+
+  @Test("未结束时的提前结果和取消都不能上屏", arguments: [true, false])
+  func abort(cancel: Bool) async {
+    let pipe = AsyncStream<Data>.makeStream()
+    let task = Task {
+      try await SpeechStreamRace.recognize(pipe.stream, primary: SpeechFinishWatch()) { _, _, _ in
+        if cancel { try await Task.sleep(for: .seconds(5)) }
+        return "截断文字"
+      }
+    }
+    if cancel { task.cancel() }
+    defer { pipe.continuation.finish() }
+    do {
+      _ = try await task.value
+      Issue.record("不应返回截断文字")
+    } catch {
+      if cancel { #expect(error is CancellationError) }
+      else { #expect(error is VoxError) }
+    }
+  }
+
+  @Test("双路失败只发起一次备用请求，不接受临时文字")
+  func bothFailed() async {
+    let watch = SpeechFinishWatch()
+    let trace = SpeechDiagnostics()
+    do {
+      _ = try await SpeechDiagnostics.$current.withValue(trace) {
+        try await SpeechStreamRace.recognize(
+        AsyncStream { $0.yield(Self.tail); $0.finish() }, primary: watch
+      ) { input, _, backup in
+        for await _ in input {}
+        if backup { throw VoxError("备用连接中断") }
+        try await Task.sleep(for: .milliseconds(1800))
+        throw VoxError("原连接中断")
+      }
+      }
+      Issue.record("双路失败必须抛错")
+    } catch {
+      #expect(trace.metrics.bothFailed == 1 && trace.metrics.backupFailures == 1)
+      #expect(watch.backupStarted)
+      #expect(error is VoxError)
+    }
+  }
+}
+
+@Suite("实时听写自然切段的短尾音")
+struct ShortTailTests {
+  @Test("短尾音合回原段，超过窗口则按原切点分段，字节顺序不变",
+        arguments: [0, 1600, 16160, 25598, 25600, 48000, 54442, 57598, 57600, 70398, 70400, 80000])
+  func tail(size: Int) async throws {
+    let body = Data(repeating: 5, count: 34 * 32000)
+    let gap = Data(count: 32000)
+    let tail = Data((0..<size).map { UInt8(truncatingIfNeeded: $0 / 13) })
+    let stream = AsyncStream<Data> { pipe in
+      pipe.yield(gap)
+      for start in stride(from: 0, to: size, by: 3100) {
+        pipe.yield(tail.subdata(in: start..<min(start + 3100, size)))
+      }
+      pipe.finish()
+    }
+    var it = stream.makeAsyncIterator()
+    let merged = size < 57600
+    let result = try await DoubaoSpeechProviderAdapter.recognizeStream(
+      firstChunk: body, iterator: &it, adaptive: true, keepShortTail: true, onPartial: nil
+    ) { index, input, _, _ in
+      var received = Data()
+      for await chunk in input { received.append(chunk) }
+      let expected = index == 0 ? body + gap + (merged ? tail : Data()) : tail
+      #expect(received == expected)
+      return index == 0 ? (merged ? "正文尾字" : "正文") : "尾字"
+    }
+    #expect(result == "正文尾字")
+  }
+
+  @Test("继续说话时保留 52 秒硬切，尾段失败仅补传缺失音频")
+  func hardCut() async throws {
+    let tail = Data(repeating: 4, count: 16160)
+    var it = AsyncStream<Data> { $0.yield(tail); $0.finish() }.makeAsyncIterator()
+    do {
+      _ = try await DoubaoSpeechProviderAdapter.recognizeStream(
+        firstChunk: Data(repeating: 1, count: 52 * 32000), iterator: &it,
+        adaptive: true, keepShortTail: true, onPartial: nil
+      ) { index, input, _, _ in
+        for await _ in input {}
+        if index == 1 { throw VoxError("断开") }
+        return "正文"
+      }
+      Issue.record("缺段时不能直接上屏")
+    } catch let plan as SpeechSegmentRecovery {
+      let result = try await plan.recover { data in
+        #expect(data == tail)
+        return "尾字"
+      }
+      #expect(result == "正文尾字")
+    }
+  }
+}
+
+@Suite("听写并行补救预算")
+struct RecoveryBudgetTests {
+  @Test("最近握手和上传按当前包数折算，单次异常值不污染中位数，五分钟后重置")
+  func replayEstimate() {
+    let timing = BackupTiming()
+    let t = ContinuousClock.now
+    #expect(timing.estimate(handshakeMS: 240, uploadMS: 1040, packets: 260, now: t) == 1280)
+    #expect(timing.estimate(handshakeMS: 260, uploadMS: 40, packets: 10, now: t) == 290)
+    #expect(timing.estimate(handshakeMS: 5000, uploadMS: 500, packets: 10, now: t) == 300)
+    #expect(timing.estimate(handshakeMS: 90, uploadMS: 40, packets: 10, now: t + .seconds(301)) == 130)
+  }
+
+  @Test("中间段等待正常终帧，尾段优先；无响应与尾包堵塞仍快速补救")
+  func rollingBudget() {
+    let t = ContinuousClock.now
+    let watch = SpeechFinishWatch()
+    watch.finish(bytes: 1_666_782, rolling: true)
+    defer { watch.stop() }
+    #expect(watch.shouldRecover(sealedAt: t, now: t + .milliseconds(1200)))
+    watch.responded(now: t)
+    #expect(watch.shouldRecover(sealedAt: t, now: t + .milliseconds(1200)))
+    watch.sentTail(replayMS: 1500, now: t)
+    #expect(watch.recoveryWindow.rolling)
+    #expect(!watch.shouldRecover(sealedAt: t, now: t + .milliseconds(3190)))
+    #expect(watch.shouldRecover(sealedAt: t, now: t + .milliseconds(4400)))
+    watch.responded(confirmed: true, now: t + .milliseconds(4390))
+    #expect(!watch.shouldRecover(sealedAt: t, now: t + .milliseconds(4400)))
+    #expect(watch.shouldRecover(sealedAt: t, now: t + .milliseconds(4800)))
+    watch.prioritizeAtStop()
+    #expect(!watch.recoveryWindow.rolling)
+    #expect(watch.recoveryWindow.earliestMS == 2200)
+    #expect(watch.recoveryWindow.limitMS == 2600)
+  }
+
+  @Test("最后一段按回放成本分档，进展与重复字幕都不能无限延后")
+  func lastBudget() {
+    for (cost, start) in [(200, 1200), (800, 1600), (5500, 2200)] {
+      let t = ContinuousClock.now
+      let w = SpeechFinishWatch()
+      w.responded(now: t)
+      w.sentTail(replayMS: cost, now: t)
+      #expect(!w.shouldRecover(sealedAt: t, now: t + .milliseconds(start - 1)))
+      w.responded(now: t + .milliseconds(start - 1))
+      #expect(w.shouldRecover(sealedAt: t, now: t + .milliseconds(start)))
+      w.responded(confirmed: true, now: t + .milliseconds(2590))
+      #expect(w.shouldRecover(sealedAt: t, now: t + .milliseconds(2600)))
+    }
+  }
+
+  @Test("中间段正常慢收尾不抢备用，最后一段断开仍可从头恢复")
+  func spareForLast() async throws {
+    let slot = SpeechBackupSlot()
+    let body = Data(repeating: 4, count: 52 * 32000)
+    let tail = Data(repeating: 7, count: 10 * 32000)
+    var it = AsyncStream<Data> { $0.yield(tail); $0.finish() }.makeAsyncIterator()
+    let text = try await DoubaoSpeechProviderAdapter.recognizeStream(
+      firstChunk: body, iterator: &it, adaptive: true, keepShortTail: true, onPartial: nil
+    ) { index, input, watch, _ in
+      try await SpeechStreamRace.recognize(input, primary: watch, slot: slot, index: index) {
+        audio, monitor, backup in
+        var data = Data()
+        for await packet in audio { data.append(packet) }
+        #expect(data == (index == 0 ? body : tail))
+        monitor.responded()
+        monitor.sentTail(replayMS: 1500)
+        if index == 0 {
+          #expect(!backup && monitor.recoveryWindow.rolling)
+          try await Task.sleep(for: .milliseconds(1900))
+          return "正文"
+        }
+        if !backup {
+          try await Task.sleep(for: .milliseconds(1650))
+          throw VoxError("最后一段断开")
+        }
+        return "完整尾句"
+      }
+    }
+    #expect(text == "正文完整尾句")
+    #expect(!slot.available)
+  }
+
+  @Test("主连接确实停滞时，中间段也有明确的备用上限")
+  func rollingTimeout() async throws {
+    let w = SpeechFinishWatch()
+    w.finish(bytes: 52 * 32000, rolling: true)
+    let data = Data(repeating: 8, count: 52 * 32000)
+    let value = try await SpeechStreamRace.recognize(
+      AsyncStream { $0.yield(data); $0.finish() }, primary: w
+    ) { stream, watch, backup in
+      var bytes = Data()
+      for await chunk in stream { bytes.append(chunk) }
+      #expect(bytes == data)
+      if backup { return "备用完整" }
+      watch.responded()
+      watch.sentTail(replayMS: 1250)
+      try await Task.sleep(for: .seconds(7))
+      return "过慢"
+    }
+    #expect(value == "备用完整")
+  }
+
+  @Test("重复响应不延期，识别进展短暂延期，持续变化也有上限")
+  func deadline() {
+    let w = SpeechFinishWatch()
+    let t = ContinuousClock.now
+    w.responded(now: t + .milliseconds(1199))
+    #expect(!w.shouldRecover(sealedAt: t, now: t + .milliseconds(1199)))
+    #expect(w.shouldRecover(sealedAt: t, now: t + .milliseconds(1200)))
+    w.responded(changed: true, now: t + .milliseconds(1199))
+    #expect(!w.shouldRecover(sealedAt: t, now: t + .milliseconds(1400)))
+    #expect(w.shouldRecover(sealedAt: t, now: t + .milliseconds(1600)))
+    w.responded(confirmed: true, now: t + .milliseconds(1599))
+    #expect(!w.shouldRecover(sealedAt: t, now: t + .milliseconds(1600)))
+    #expect(w.shouldRecover(sealedAt: t, now: t + .milliseconds(1800)))
+  }
+
+  @Test("发送耗时抵扣限速等待，停录后加快清空")
+  func pacing() {
+    #expect(BackupPacing.remaining(sealed: false, elapsed: .milliseconds(2)) == .milliseconds(4))
+    #expect(BackupPacing.remaining(sealed: true, elapsed: .milliseconds(2)) == .milliseconds(2))
+    #expect(BackupPacing.remaining(sealed: true, elapsed: .milliseconds(12)) == .zero)
+  }
+
+  @Test("并发分段只能认领一次备用连接")
+  func contention() async {
+    let slot = SpeechBackupSlot()
+    let count = await withTaskGroup(of: Int.self) { group in
+      for _ in 0..<50 { group.addTask { slot.claim() ? 1 : 0 } }
+      var count = 0
+      for await result in group { count += result }
+      return count
+    }
+    #expect(count == 1)
+    #expect(!slot.available)
+  }
+
+  @Test("第二段断开立即补齐原段，首段不得重发，后续分段不能再次启动备用")
+  func laterSegment() async throws {
+    let slot = SpeechBackupSlot()
+    let body = Data(repeating: 5, count: 52 * 32000)
+    let tail = Data(repeating: 9, count: 34002)
+    var it = AsyncStream<Data> { $0.yield(tail); $0.finish() }.makeAsyncIterator()
+    let result = try await DoubaoSpeechProviderAdapter.recognizeStream(
+      firstChunk: body, iterator: &it, adaptive: true, keepShortTail: true, onPartial: nil
+    ) { index, input, watch, _ in
+      try await SpeechStreamRace.recognize(input, primary: watch, slot: slot, index: index) {
+        stream, _, backup in
+        var data = Data()
+        for await chunk in stream { data.append(chunk) }
+        #expect(data == (index == 0 ? body : tail))
+        if index == 0 {
+          #expect(!backup)
+          return "正文"
+        }
+        if !backup { throw VoxError("模拟断开") }
+        return "数字 132"
+      }
+    }
+    #expect(result == "正文数字 132")
+    #expect(!slot.available)
+    await #expect(throws: VoxError.self) {
+      try await SpeechStreamRace.recognize(
+        AsyncStream { $0.yield(tail); $0.finish() }, primary: SpeechFinishWatch(), slot: slot,
+        index: 2
+      ) { stream, _, backup in
+        #expect(!backup)
+        for await _ in stream {}
+        throw VoxError("再次断开")
+      }
+    }
+  }
+}
+
+@Suite("听写异常恢复决策和计量")
+struct RecoveryPolicyTests {
+  @Test("内容冲突不重传、检查不递归、网络失败限次、缺失段单独恢复")
+  func decisions() {
+    typealias Policy = SpeechRecoveryPolicy
+    #expect(Policy.action(for: SpeechReview.incomplete, mayReview: true) == .reviewSegment)
+    #expect(Policy.action(for: SpeechReview.incomplete) == .stop)
+    #expect(Policy.action(for: SpeechReview.conflictingFacts(draft: "未确认"), mayReview: true) == .stop)
+    #expect(Policy.action(for: CancellationError()) == .stop)
+    #expect(Policy.action(for: VoxError("断开")) == .retryTransport)
+    #expect(Policy.action(for: VoxError("断开"), exhausted: true) == .stop)
+    #expect(Policy.action(for: VoxError("配置错误", retryable: false)) == .stop)
+    var partial = SpeechSegmentRecovery()
+    partial.parts = [.final("已确认"), .missing(Data(count: 3200))]
+    #expect(Policy.action(for: partial) == .recoverMissing)
+  }
+
+  @Test("重放音频不会扣减实时队列，丢弃的提前润色不计入有效重叠")
+  func measurements() {
+    let trace = SpeechDiagnostics()
+    trace.enqueue(6400, bytesPerSecond: 32000)
+    trace.uploaded(6400, extra: 3200)
+    trace.uploaded(6400, extra: 6400)
+    trace.reviewing()
+    trace.startedBackup()
+    trace.endedBackup(.cancelled, bothFailed: false)
+    trace.polishFinished(overlapMS: 500, discarded: true)
+    trace.polishFinished(overlapMS: 103, discarded: false)
+    let metrics = trace.metrics
+    #expect(metrics.reviewRequests == 1 && metrics.backupCancelled == 1 && metrics.backupWins == 0)
+    #expect(metrics.uploadedBytes == 12800 && metrics.extraBytes == 9600)
+    #expect(metrics.earlyCount == 2 && metrics.discardedCount == 1 && metrics.reusedOverlapMS == 103)
   }
 }

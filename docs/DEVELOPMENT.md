@@ -80,6 +80,27 @@ done
 ## 4. 常用排障命令
 
 ### 4.1 查看实时/历史系统日志（`OSLog`）
+
+听写硬切可按 `ASR boundary` 查看直接对齐（aligned）、短音频复核（review）和复核成功（verified）。按 `session` 关联。查看 `reason` 区分缺时间戳、时间不一致、无重叠或多处重叠。`expanded=true` 表示本切点唯一一次扩窗复核，`relaxed=true` 表示确认时使用了有限容错。`mismatch` 记录候选数和复核字数，`conflict` 表示两次证据冲突，`reviewFailed` 区分请求失败、完整性异常和金额冲突，`unresolved` 表示最终未能确认。`ASR boundary upload` 中的 `pacing` 是该复核窗口的累计限速等待时间（含调度延迟），不包含发送时间和模型处理时间。实际上传耗时可结合 `audio-path` 同一会话的 `firstSendMs`、`finalMs` 和 `lastSentAgoMs` 排查。日志不写识别内容或音频。复核与备用连接独立。硬切后新段的连接字节数包括 64,000 字节前文，采集字节数与上传队列只计一次。接近上限时检测到较短换气的切点标为 `breath`。润色局部恢复数量记录 `DictationGuard restored local quantity`，整篇回退仍记录 `fallback triggered`。
+
+`ASR boundary ahead` 以 `session`、`segment` 和 `bytes` 关联切点及窗口。`early=true` 表示后台路径，`shared=true` 代表找到同一音频的任务，`reused` 中的 `wait` 是正式路径仍需等待的时间。`retry` 表示后台请求失败后由正式路径补试。不要把后台和正式路径各自的拼接校验日志计作两次上传，实际复核上传见 `ASR boundary upload`。
+
+`Polish overlap started` 的 `source` 区分已定稿字幕（`confirmed`）和分段终稿（`finalSegments`）。长度或内容不同时，`Polish overlap diff` 按复用规则规范化后，仅记录差异区域、字符类型、相同前后缀和变化部分的 Unicode 标量数。差异区域是首尾公共内容之间的整体范围，类型只作排障提示，不参与复用判定。后台任务只在采集结束后才能发起润色。
+
+`Polish HTTP` 与 `Polish model` 用随机 `session`、`job` 和 `early` 关联同一次听写及其提前或正式请求。每次 HTTP 尝试按 `attempt` 编号。连接复用见 `reused`，最后一次网络事务的建连（含 TLS）、TLS、发送、从发送结束到首个响应、接收耗时依次为 `connectMs`、`tlsMs`、`uploadMs`、`firstResponseWaitMs`、`responseMs`。`httpMs` 覆盖整次 HTTP 任务，`Polish model` 的 `totalMs` 覆盖所有兼容重试和解码。非流式接口的首响应时间不能视为首个 token 时间。仅服务明确提供 `timings.predicted_ms` 时记录 `generationMs`，不可用的计时为 -1。上述日志不包含端点、提示词、凭据或正文。
+
+`Polish overlap measured` 的 `actualMs` 为提前任务执行时间与识别尚未结束时间的交集，不含提前任务完成后空等的时间。每次听写的 `audio-path` 结束摘要包含提前任务数 `earlyCount`、未复用数 `discardedCount`（含失败和取消）、实际重叠时间 `polishOverlapMs`。兼容重试不重复计任务数。重叠时间不代表净提速。
+
+`ASR short tail kept` 记录并回当前段的尾音字节数。`ASR integrity review` 表示触发完整性检查，`amount=true` 表示金额异常。复核和并行备用是不同路径，需分别统计。复核日志中 `timing` 标记时间轴是否可用，`phrases` 是分句数。`ASR batch complete` 汇总原始分片数、需要完整性复核的分片数和排队任务数。前段备用胜出后，后续分段仍可能有一次 `reason=upload` 救援。日志不含识别正文和实际金额。
+
+`ASR backup policy` 记录封段后首次检查时的预算。查看 `rolling`、`earliestMS` 和 `limitMS` 可区分中间段宽限、触发下限和最迟检查时间。实际启动还取决于上传和响应状态、语音活动、备用名额及每 200 ms 的检查。查看 `ASR backup started` 的 `segment`（从 0 开始）、`reason`、`afterSeal` 和 `wait` 判断触发点。后续 `ASR backup upload complete` 的 `pacing` 为实际主动等待总量，连接失败时可能没有此行。`ASR race completed` 记录获胜连接。提前润色使用 `voice-performance` 下的 `Polish overlap` 日志，区分 started、reused、discarded、failed。临时字幕不再使用定时器发起请求。复用日志的 `kind=exact` 表示原文逐字节一致，`kind=formatting` 表示仅有允许的排版差异。丢弃日志的 `reason` 区分正文长度或内容变化（length、content）、路由后原文变化（routing）、目标进程、模式、提示词、模型、词表或上下文变化（target、mode、prompt、service、vocabulary、context）、不满足提前处理条件（unsafe）、终稿护栏拦截（guard）及取消（cancelled）。只记录分类和耗时，不记录文本差异本身。`lead` 是正式接手时已提前运行的时间，不等于实际节省量。历史中的润色耗时只包含正式处理阶段的等待，比较整体体验以 `totalMs` 为准。
+
+`audio-path` 的 `hedged=true` 表示启动过备用，`backupStarts`、`backupWins`、`backupCancelled`、`backupFailures`、`bothFailed` 分开记录结果。取消包括主路先胜及整次取消。按 `dictation session=` 可查首次实时听写的 `success` 和 `totalMs`。相邻字幕更新间隔包含自然停顿，不能直接当作网络卡顿。额外发送量包含备用回放、主路重叠前文、自动补传与复核，按本地发送成功计数，不能推算费用。
+
+用 `python3 Tools/dictation-report.py` 只读汇总历史，可加 `--since YYYY-MM-DDTHH:MM:SS` 按本地安装时间划分。只统计存在首次实时听写明细的记录，区分转写成功、出文及已确认上屏。累计处理等待截至第一次出文，排除用户思考和手动操作的间隔。未保存历史、旧版记录、主动取消及只存在重试的记录不进入首次成功率分母。只计入成功复用的重叠时间也不能等同实际净节省。
+
+固定录音回归使用未入库的 `build/DictationRegression/fixtures.json`，数组元素包含历史记录 `id` 和原 WAV 的 `sha256`。以 `VOXKEY_RECORDING_FIXTURES="$PWD/build/DictationRegression/fixtures.json" swift test --package-path Packages/VoxKeyKit --filter RecordingRegressionTests` 启用。若清单存在而音频过期或已变更，测试报错。不开启时只执行普通离线测试。回放按 100 和 128 毫秒两种分包，比较原始字节顺序与重叠，替身不提供云端转写结果。否定、日期、金额及缺句另由 `TranscriptIntegrityTests` 等验证。
+
 ```bash
 # 查看过去 1 小时音频采集、队列峰值与 WebSocket 握手/发送耗时（定位识别慢或弱网问题首选）
 /usr/bin/log show --predicate 'subsystem == "com.geekmai.VoxKey" && category == "audio-path"' --last 1h --style compact

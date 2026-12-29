@@ -16,6 +16,7 @@ public struct SpeechContext: Sendable, Equatable {
   public var hotwords: [String]
   public var texts: [String]
   public var accuracyFirstOverride: Bool?
+  public var protectLiveDictation = false
 
   public init(
     hotwords: [String] = [],
@@ -121,6 +122,12 @@ public struct SpeechProviderCapabilities: Sendable, Equatable {
 public struct SpeechPartialTranscript: Sendable, Equatable {
   public var confirmed: String
   public var interim: String
+
+  /// 仅供提前润色使用。长录音用已通过检查的前段终稿替代旧字幕，不改变预览或切段依据。
+  public internal(set) var polishText: String?
+  /// 所有分段已收到终帧，拼接仍待复核。此事件不能更新实时字幕或失败草稿。
+  public internal(set) var polishOnly = false
+  public internal(set) var hasHardCut = false
 
   public init(confirmed: String = "", interim: String = "") {
     self.confirmed = confirmed

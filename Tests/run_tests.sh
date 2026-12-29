@@ -32,6 +32,8 @@ xcrun swiftc -swift-version 6 \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Text/TokenEstimate.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechAudio.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechDiagnostics.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/TranscriptIntegrity.swift" \
+    "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechBoundary.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechRecovery.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/SpeechProvider.swift" \
     "$REPO_ROOT/Packages/VoxKeyKit/Sources/VoxKeyKit/Speech/DoubaoSpeechProvider.swift" \
@@ -119,10 +121,12 @@ xcrun swiftc -swift-version 6 \
     "$REPO_ROOT/Sources/VoxKey/Services/VoiceCommandAIService.swift" \
     "$REPO_ROOT/Sources/VoxKey/Services/VoiceCommandDraftBuilder.swift" \
     "$REPO_ROOT/Sources/VoxKey/Services/VoiceCommandCoordinator.swift" \
+    "$REPO_ROOT/Sources/VoxKey/Services/DictationPolishOverlap.swift" \
     "$REPO_ROOT/Sources/VoxKey/Services/Voice.swift" \
     "$REPO_ROOT/Sources/VoxKey/Views/MarkdownContentView.swift" \
     "$REPO_ROOT/Sources/VoxKey/Views/VoiceHUDView.swift" \
     "$REPO_ROOT/Sources/VoxKey/Views/VoiceCommands/VoiceCommandHUDCardView.swift" \
+    "$REPO_ROOT/Tests/DictationPolishOverlapTests.swift" \
     "$REPO_ROOT/Tests/VoiceCommandAppTests.swift" \
     -o "$TMP_DIR/VoiceCommandAppTests"
 codesign --force --sign - "$TMP_DIR/VoiceCommandAppTests"
