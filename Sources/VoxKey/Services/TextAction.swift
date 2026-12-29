@@ -50,6 +50,43 @@ enum ShortDictation {
   }
 }
 
+/// 每次 HTTP 尝试独立采样，沿用原有连接池。不记录 URL、请求体、响应正文和凭据。
+final class PolishHTTPMetrics: NSObject, URLSessionTaskDelegate, Sendable {
+  @TaskLocal static var early = false
+  let label: String
+
+  init(_ label: String) { self.label = label }
+
+  static func ms(_ start: Date?, _ end: Date?) -> Int {
+    guard let start, let end, end >= start else { return -1 }
+    return Int((end.timeIntervalSince(start) * 1000).rounded())
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask,
+                  didFinishCollecting metrics: URLSessionTaskMetrics) {
+    let t = metrics.transactionMetrics.last
+    let connect = Self.ms(t?.connectStartDate, t?.connectEndDate)
+    let tls = Self.ms(t?.secureConnectionStartDate, t?.secureConnectionEndDate)
+    let upload = Self.ms(t?.requestStartDate, t?.requestEndDate)
+    let wait = Self.ms(t?.requestEndDate, t?.responseStartDate)
+    let response = Self.ms(t?.responseStartDate, t?.responseEndDate)
+    let total = Self.ms(metrics.taskInterval.start, metrics.taskInterval.end)
+    let line = "\(label) transactions=\(metrics.transactionMetrics.count) reused=\(t?.isReusedConnection == true) connectMs=\(connect) tlsMs=\(tls) uploadMs=\(upload) firstResponseWaitMs=\(wait) responseMs=\(response) httpMs=\(total)"
+    textActionLogger.notice("Polish HTTP \(line, privacy: .public)")
+  }
+
+  // 非流式请求的首字节和首 token 不等价。仅在兼容端点明确返回生成耗时时记录。
+  static func generationMS(_ data: Data) -> Int {
+    struct Timing: Decodable {
+      struct Values: Decodable { let predicted_ms: Double }
+      let timings: Values
+    }
+    guard let value = try? JSONDecoder().decode(Timing.self, from: data).timings.predicted_ms,
+      value.isFinite, (0...3_600_000).contains(value) else { return -1 }
+    return Int(value.rounded())
+  }
+}
+
 struct TextCompletionOptions: Sendable {
   struct Example: Sendable {
     let user: String
@@ -60,6 +97,7 @@ struct TextCompletionOptions: Sendable {
   var temperature: Double = 0.2
   var maxTokens: Int = 4096
   var jsonObject: Bool = false
+  var measurePolish = false
 
   static let standard = Self()
 }
@@ -213,6 +251,7 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
       userText = "请仅翻译以下 <transcript> 标签内的内容：\n<transcript>\n\(text)\n</transcript>"
     }
 
+    options.measurePolish = self == .dictation && !transformsExternal
     let raw = try await service.provider.makeAdapter().complete(
       service: service, systemPrompt: systemPrompt,
       userText: userText, options: options)
@@ -235,6 +274,7 @@ enum VoiceAction: String, CaseIterable, Identifiable, Codable, Sendable {
         protectedTerms: protectedTerms,
         enableIntegrityGuard: polishGuardEnabled
       )
+      if evaluation.restoredQuantity { textActionLogger.notice("DictationGuard restored local quantity") }
       if let violation = evaluation.violation {
         textActionLogger.notice(
           "DictationGuard fallback triggered: reason=\(violation.rawValue, privacy: .public)")
@@ -548,6 +588,21 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
     }
     messages.append(Message(role: "user", content: userText))
 
+    let started = ContinuousClock.now
+    let trace = options.measurePolish
+      ? "session=\(SpeechDiagnostics.current?.id ?? "-") job=\(UUID().uuidString.prefix(8)) early=\(PolishHTTPMetrics.early)"
+      : nil
+    var attempts = 0
+    var generation = -1
+    var completed = false
+    defer {
+      if let trace {
+        let elapsed = started.duration(to: .now).components
+        let total = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+        textActionLogger.notice("Polish model \(trace, privacy: .public) attempts=\(attempts) completed=\(completed) cancelled=\(Task.isCancelled) generationMs=\(generation) totalMs=\(total)")
+      }
+    }
+
     func sendRequest(useJSONObject: Bool, useDisabledThinking: Bool, useFastTier: Bool) async throws
       -> (Data, HTTPURLResponse)
     {
@@ -568,7 +623,9 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
           responseFormat: useJSONObject ? ResponseFormat(type: "json_object") : nil))
 
       try Task.checkCancellation()
-      let (data, response) = try await Self.session(for: service).data(for: request)
+      attempts += 1
+      let delegate = trace.map { PolishHTTPMetrics("\($0) attempt=\(attempts)") }
+      let (data, response) = try await Self.session(for: service).data(for: request, delegate: delegate)
       try Task.checkCancellation()
       guard let http = response as? HTTPURLResponse else {
         throw VoxError("\(providerName) 返回了无效响应")
@@ -634,6 +691,8 @@ struct OpenAICompatibleTextProviderAdapter: TextProcessingProviderAdapter {
       let result = decoded.choices.first?.message.content?.trimmingCharacters(
         in: .whitespacesAndNewlines), !result.isEmpty
     else { throw VoxError("\(providerName) 没有返回文本") }
+    completed = true
+    if trace != nil { generation = PolishHTTPMetrics.generationMS(data) }
     return result
   }
 }

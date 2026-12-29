@@ -77,6 +77,7 @@ struct VoiceCommandAppTests {
     try! FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tmpDir) }
 
+    await testDictationPolishOverlap()
     await testStorePersistenceAndCorruptRecovery(tmpDir: tmpDir)
     await testGetNoteMigrationAndDiagnostics(tmpDir: tmpDir)
     await testGetNoteQueue(tmpDir: tmpDir)
